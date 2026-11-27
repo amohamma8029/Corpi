@@ -37,6 +37,7 @@ from core.questions.selection import (
     SelectedPdf,
     resolve_question_selection,
     saved_question_indexes_are_available,
+    saved_question_indexes_have_search_rows,
 )
 
 
@@ -386,6 +387,15 @@ class ConversationStore:
         _validate_conversation_ids(notebook_id, conversation_id)
         validate_id(attempt_id)
         _validate_attempt_owner(owner_instance_id)
+        with self._persistence._transaction(write=False) as connection:
+            row = _require_attempt(connection, notebook_id, conversation_id, attempt_id)
+            if row["status"] != "accepted" or row["owner_instance_id"] != owner_instance_id:
+                return False
+            saved = _attempt_sources(connection, attempt_id)
+            has_search_rows = saved_question_indexes_have_search_rows(connection, saved)
+
+        # Stop and source mutations can commit during the native row check.
+        # Purge removes native rows and generation metadata in the same write.
         with self._persistence._transaction() as connection:
             row = _require_attempt(connection, notebook_id, conversation_id, attempt_id)
             if row["status"] != "accepted" or row["owner_instance_id"] != owner_instance_id:
@@ -393,11 +403,10 @@ class ConversationStore:
             if has_unavailable_history(connection, row):
                 _set_attempt_status(connection, attempt_id, "interrupted", "history_unavailable")
                 return False
-            saved = _attempt_sources(connection, attempt_id)
             if not _versions_are_current(connection, row, saved):
                 _set_attempt_status(connection, attempt_id, "interrupted", "source_changed")
                 return False
-            if not saved_question_indexes_are_available(connection, saved):
+            if not has_search_rows or not saved_question_indexes_are_available(connection, saved):
                 _set_attempt_status(
                     connection, attempt_id, "interrupted", "saved_index_unavailable"
                 )
