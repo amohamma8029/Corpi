@@ -7,6 +7,7 @@ from dataclasses import replace
 from importlib.resources import files
 from threading import Barrier, Event
 
+import anyio
 import pytest
 from fastapi.testclient import TestClient
 from pdf_fixtures import native_text_pdf
@@ -678,8 +679,9 @@ def test_ask_again_after_restart_uses_current_pdf_and_rejects_the_old_reply(stor
     )
 
 
-def test_owning_question_http_disconnect_interrupts_work_but_duplicate_observer_does_not(
-    store, original
+@pytest.mark.parametrize("end", ["disconnect", "cancel_accepting", "cancel_running"])
+def test_question_connection_loss_interrupts_only_its_owned_attempt(
+    store, original, monkeypatch, end
 ):
     notebook, _, pdf = original
     questions = ConversationStore(store)
@@ -701,18 +703,35 @@ def test_owning_question_http_disconnect_interrupts_work_but_duplicate_observer_
             ],
         }
     ).encode()
+    accepting, allow_acceptance, accepted = Event(), Event(), Event()
+    if end == "cancel_accepting":
+        submit = questions.submit_question
+
+        def held_submit(*args, **kwargs):
+            accepting.set()
+            assert allow_acceptance.wait(10)
+            result = submit(*args, **kwargs)
+            accepted.set()
+            return result
+
+        monkeypatch.setattr(questions, "submit_question", held_submit)
 
     async def scenario():
         entered, left = asyncio.Event(), asyncio.Event()
+        reaping, allow_reap = asyncio.Event(), asyncio.Event()
         starts = []
 
         async def fake_worker(question):
             starts.append(question.attempt.id)
+            assert await question.begin_generation(())
             entered.set()
             try:
                 await asyncio.Event().wait()
             finally:
-                left.set()
+                with anyio.CancelScope(shield=True):
+                    reaping.set()
+                    await allow_reap.wait()
+                    left.set()
 
         execution = QuestionExecution(questions, owner, fake_worker)
         app = create_app(TOKEN, store=store, question_execution=execution)
@@ -747,14 +766,39 @@ def test_owning_question_http_disconnect_interrupts_work_but_duplicate_observer_
         client = request_events()
         running = asyncio.create_task(send_request(initial, client))
         try:
+            if end == "cancel_accepting":
+                assert await asyncio.to_thread(accepting.wait, 5)
+                running.cancel()
+                await asyncio.sleep(0)
+                allow_acceptance.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(running, 5)
+                assert await asyncio.to_thread(accepted.wait, 5)
+                await asyncio.wait_for(send_request(replay_events, request_events()), 5)
+                replay = json.loads(replay_events[1]["body"])
+                assert replay["status"] == "interrupted" and not starts
+                return
             await asyncio.wait_for(entered.wait(), 5)
             await asyncio.wait_for(send_request(replay_events, request_events()), 5)
             attempt_id = starts[0]
             replay = json.loads(replay_events[1]["body"])
             assert replay["id"] == attempt_id and replay["status"] == "running"
             assert len(starts) == 1 and not left.is_set()
-            client.put_nowait({"type": "http.disconnect"})
-            await asyncio.wait_for(running, 5)
+            if end == "cancel_running":
+                running.cancel()
+            else:
+                client.put_nowait({"type": "http.disconnect"})
+            await asyncio.wait_for(reaping.wait(), 5)
+            assert not questions.begin_checking(
+                notebook, conversation.id, attempt_id, owner_instance_id=owner
+            )
+            assert not left.is_set() and not running.done()
+            allow_reap.set()
+            if end == "cancel_running":
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(running, 5)
+            else:
+                await asyncio.wait_for(running, 5)
             assert left.is_set()
             persisted, _ = questions.load_attempt(notebook, conversation.id, attempt_id)
             assert (persisted.status, persisted.reason_code) == (
@@ -762,6 +806,8 @@ def test_owning_question_http_disconnect_interrupts_work_but_duplicate_observer_
                 "client_disconnected",
             )
         finally:
+            allow_acceptance.set()
+            allow_reap.set()
             if not running.done():
                 running.cancel()
                 await asyncio.gather(running, return_exceptions=True)

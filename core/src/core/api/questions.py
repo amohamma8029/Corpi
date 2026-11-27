@@ -96,29 +96,25 @@ class QuestionStream(StreamingResponse):
             yield _status(attempt).model_dump_json() + "\n"
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        async def settle_owner() -> None:
-            with anyio.CancelScope(shield=True):
-                await self.execution.disconnect(self.notebook_id, self.submission)
+        async with anyio.create_task_group() as group:
 
-        try:
-            async with anyio.create_task_group() as group:
+            async def stream() -> None:
+                try:
+                    await self.stream_response(send)
+                except OSError:
+                    # ASGI 2.4+ may report a closed connection through send.
+                    pass
+                finally:
+                    group.cancel_scope.cancel()
 
-                async def stream() -> None:
-                    try:
-                        await self.stream_response(send)
-                    except OSError:
-                        # ASGI 2.4+ may report a closed connection through send.
-                        pass
-                    finally:
-                        group.cancel_scope.cancel()
-
-                group.start_soon(stream)
+            group.start_soon(stream)
+            try:
                 await self.listen_for_disconnect(receive)
-                await settle_owner()
+            finally:
+                # Fence new stages before the task group waits for the worker to exit.
+                with anyio.CancelScope(shield=True):
+                    await self.execution.disconnect(self.notebook_id, self.submission)
                 group.cancel_scope.cancel()
-        finally:
-            # Includes disconnect before the first receipt and send errors.
-            await settle_owner()
 
 
 def _questions(request: Request) -> ConversationStore:
@@ -215,18 +211,37 @@ async def _submit(
         raise HTTPException(503, "Question processing is not available.")
     with _question_errors():
         submission: QuestionSubmission | None = None
-        with anyio.CancelScope(shield=True):
-            submission = await run_in_threadpool(
-                execution.store.submit_question,
-                notebook_id,
-                conversation_id,
-                submission_id=payload.submission_id,
-                owner_instance_id=execution.owner_instance_id,
-                text=text,
-                picker_revision=payload.picker_revision,
-                selected=payload.selected,
-                retry_of_attempt_id=retry_of_attempt_id,
-            )
+        acceptance_error: Exception | None = None
+
+        async def accept() -> None:
+            nonlocal submission, acceptance_error
+            # Join the write even when the ASGI server cancels the request task directly.
+            with anyio.CancelScope(shield=True):
+                try:
+                    submission = await run_in_threadpool(
+                        execution.store.submit_question,
+                        notebook_id,
+                        conversation_id,
+                        submission_id=payload.submission_id,
+                        owner_instance_id=execution.owner_instance_id,
+                        text=text,
+                        picker_revision=payload.picker_revision,
+                        selected=payload.selected,
+                        retry_of_attempt_id=retry_of_attempt_id,
+                    )
+                except Exception as error:
+                    acceptance_error = error
+
+        try:
+            async with anyio.create_task_group() as group:
+                group.start_soon(accept)
+        except anyio.get_cancelled_exc_class():
+            if submission is not None:
+                with anyio.CancelScope(shield=True):
+                    await execution.disconnect(notebook_id, submission)
+            raise
+        if acceptance_error is not None:
+            raise acceptance_error
         if submission is None:
             raise HTTPException(503, "Question submission was interrupted.")
         return QuestionStream(execution, notebook_id, submission)
