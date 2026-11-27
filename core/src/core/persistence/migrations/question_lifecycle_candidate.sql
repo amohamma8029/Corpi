@@ -60,6 +60,7 @@ CREATE TABLE qa_attempts (
     status TEXT NOT NULL CHECK(status IN (
         'accepted','running','completed','failed','stopped','interrupted'
     )),
+    checking_started INTEGER NOT NULL DEFAULT 0 CHECK(checking_started IN (0,1)),
     reason_code TEXT,
     created_at TEXT NOT NULL CHECK(
         length(created_at)=27 AND created_at GLOB '????-??-??T??:??:??.??????Z'
@@ -68,6 +69,7 @@ CREATE TABLE qa_attempts (
         length(updated_at)=27 AND updated_at GLOB '????-??-??T??:??:??.??????Z'
     ),
     UNIQUE(id,notebook_id),
+    UNIQUE(id,conversation_id),
     UNIQUE(conversation_id,submission_id),
     FOREIGN KEY(conversation_id,notebook_id)
         REFERENCES qa_conversations(id,notebook_id) ON DELETE CASCADE,
@@ -152,5 +154,118 @@ BEGIN
            updated_at=NEW.updated_at
     WHERE status IN ('accepted','running') AND id IN (
         SELECT attempt_id FROM qa_attempt_sources WHERE source_id=NEW.source_id
+    );
+END;
+
+-- Evidence versions actually used by a question. Historical context can
+-- contribute dependencies without becoming citable evidence for that question.
+CREATE TABLE qa_used_versions (
+    attempt_id TEXT NOT NULL REFERENCES qa_attempts(id) ON DELETE CASCADE,
+    source_id TEXT NOT NULL,
+    source_version_id TEXT NOT NULL,
+    PRIMARY KEY(attempt_id,source_id,source_version_id)
+) STRICT;
+CREATE INDEX qa_used_versions_source_idx
+    ON qa_used_versions(source_id,source_version_id,attempt_id);
+
+CREATE TABLE qa_checked_passages (
+    attempt_id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    source_version_id TEXT NOT NULL,
+    passage_id TEXT NOT NULL,
+    ranges_json TEXT NOT NULL CHECK(json_valid(ranges_json) AND json_type(ranges_json)='array'),
+    PRIMARY KEY(attempt_id,source_id,source_version_id,passage_id),
+    FOREIGN KEY(attempt_id,source_id,source_version_id)
+        REFERENCES qa_used_versions(attempt_id,source_id,source_version_id) ON DELETE CASCADE
+) STRICT;
+
+CREATE TABLE qa_answers (
+    id TEXT PRIMARY KEY,
+    attempt_id TEXT NOT NULL UNIQUE,
+    conversation_id TEXT NOT NULL,
+    message_id TEXT NOT NULL UNIQUE,
+    schema_version INTEGER NOT NULL CHECK(schema_version > 0),
+    rendering_version INTEGER NOT NULL CHECK(rendering_version > 0),
+    payload_json TEXT NOT NULL CHECK(json_valid(payload_json) AND json_type(payload_json)='object'),
+    retrieval_settings_json TEXT NOT NULL CHECK(
+        json_valid(retrieval_settings_json) AND json_type(retrieval_settings_json)='object'
+    ),
+    UNIQUE(id,attempt_id),
+    FOREIGN KEY(attempt_id,conversation_id)
+        REFERENCES qa_attempts(id,conversation_id) ON DELETE CASCADE,
+    FOREIGN KEY(message_id,conversation_id)
+        REFERENCES qa_messages(id,conversation_id) ON DELETE CASCADE
+) STRICT;
+CREATE INDEX qa_answers_conversation_idx ON qa_answers(conversation_id);
+
+CREATE TABLE qa_answer_citations (
+    answer_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK(ordinal >= 0),
+    source_id TEXT NOT NULL,
+    source_version_id TEXT NOT NULL,
+    passage_id TEXT NOT NULL,
+    start_offset INTEGER,
+    end_offset INTEGER,
+    CHECK((start_offset IS NULL AND end_offset IS NULL) OR
+          (start_offset IS NOT NULL AND end_offset IS NOT NULL
+           AND start_offset >= 0 AND end_offset > start_offset)),
+    PRIMARY KEY(answer_id,ordinal),
+    FOREIGN KEY(answer_id,attempt_id) REFERENCES qa_answers(id,attempt_id) ON DELETE CASCADE,
+    FOREIGN KEY(attempt_id,source_id,source_version_id,passage_id)
+        REFERENCES qa_checked_passages(attempt_id,source_id,source_version_id,passage_id)
+        ON DELETE RESTRICT
+) STRICT;
+CREATE INDEX qa_answer_citations_passage_idx
+    ON qa_answer_citations(attempt_id,source_id,source_version_id,passage_id);
+
+-- A saved answer is hidden as a unit when any used version is inaccessible.
+CREATE VIEW qa_unavailable_used_versions AS
+SELECT u.* FROM qa_used_versions u
+WHERE NOT EXISTS(
+    SELECT 1 FROM source_versions v WHERE v.id=u.source_version_id AND v.source_id=u.source_id
+)
+OR EXISTS(SELECT 1 FROM source_trash t WHERE t.source_id=u.source_id)
+OR EXISTS(
+    SELECT 1 FROM pdf_imports p JOIN pdf_import_trash t ON t.import_id=p.id
+    WHERE p.source_version_id=u.source_version_id
+);
+CREATE VIEW qa_visible_answers AS
+SELECT a.* FROM qa_answers a
+WHERE NOT EXISTS(
+    SELECT 1 FROM qa_unavailable_used_versions u WHERE u.attempt_id=a.attempt_id
+);
+
+CREATE TABLE qa_notes (
+    id TEXT PRIMARY KEY,
+    answer_id TEXT NOT NULL UNIQUE REFERENCES qa_answers(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL CHECK(
+        length(created_at)=27 AND created_at GLOB '????-??-??T??:??:??.??????Z'
+    )
+) STRICT;
+
+-- History can carry text from a source that isn't selected for this question.
+CREATE TRIGGER qa_interrupt_on_used_source_trash
+AFTER INSERT ON source_trash
+BEGIN
+    UPDATE qa_attempts SET status='interrupted',reason_code='source_trashed',
+           updated_at=NEW.updated_at
+    WHERE status IN ('accepted','running') AND id IN (
+        SELECT attempt_id FROM qa_used_versions WHERE source_id=NEW.source_id
+    );
+END;
+
+-- The existing whole-source sweeper deletes this row only in its final
+-- transaction. Remove the entire derived answer; its notes/citations cascade.
+-- Keep the user question, receipt, and opaque selection snapshot.
+CREATE TRIGGER qa_remove_answers_on_source_purge
+BEFORE DELETE ON sources
+BEGIN
+    DELETE FROM qa_messages WHERE id IN (
+        SELECT a.message_id FROM qa_answers a JOIN qa_used_versions u ON u.attempt_id=a.attempt_id
+        WHERE u.source_id=OLD.id
+    );
+    DELETE FROM qa_used_versions WHERE attempt_id IN (
+        SELECT attempt_id FROM qa_used_versions WHERE source_id=OLD.id
     );
 END;

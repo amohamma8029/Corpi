@@ -578,6 +578,7 @@ class PdfIngestService:
                 if not lock.acquire(timeout=0.25):
                     continue
                 try:
+                    self.store.require_pdf_history_removable(expired.import_id)
                     if expired.file_removed_at is None:
                         existing = self.store.load_managed_file_removal(managed.id)
                         if existing is None:
