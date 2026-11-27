@@ -19,9 +19,12 @@ from core.questions.answers import (
     record_generation_inputs,
     save_checked_answer,
 )
+from core.questions.check_failures import CitationCheckFailure, save_citation_check_failure
 from core.questions.citations import SavedPassageRef, SavedPdfPassage, lookup_saved_pdf_passage
 from core.questions.history import (
     FollowUpContext,
+    HistoryMessage,
+    history_messages,
     latest_context_id,
     load_context,
     save_follow_up_context,
@@ -71,7 +74,7 @@ class ConversationView:
 
 @dataclass(frozen=True, slots=True)
 class QuestionHistory:
-    messages: tuple[ConversationMessage, ...]
+    messages: tuple[HistoryMessage, ...]
     context: FollowUpContext | None
 
 
@@ -245,7 +248,9 @@ class ConversationStore:
                 ).fetchone()["user_text"]
                 # A generation admission may have reached the provider even if no reply was saved.
                 # The provider receipt will refine this once the shared admission boundary lands.
-                prior_charge = bool(earlier["generation_started"])
+                prior_charge = bool(
+                    earlier["generation_started"] or earlier["may_have_prior_charge"]
+                )
             assert text is not None
             fingerprint = _submission_fingerprint(
                 text, picker_revision, selected, retry_of_attempt_id
@@ -327,11 +332,12 @@ class ConversationStore:
         with self._persistence._transaction(write=False) as connection:
             row = _require_attempt(connection, notebook_id, conversation_id, attempt_id)
             context_id = row["history_context_id"]
+            context = load_context(connection, conversation_id, context_id) if context_id else None
+            if context_id is not None and context is None:
+                raise ConflictingWriteError("The pinned follow-up context is no longer available.")
             return QuestionHistory(
-                _visible_messages(connection, conversation_id, row["history_through_ordinal"]),
-                load_context(connection, conversation_id, context_id)
-                if context_id is not None
-                else None,
+                history_messages(connection, conversation_id, row["history_through_ordinal"]),
+                context,
             )
 
     def save_question_context(
@@ -379,6 +385,13 @@ class ConversationStore:
         with self._persistence._transaction() as connection:
             row = _require_attempt(connection, notebook_id, conversation_id, attempt_id)
             if row["status"] != "accepted" or row["owner_instance_id"] != owner_instance_id:
+                return False
+            context_id = row["history_context_id"]
+            if (
+                context_id is not None
+                and load_context(connection, conversation_id, context_id) is None
+            ):
+                _set_attempt_status(connection, attempt_id, "interrupted", "history_unavailable")
                 return False
             saved = _attempt_sources(connection, attempt_id)
             if len(saved) != row["selected_source_count"] or not _selection_is_current(
@@ -494,8 +507,7 @@ class ConversationStore:
         attempt_id: str,
         *,
         owner_instance_id: str,
-        check_number: int,
-        reason_code: str,
+        failure: CitationCheckFailure,
     ) -> bool:
         """Persist a check outcome even when checking never produces an answer."""
         _validate_conversation_ids(notebook_id, conversation_id)
@@ -509,23 +521,7 @@ class ConversationStore:
                 or not row["checking_started"]
             ):
                 return False
-            saved = connection.execute(
-                """INSERT INTO qa_citation_check_failures(
-                       attempt_id,check_number,reason_code,created_at
-                   ) VALUES(?,?,?,?)
-                   ON CONFLICT(attempt_id,check_number) DO NOTHING RETURNING reason_code""",
-                (attempt_id, check_number, reason_code, utc_timestamp()),
-            ).fetchone()
-            if saved is None:
-                previous = connection.execute(
-                    """SELECT reason_code FROM qa_citation_check_failures
-                       WHERE attempt_id=? AND check_number=?""",
-                    (attempt_id, check_number),
-                ).fetchone()
-                if previous["reason_code"] != reason_code:
-                    raise ConflictingWriteError(
-                        "This citation check already has a different outcome."
-                    )
+            save_citation_check_failure(connection, attempt_id, failure)
             return True
 
     def open_answer(self, notebook_id: str, conversation_id: str, answer_id: str) -> SavedAnswer:
@@ -728,11 +724,10 @@ def _visible_messages(
 ) -> tuple[ConversationMessage, ...]:
     messages = connection.execute(
         """SELECT m.id,m.ordinal,m.role,m.user_text,m.created_at,
-                  q.id,q.status,q.reason_code,a.id
-           FROM qa_messages m LEFT JOIN qa_attempts q
+                  q.id,q.status,q.reason_code,m.answer_id
+           FROM qa_visible_messages m LEFT JOIN qa_attempts q
                ON q.question_message_id=m.id AND q.conversation_id=m.conversation_id
-           LEFT JOIN qa_visible_answers a ON a.message_id=m.id
-           WHERE m.conversation_id=? AND m.ordinal<=? AND (m.role='user' OR a.id IS NOT NULL)
+           WHERE m.conversation_id=? AND m.ordinal<=?
            ORDER BY m.ordinal""",
         (conversation_id, through_ordinal),
     )

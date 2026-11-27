@@ -16,6 +16,29 @@ class FollowUpContext:
     payload_json: str
 
 
+@dataclass(frozen=True, slots=True)
+class HistoryMessage:
+    id: str
+    ordinal: int
+    role: str
+    user_text: str | None
+    created_at: str
+    answer_id: str | None
+
+
+def history_messages(
+    connection: sqlite3.Connection, conversation_id: str, through_ordinal: int
+) -> tuple[HistoryMessage, ...]:
+    return tuple(
+        HistoryMessage(*row)
+        for row in connection.execute(
+            """SELECT id,ordinal,role,user_text,created_at,answer_id FROM qa_visible_messages
+               WHERE conversation_id=? AND ordinal<=? ORDER BY ordinal""",
+            (conversation_id, through_ordinal),
+        )
+    )
+
+
 def load_context(
     connection: sqlite3.Connection, conversation_id: str, context_id: str
 ) -> FollowUpContext | None:
@@ -33,7 +56,7 @@ def latest_context_id(
     row = connection.execute(
         """SELECT id FROM qa_visible_follow_up_contexts
            WHERE conversation_id=? AND through_ordinal<=?
-           ORDER BY through_ordinal DESC,created_at DESC,id LIMIT 1""",
+           ORDER BY through_ordinal DESC,revision DESC LIMIT 1""",
         (conversation_id, through_ordinal),
     ).fetchone()
     return None if row is None else row["id"]

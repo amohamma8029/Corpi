@@ -229,6 +229,8 @@ CREATE INDEX qa_answer_citations_passage_idx
 
 CREATE TABLE qa_citation_check_failures (
     attempt_id TEXT NOT NULL REFERENCES qa_attempts(id) ON DELETE CASCADE,
+    candidate_answer_id TEXT NOT NULL,
+    claim_id TEXT NOT NULL,
     check_number INTEGER NOT NULL CHECK(check_number > 0),
     reason_code TEXT NOT NULL CHECK(
         length(reason_code) BETWEEN 1 AND 64 AND reason_code NOT GLOB '*[^a-z0-9_]*'
@@ -236,7 +238,10 @@ CREATE TABLE qa_citation_check_failures (
     created_at TEXT NOT NULL CHECK(
         length(created_at)=27 AND created_at GLOB '????-??-??T??:??:??.??????Z'
     ),
-    PRIMARY KEY(attempt_id,check_number)
+    references_json TEXT NOT NULL CHECK(
+        json_valid(references_json) AND json_type(references_json)='array'
+    ),
+    PRIMARY KEY(attempt_id,candidate_answer_id,claim_id,check_number)
 ) STRICT;
 
 -- A saved answer is hidden as a unit when any used version is inaccessible.
@@ -255,6 +260,9 @@ SELECT a.* FROM qa_answers a
 WHERE NOT EXISTS(
     SELECT 1 FROM qa_unavailable_used_versions u WHERE u.attempt_id=a.attempt_id
 );
+CREATE VIEW qa_visible_messages AS
+SELECT m.*,a.id AS answer_id FROM qa_messages m LEFT JOIN qa_visible_answers a ON a.message_id=m.id
+WHERE m.role='user' OR a.id IS NOT NULL;
 
 CREATE TABLE qa_notes (
     id TEXT PRIMARY KEY,
@@ -265,7 +273,8 @@ CREATE TABLE qa_notes (
 ) STRICT;
 
 CREATE TABLE qa_follow_up_contexts (
-    id TEXT PRIMARY KEY,
+    revision INTEGER PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
     conversation_id TEXT NOT NULL REFERENCES qa_conversations(id) ON DELETE CASCADE,
     through_ordinal INTEGER NOT NULL CHECK(through_ordinal >= 0),
     schema_version INTEGER NOT NULL CHECK(schema_version > 0),
@@ -275,7 +284,9 @@ CREATE TABLE qa_follow_up_contexts (
     )
 ) STRICT;
 CREATE INDEX qa_follow_up_contexts_latest_idx
-    ON qa_follow_up_contexts(conversation_id,through_ordinal DESC,created_at DESC,id);
+    ON qa_follow_up_contexts(conversation_id,through_ordinal DESC,revision DESC);
+CREATE INDEX qa_attempts_history_context_idx ON qa_attempts(history_context_id)
+    WHERE history_context_id IS NOT NULL;
 
 CREATE TABLE qa_follow_up_versions (
     context_id TEXT NOT NULL REFERENCES qa_follow_up_contexts(id) ON DELETE CASCADE,
@@ -302,14 +313,17 @@ WHERE NOT EXISTS(
     )
 );
 
--- History can carry text from a source that isn't selected for this question.
-CREATE TRIGGER qa_interrupt_on_used_source_trash
+-- Losing the pinned context changes the accepted history, even before generation.
+CREATE TRIGGER qa_interrupt_on_history_source_trash
 AFTER INSERT ON source_trash
 BEGIN
     UPDATE qa_attempts SET status='interrupted',reason_code='source_trashed',
            updated_at=NEW.updated_at
-    WHERE status IN ('accepted','running') AND id IN (
-        SELECT attempt_id FROM qa_used_versions WHERE source_id=NEW.source_id
+    WHERE status IN ('accepted','running') AND (
+        id IN (SELECT attempt_id FROM qa_used_versions WHERE source_id=NEW.source_id)
+        OR history_context_id IN (
+            SELECT context_id FROM qa_follow_up_versions WHERE source_id=NEW.source_id
+        )
     );
 END;
 
