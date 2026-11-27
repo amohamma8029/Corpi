@@ -113,6 +113,29 @@ def saved_question_indexes_are_available(
     return True
 
 
+def saved_question_indexes_have_search_rows(
+    connection: sqlite3.Connection, selection: Sequence[ReadyQuestionPdf]
+) -> bool:
+    """Check actual row presence on a read snapshot, without loading text or vectors."""
+    return all(
+        connection.execute(
+            """SELECT 1 FROM search_generations g WHERE g.index_version_id=?
+               AND (SELECT count(*) FROM search_rows r WHERE r.index_version_id=g.index_version_id)
+                   =g.expected_chunks
+               AND NOT EXISTS (
+                   SELECT 1 FROM search_rows r WHERE r.index_version_id=g.index_version_id AND (
+                       NOT EXISTS (SELECT 1 FROM search_words w WHERE w.rowid=r.row_id)
+                       OR NOT EXISTS (SELECT 1 FROM search_vectors v WHERE v.rowid=r.row_id)
+                   )
+               )""",
+            (index_id,),
+        ).fetchone()
+        is not None
+        for pdf in selection
+        for index_id in pdf.index_version_ids
+    )
+
+
 def resolve_question_selection(
     connection: sqlite3.Connection,
     notebook_id: str,

@@ -31,6 +31,7 @@ from core.persistence.errors import ConflictingWriteError, PersistenceError
 from core.persistence.migrations import Migration, load_migrations
 from core.persistence.models import new_id
 from core.persistence.store import PersistenceStore
+from core.questions import conversations as conversation_module
 from core.questions.answers import CheckedAnswer
 from core.questions.check_failures import CitationCheckFailure
 from core.questions.citations import SavedPassageRef
@@ -707,10 +708,8 @@ def test_concurrent_stop_and_completion_leave_one_consistent_outcome(store, orig
     )
 
 
-@pytest.mark.parametrize("available", [True, False])
-def test_accepted_attempt_keeps_its_retained_index_after_same_pdf_rebuild(
-    store, original, available
-):
+@pytest.mark.parametrize("missing", [None, "marker", "word", "vector"])
+def test_accepted_attempt_keeps_its_retained_index_after_same_pdf_rebuild(store, original, missing):
     questions, notebook, conversation, attempt, _ = accept_for_checking(store, original)
     _, _, pdf = original
     _, accepted = questions.load_attempt(notebook, conversation.id, attempt.id)
@@ -726,13 +725,23 @@ def test_accepted_attempt_keeps_its_retained_index_after_same_pdf_rebuild(
     assert ready.index_version_ids != (pdf.index,)
     with store.database.connect() as connection:
         verify_generation(connection, pdf.index)
-    if not available:
+    if missing is not None:
         with store._transaction() as connection:
-            connection.execute(
-                "DELETE FROM search_components WHERE index_version_id=? AND component='vector'",
-                (pdf.index,),
-            )
+            if missing == "marker":
+                connection.execute(
+                    "DELETE FROM search_components WHERE index_version_id=? AND component='vector'",
+                    (pdf.index,),
+                )
+            else:
+                table = {"word": "search_words", "vector": "search_vectors"}[missing]
+                connection.execute(
+                    f"""DELETE FROM {table} WHERE rowid IN (
+                        SELECT row_id FROM search_rows WHERE index_version_id=?
+                    )""",
+                    (pdf.index,),
+                )
 
+    available = missing is None
     assert (
         questions.begin_attempt(
             notebook, conversation.id, attempt.id, owner_instance_id=attempt.owner_instance_id
@@ -744,6 +753,36 @@ def test_accepted_attempt_keeps_its_retained_index_after_same_pdf_rebuild(
     assert (running.status, running.reason_code) == (
         ("running", None) if available else ("interrupted", "saved_index_unavailable")
     )
+
+
+def test_stop_can_commit_while_question_checks_saved_search_rows(store, original, monkeypatch):
+    questions, notebook, conversation, attempt, _ = accept_for_checking(store, original)
+    scanned, release_scan = Event(), Event()
+    check_rows = conversation_module.saved_question_indexes_have_search_rows
+
+    def pause_after_scan(connection, selection):
+        present = check_rows(connection, selection)
+        scanned.set()
+        assert release_scan.wait(10)
+        return present
+
+    monkeypatch.setattr(
+        conversation_module, "saved_question_indexes_have_search_rows", pause_after_scan
+    )
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        started = executor.submit(
+            questions.begin_attempt,
+            notebook,
+            conversation.id,
+            attempt.id,
+            owner_instance_id=attempt.owner_instance_id,
+        )
+        try:
+            assert scanned.wait(5)
+            assert questions.stop_attempt(notebook, conversation.id, attempt.id).status == "stopped"
+        finally:
+            release_scan.set()
+        assert started.result(timeout=5) is False
 
 
 def test_authenticated_notes_and_citation_reads_reopen_the_original_pdf(store, original):
