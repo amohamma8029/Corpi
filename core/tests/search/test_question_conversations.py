@@ -37,6 +37,7 @@ from core.questions.citations import SavedPassageRef
 from core.questions.conversations import ConversationStore, ConversationUnavailable
 from core.questions.execution import QuestionExecution
 from core.questions.selection import QuestionSelectionError, SelectedPdf
+from core.search.storage import verify_generation
 from core.search.supervisor import stop_owned_process_tree, worker_environment
 from core.search.switching import NotebookModelService
 
@@ -703,6 +704,45 @@ def test_concurrent_stop_and_completion_leave_one_consistent_outcome(store, orig
     assert len(history_before.messages) == 1
     assert (
         questions.load_question_history(notebook, conversation.id, follow_up.id) == history_before
+    )
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_accepted_attempt_keeps_its_retained_index_after_same_pdf_rebuild(
+    store, original, available
+):
+    questions, notebook, conversation, attempt, _ = accept_for_checking(store, original)
+    _, _, pdf = original
+    _, accepted = questions.load_attempt(notebook, conversation.id, attempt.id)
+    assert accepted[0].index_version_ids == (pdf.index,)
+
+    mark_installed(store)
+    models = NotebookModelService(store)
+    models.choose(notebook, "multilingual-e5", 0, "rebuild-after-question-accepted")
+    for job in pending_jobs(store, notebook):
+        complete_index_rebuild(store, job[0])
+    ready = store.load_readiness(pdf.item.source_id)
+    assert ready is not None and ready.source_version_id == pdf.item.source_version_id
+    assert ready.index_version_ids != (pdf.index,)
+    with store.database.connect() as connection:
+        verify_generation(connection, pdf.index)
+    if not available:
+        with store._transaction() as connection:
+            connection.execute(
+                "DELETE FROM search_components WHERE index_version_id=? AND component='vector'",
+                (pdf.index,),
+            )
+
+    assert (
+        questions.begin_attempt(
+            notebook, conversation.id, attempt.id, owner_instance_id=attempt.owner_instance_id
+        )
+        is available
+    )
+    running, selection = questions.load_attempt(notebook, conversation.id, attempt.id)
+    assert selection == accepted
+    assert (running.status, running.reason_code) == (
+        ("running", None) if available else ("interrupted", "saved_index_unavailable")
     )
 
 
