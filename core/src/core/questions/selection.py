@@ -84,6 +84,35 @@ def _supports_saved_search_settings(settings_json: str) -> bool:
     return True
 
 
+def saved_question_indexes_are_available(
+    connection: sqlite3.Connection, selection: Sequence[ReadyQuestionPdf]
+) -> bool:
+    """Check retained generation metadata without substituting the active index."""
+    for pdf in selection:
+        generations = connection.execute(
+            """SELECT g.settings_json FROM search_generations g
+               JOIN index_versions i ON i.id=g.index_version_id
+               WHERE i.id IN (SELECT value FROM json_each(?))
+                 AND i.source_id=? AND i.source_version_id=? AND i.extraction_version_id=?
+                 AND g.manifest_id=? AND i.embedding_revision=g.manifest_id
+                 AND (SELECT count(*) FROM search_components c WHERE c.index_version_id=i.id)=2""",
+            (
+                json.dumps(pdf.index_version_ids),
+                pdf.source_id,
+                pdf.source_version_id,
+                pdf.extraction_version_id,
+                pdf.manifest_id,
+            ),
+        ).fetchall()
+        if (
+            not generations
+            or len(generations) != len(pdf.index_version_ids)
+            or any(not _supports_saved_search_settings(row["settings_json"]) for row in generations)
+        ):
+            return False
+    return True
+
+
 def resolve_question_selection(
     connection: sqlite3.Connection,
     notebook_id: str,

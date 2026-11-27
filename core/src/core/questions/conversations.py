@@ -36,6 +36,7 @@ from core.questions.selection import (
     ReadyQuestionPdf,
     SelectedPdf,
     resolve_question_selection,
+    saved_question_indexes_are_available,
 )
 
 
@@ -393,10 +394,13 @@ class ConversationStore:
                 _set_attempt_status(connection, attempt_id, "interrupted", "history_unavailable")
                 return False
             saved = _attempt_sources(connection, attempt_id)
-            if len(saved) != row["selected_source_count"] or not _selection_is_current(
-                connection, notebook_id, saved
-            ):
+            if not _versions_are_current(connection, row, saved):
                 _set_attempt_status(connection, attempt_id, "interrupted", "source_changed")
+                return False
+            if not saved_question_indexes_are_available(connection, saved):
+                _set_attempt_status(
+                    connection, attempt_id, "interrupted", "saved_index_unavailable"
+                )
                 return False
             _set_attempt_status(connection, attempt_id, "running", None)
             return True
@@ -756,16 +760,6 @@ def _attempt_sources(
     )
 
 
-def _selection_is_current(
-    connection: sqlite3.Connection, notebook_id: str, saved: Sequence[ReadyQuestionPdf]
-) -> bool:
-    selected = tuple(SelectedPdf(pdf.source_id, pdf.source_version_id) for pdf in saved)
-    try:
-        return resolve_question_selection(connection, notebook_id, selected) == tuple(saved)
-    except QuestionSelectionError:
-        return False
-
-
 def _set_attempt_status(
     connection: sqlite3.Connection, attempt_id: str, status: str, reason: str | None
 ) -> sqlite3.Row:
@@ -787,7 +781,7 @@ def _versions_are_current(
         current = resolve_question_selection(connection, attempt["notebook_id"], selected)
     except QuestionSelectionError:
         return False
-    # Once retrieval is done, a same-PDF index rebuild doesn't replace evidence.
+    # Publishing a new index for the same PDF doesn't replace its evidence.
     return all(
         (old.import_id, old.extraction_version_id, old.review_generation)
         == (new.import_id, new.extraction_version_id, new.review_generation)
