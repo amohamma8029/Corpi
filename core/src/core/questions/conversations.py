@@ -9,6 +9,17 @@ from dataclasses import dataclass
 from core.persistence.errors import ConflictingWriteError
 from core.persistence.models import new_id, utc_timestamp, validate_id
 from core.persistence.store import PersistenceStore
+from core.questions.answers import (
+    CheckedAnswer,
+    Note,
+    OpenNote,
+    SavedAnswer,
+    has_unavailable_used_version,
+    read_checked_answer,
+    record_check_inputs,
+    save_checked_answer,
+)
+from core.questions.citations import SavedPassageRef, SavedPdfPassage, lookup_saved_pdf_passage
 from core.questions.selection import (
     QuestionSelectionError,
     ReadyQuestionPdf,
@@ -42,6 +53,7 @@ class ConversationMessage:
     attempt_id: str | None
     attempt_status: str | None
     attempt_reason_code: str | None
+    answer_id: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +74,7 @@ class QuestionAttempt:
     reason_code: str | None
     created_at: str
     updated_at: str
+    checking_started: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +87,21 @@ class QuestionSubmission:
 class ConversationStore:
     def __init__(self, persistence: PersistenceStore) -> None:
         self._persistence = persistence
+
+    @classmethod
+    def open_installed(
+        cls, persistence: PersistenceStore, owner_instance_id: str
+    ) -> "ConversationStore | None":
+        """Open and recover under the core's existing exclusive library lock."""
+        with persistence.database.connect() as connection:
+            installed = connection.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qa_attempts'"
+            ).fetchone()
+        if installed is None:
+            return None
+        questions = cls(persistence)
+        questions.interrupt_abandoned_attempts(owner_instance_id)
+        return questions
 
     def create_conversation(self, notebook_id: str, title: str) -> Conversation:
         validate_id(notebook_id)
@@ -107,10 +135,12 @@ class ConversationStore:
             row = _require_conversation(connection, notebook_id, conversation_id)
             messages = connection.execute(
                 """SELECT m.id,m.ordinal,m.role,m.user_text,m.created_at,
-                          q.id,q.status,q.reason_code
+                          q.id,q.status,q.reason_code,a.id
                    FROM qa_messages m LEFT JOIN qa_attempts q
                        ON q.question_message_id=m.id AND q.conversation_id=m.conversation_id
-                   WHERE m.conversation_id=? ORDER BY m.ordinal""",
+                   LEFT JOIN qa_visible_answers a ON a.message_id=m.id
+                   WHERE m.conversation_id=? AND (m.role='user' OR a.id IS NOT NULL)
+                   ORDER BY m.ordinal""",
                 (conversation_id,),
             )
             return ConversationView(
@@ -281,6 +311,126 @@ class ConversationStore:
             _set_attempt_status(connection, attempt_id, "running", None)
             return True
 
+    def begin_checking(
+        self,
+        notebook_id: str,
+        conversation_id: str,
+        attempt_id: str,
+        *,
+        owner_instance_id: str,
+        passages: Sequence[SavedPassageRef],
+        history_answer_ids: Sequence[str] = (),
+    ) -> bool:
+        """Fence entry to checking and record the model inputs used by the result."""
+        _validate_conversation_ids(notebook_id, conversation_id)
+        validate_id(attempt_id)
+        _validate_attempt_owner(owner_instance_id)
+        with self._persistence._transaction() as connection:
+            row = _require_attempt(connection, notebook_id, conversation_id, attempt_id)
+            if (
+                row["status"] != "running"
+                or row["owner_instance_id"] != owner_instance_id
+                or row["checking_started"]
+            ):
+                return False
+            selection = _attempt_sources(connection, attempt_id)
+            if not _versions_are_current(connection, row, selection):
+                _set_attempt_status(connection, attempt_id, "interrupted", "source_changed")
+                return False
+            record_check_inputs(connection, row, selection, passages, history_answer_ids)
+            connection.execute(
+                "UPDATE qa_attempts SET checking_started=1,updated_at=? WHERE id=?",
+                (utc_timestamp(), attempt_id),
+            )
+            return True
+
+    def complete_checked_answer(
+        self,
+        notebook_id: str,
+        conversation_id: str,
+        *,
+        owner_instance_id: str,
+        answer: CheckedAnswer,
+    ) -> SavedAnswer | None:
+        """Save an internal checker's result only if completion wins the write."""
+        _validate_conversation_ids(notebook_id, conversation_id)
+        _validate_attempt_owner(owner_instance_id)
+        if not isinstance(answer, CheckedAnswer):
+            raise TypeError("Expected a checked answer from the checker.")
+        attempt_id = validate_id(answer.attempt_id)
+        with self._persistence._transaction() as connection:
+            row = _require_attempt(connection, notebook_id, conversation_id, attempt_id)
+            if (
+                row["status"] != "running"
+                or row["owner_instance_id"] != owner_instance_id
+                or not row["checking_started"]
+            ):
+                return None
+            selection = _attempt_sources(connection, attempt_id)
+            if not _versions_are_current(
+                connection, row, selection
+            ) or has_unavailable_used_version(connection, attempt_id):
+                _set_attempt_status(connection, attempt_id, "interrupted", "source_changed")
+                return None
+            saved = save_checked_answer(connection, row, answer, utc_timestamp())
+            _set_attempt_status(connection, attempt_id, "completed", None)
+            return saved
+
+    def open_answer(self, notebook_id: str, conversation_id: str, answer_id: str) -> SavedAnswer:
+        _validate_conversation_ids(notebook_id, conversation_id)
+        validate_id(answer_id)
+        with self._persistence._transaction(write=False) as connection:
+            answer = _visible_answer(connection, notebook_id, conversation_id, answer_id)
+            return read_checked_answer(connection, answer)
+
+    def save_note(self, notebook_id: str, conversation_id: str, answer_id: str) -> Note:
+        _validate_conversation_ids(notebook_id, conversation_id)
+        validate_id(answer_id)
+        with self._persistence._transaction() as connection:
+            _visible_answer(connection, notebook_id, conversation_id, answer_id)
+            connection.execute(
+                """INSERT INTO qa_notes(id,answer_id,created_at) VALUES(?,?,?)
+                   ON CONFLICT(answer_id) DO NOTHING""",
+                (new_id(), answer_id, utc_timestamp()),
+            )
+            note = connection.execute(
+                "SELECT id,answer_id,created_at FROM qa_notes WHERE answer_id=?", (answer_id,)
+            ).fetchone()
+            return Note(*note)
+
+    def list_notes(self, notebook_id: str) -> tuple[Note, ...]:
+        validate_id(notebook_id)
+        with self._persistence._transaction(write=False) as connection:
+            _require_notebook(connection, notebook_id)
+            return tuple(
+                Note(*note)
+                for note in connection.execute(
+                    """SELECT n.id,n.answer_id,n.created_at FROM qa_notes n
+                       JOIN qa_visible_answers a ON a.id=n.answer_id
+                       JOIN qa_conversations c ON c.id=a.conversation_id
+                       WHERE c.notebook_id=? ORDER BY n.created_at DESC,n.id""",
+                    (notebook_id,),
+                )
+            )
+
+    def open_note(self, notebook_id: str, note_id: str) -> OpenNote:
+        validate_id(notebook_id)
+        validate_id(note_id)
+        with self._persistence._transaction(write=False) as connection:
+            row = connection.execute(
+                """SELECT a.*,n.id AS note_id,n.created_at AS note_created_at FROM qa_notes n
+                   JOIN qa_visible_answers a ON a.id=n.answer_id
+                   JOIN qa_conversations c ON c.id=a.conversation_id
+                   WHERE c.notebook_id=? AND n.id=?""",
+                (notebook_id, note_id),
+            ).fetchone()
+            if row is None:
+                raise ConversationUnavailable()
+            return OpenNote(
+                Note(row["note_id"], row["id"], row["note_created_at"]),
+                read_checked_answer(connection, row),
+            )
+
     def stop_attempt(
         self, notebook_id: str, conversation_id: str, attempt_id: str
     ) -> QuestionAttempt:
@@ -292,6 +442,67 @@ class ConversationStore:
             if row["status"] in ("accepted", "running"):
                 row = _set_attempt_status(connection, attempt_id, "stopped", "user_stopped")
             return _attempt(row)
+
+    def interrupt_attempt(
+        self,
+        notebook_id: str,
+        conversation_id: str,
+        attempt_id: str,
+        *,
+        owner_instance_id: str,
+    ) -> QuestionAttempt:
+        """Interrupt unfinished work when its owning client disconnects."""
+        _validate_conversation_ids(notebook_id, conversation_id)
+        validate_id(attempt_id)
+        _validate_attempt_owner(owner_instance_id)
+        with self._persistence._transaction() as connection:
+            row = _require_attempt(connection, notebook_id, conversation_id, attempt_id)
+            if row["owner_instance_id"] == owner_instance_id and row["status"] in (
+                "accepted",
+                "running",
+            ):
+                row = _set_attempt_status(
+                    connection, attempt_id, "interrupted", "client_disconnected"
+                )
+            return _attempt(row)
+
+    def fail_attempt(
+        self,
+        notebook_id: str,
+        conversation_id: str,
+        attempt_id: str,
+        *,
+        owner_instance_id: str,
+        busy: bool = False,
+    ) -> QuestionAttempt:
+        _validate_conversation_ids(notebook_id, conversation_id)
+        validate_id(attempt_id)
+        _validate_attempt_owner(owner_instance_id)
+        with self._persistence._transaction() as connection:
+            row = _require_attempt(connection, notebook_id, conversation_id, attempt_id)
+            if row["owner_instance_id"] == owner_instance_id and row["status"] in (
+                "accepted",
+                "running",
+            ):
+                row = _set_attempt_status(
+                    connection,
+                    attempt_id,
+                    "failed",
+                    "question_busy" if busy else "question_processing_failed",
+                )
+            return _attempt(row)
+
+    def open_answer_citation(
+        self, notebook_id: str, conversation_id: str, answer_id: str, ordinal: int
+    ) -> SavedPdfPassage:
+        _validate_conversation_ids(notebook_id, conversation_id)
+        validate_id(answer_id)
+        with self._persistence._transaction(write=False) as connection:
+            row = _visible_answer(connection, notebook_id, conversation_id, answer_id)
+            citations = read_checked_answer(connection, row).checked.citations
+            if not 0 <= ordinal < len(citations):
+                raise ConversationUnavailable()
+            return lookup_saved_pdf_passage(connection, notebook_id, citations[ordinal])
 
     def interrupt_abandoned_attempts(self, current_owner_instance_id: str) -> int:
         """Interrupt prior work at startup, with exclusive ownership of the library."""
@@ -346,6 +557,20 @@ def _require_attempt(
     return row
 
 
+def _visible_answer(
+    connection: sqlite3.Connection, notebook_id: str, conversation_id: str, answer_id: str
+) -> sqlite3.Row:
+    answer = connection.execute(
+        """SELECT a.* FROM qa_visible_answers a
+           JOIN qa_conversations c ON c.id=a.conversation_id
+           WHERE c.notebook_id=? AND c.id=? AND a.id=?""",
+        (notebook_id, conversation_id, answer_id),
+    ).fetchone()
+    if answer is None:
+        raise ConversationUnavailable()
+    return answer
+
+
 def _attempt_sources(
     connection: sqlite3.Connection, attempt_id: str
 ) -> tuple[ReadyQuestionPdf, ...]:
@@ -387,6 +612,24 @@ def _set_attempt_status(
     ).fetchone()
 
 
+def _versions_are_current(
+    connection: sqlite3.Connection, attempt: sqlite3.Row, saved: Sequence[ReadyQuestionPdf]
+) -> bool:
+    if len(saved) != attempt["selected_source_count"]:
+        return False
+    selected = tuple(SelectedPdf(pdf.source_id, pdf.source_version_id) for pdf in saved)
+    try:
+        current = resolve_question_selection(connection, attempt["notebook_id"], selected)
+    except QuestionSelectionError:
+        return False
+    # Once retrieval is done, a same-PDF index rebuild doesn't replace evidence.
+    return all(
+        (old.import_id, old.extraction_version_id, old.review_generation)
+        == (new.import_id, new.extraction_version_id, new.review_generation)
+        for old, new in zip(saved, current, strict=True)
+    )
+
+
 def _picker_ids(connection: sqlite3.Connection, conversation_id: str) -> tuple[str, ...]:
     return tuple(
         row["source_id"]
@@ -419,6 +662,7 @@ def _attempt(row: sqlite3.Row) -> QuestionAttempt:
         row["reason_code"],
         row["created_at"],
         row["updated_at"],
+        bool(row["checking_started"]),
     )
 
 

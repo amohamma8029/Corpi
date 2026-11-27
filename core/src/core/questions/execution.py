@@ -1,0 +1,167 @@
+"""Bounded interactive execution, separate from the PDF import runner."""
+
+import logging
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
+
+import anyio
+from starlette.concurrency import run_in_threadpool
+
+from core.questions.answers import CheckedAnswer
+from core.questions.citations import SavedPassageRef
+from core.questions.conversations import ConversationStore, QuestionAttempt, QuestionSubmission
+from core.questions.selection import ReadyQuestionPdf
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class RunningQuestion:
+    attempt: QuestionAttempt
+    notebook_id: str
+    text: str
+    selection: tuple[ReadyQuestionPdf, ...]
+    _store: ConversationStore
+
+    async def begin_checking(
+        self, passages: Sequence[SavedPassageRef], history_answer_ids: Sequence[str] = ()
+    ) -> bool:
+        return await run_in_threadpool(
+            self._store.begin_checking,
+            self.notebook_id,
+            self.attempt.conversation_id,
+            self.attempt.id,
+            owner_instance_id=self.attempt.owner_instance_id,
+            passages=passages,
+            history_answer_ids=history_answer_ids,
+        )
+
+
+# A worker must reap any child work before returning or leaving cancellation.
+QuestionWorker = Callable[[RunningQuestion], Awaitable[CheckedAnswer | None]]
+
+
+class QuestionExecution:
+    def __init__(
+        self,
+        store: ConversationStore,
+        owner_instance_id: str,
+        worker: QuestionWorker,
+        *,
+        capacity: int = 2,
+    ) -> None:
+        if capacity < 1:
+            raise ValueError("Interactive question capacity must be positive.")
+        self.store = store
+        self.owner_instance_id = owner_instance_id
+        self._worker = worker
+        self._capacity = capacity
+        self._running: dict[str, anyio.CancelScope] = {}
+
+    async def recover(self) -> None:
+        await run_in_threadpool(self.store.interrupt_abandoned_attempts, self.owner_instance_id)
+
+    async def status(self, notebook_id: str, attempt: QuestionAttempt) -> QuestionAttempt:
+        saved, _ = await run_in_threadpool(
+            self.store.load_attempt, notebook_id, attempt.conversation_id, attempt.id
+        )
+        return saved
+
+    async def stop(
+        self, notebook_id: str, conversation_id: str, attempt_id: str
+    ) -> QuestionAttempt:
+        stopped = await run_in_threadpool(
+            self.store.stop_attempt, notebook_id, conversation_id, attempt_id
+        )
+        if stopped.status == "stopped":
+            scope = self._running.get(attempt_id)
+            if scope is not None:
+                scope.cancel()
+        return stopped
+
+    async def disconnect(self, notebook_id: str, submission: QuestionSubmission) -> None:
+        if submission.created:
+            attempt = submission.attempt
+            await run_in_threadpool(
+                self.store.interrupt_attempt,
+                notebook_id,
+                attempt.conversation_id,
+                attempt.id,
+                owner_instance_id=self.owner_instance_id,
+            )
+
+    async def run(
+        self, notebook_id: str, submission: QuestionSubmission, text: str
+    ) -> QuestionAttempt:
+        attempt = submission.attempt
+        if not submission.created:
+            return await self.status(notebook_id, attempt)
+        if len(self._running) >= self._capacity:
+            return await self._failed(notebook_id, attempt, busy=True)
+
+        with anyio.CancelScope() as scope:
+            self._running[attempt.id] = scope
+            try:
+                await self._run_owned(notebook_id, attempt, text, scope)
+            finally:
+                del self._running[attempt.id]
+        return await self.status(notebook_id, attempt)
+
+    async def _run_owned(
+        self, notebook_id: str, attempt: QuestionAttempt, text: str, scope: anyio.CancelScope
+    ) -> None:
+        arguments = (notebook_id, attempt.conversation_id)
+        started = await run_in_threadpool(
+            self.store.begin_attempt,
+            *arguments,
+            attempt.id,
+            owner_instance_id=self.owner_instance_id,
+        )
+        if not started:
+            return
+        saved, selection = await run_in_threadpool(self.store.load_attempt, *arguments, attempt.id)
+        if saved.status != "running":
+            return
+        try:
+            answer: CheckedAnswer | None = None
+            async with anyio.create_task_group() as group:
+                group.start_soon(self._watch_invalidation, notebook_id, attempt, scope)
+                answer = await self._worker(
+                    RunningQuestion(saved, notebook_id, text, selection, self.store)
+                )
+                group.cancel_scope.cancel()
+            if answer is not None and answer.attempt_id == attempt.id:
+                completed = await run_in_threadpool(
+                    self.store.complete_checked_answer,
+                    *arguments,
+                    owner_instance_id=self.owner_instance_id,
+                    answer=answer,
+                )
+                if completed is not None:
+                    return
+        except Exception as error:
+            # Provider errors or model payloads are not safe to copy into logs.
+            logger.warning("Interactive question could not finish (%s)", type(error).__name__)
+        await self._failed(notebook_id, attempt)
+
+    async def _failed(
+        self, notebook_id: str, attempt: QuestionAttempt, *, busy: bool = False
+    ) -> QuestionAttempt:
+        return await run_in_threadpool(
+            self.store.fail_attempt,
+            notebook_id,
+            attempt.conversation_id,
+            attempt.id,
+            owner_instance_id=self.owner_instance_id,
+            busy=busy,
+        )
+
+    async def _watch_invalidation(
+        self, notebook_id: str, attempt: QuestionAttempt, scope: anyio.CancelScope
+    ) -> None:
+        # Source mutations may commit on an import or maintenance thread.
+        while True:
+            await anyio.sleep(0.25)
+            if (await self.status(notebook_id, attempt)).status != "running":
+                scope.cancel()
+                return

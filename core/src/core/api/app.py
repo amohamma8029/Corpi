@@ -14,10 +14,13 @@ from core.api.models import router as models_router
 from core.api.notebooks import router as notebooks_router
 from core.api.pdfs import router as pdfs_router
 from core.api.providers import router as providers_router
+from core.api.questions import router as questions_router
 from core.api.routes import router
 from core.api.search import router as search_router
 from core.persistence.store import PersistenceStore
 from core.providers.service import ProviderService
+from core.questions.conversations import ConversationStore
+from core.questions.execution import QuestionExecution
 from core.search.query import QueryService
 
 
@@ -49,6 +52,8 @@ def create_app(
     notebook_models: object | None = None,
     provider_service: ProviderService | None = None,
     search_queries: QueryService | None = None,
+    questions: ConversationStore | None = None,
+    question_execution: QuestionExecution | None = None,
 ) -> FastAPI:
     """Build the core FastAPI app.
 
@@ -64,6 +69,8 @@ def create_app(
         services = (pdf_ingest, model_setup, runner, sweeper)
         started: list[LifecycleService] = []
         try:
+            if question_execution is not None:
+                await question_execution.recover()
             for service in services:
                 if service is None:
                     continue
@@ -115,6 +122,8 @@ def create_app(
     app.state.model_setup = model_setup
     app.state.notebook_models = notebook_models
     app.state.provider_service = provider_service
+    app.state.questions = question_execution.store if question_execution is not None else questions
+    app.state.question_execution = question_execution
     app.state.search_queries = search_queries or (
         QueryService(store, store.database.config.data_dir / "models") if store else None
     )
@@ -129,4 +138,5 @@ def create_app(
     app.include_router(models_router)
     app.include_router(providers_router)
     app.include_router(search_router)
+    app.include_router(questions_router)
     return app

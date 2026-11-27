@@ -19,6 +19,7 @@ from core.persistence.models import new_id
 from core.persistence.store import PersistenceStore
 from core.providers.credentials import KeyringCredentialStore
 from core.providers.service import ProviderService
+from core.questions.conversations import ConversationStore
 from core.search.handoff import SearchCoordinator
 from core.search.install import ModelSetupService
 from core.search.preparation import build_search_steps
@@ -99,6 +100,7 @@ def main() -> None:
 
         store = PersistenceStore(database)
         owner_instance_id = f"core-{new_id()}"
+        questions = ConversationStore.open_installed(store, owner_instance_id)
         fingerprint_locks = FingerprintLockCoordinator()
         step_sets = register_pdf_extract_steps(store)
         models_directory = database_config.data_dir / "models"
@@ -138,6 +140,7 @@ def main() -> None:
             model_setup=model_setup,
             notebook_models=notebook_models,
             provider_service=provider_service,
+            questions=questions,
         )
         config = uvicorn.Config(
             app,

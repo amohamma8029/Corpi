@@ -58,6 +58,7 @@ from core.persistence.models import (
     validate_sha256,
     validate_utc_timestamp,
 )
+from core.questions.retention import require_pdf_not_used_by_saved_work
 
 
 class PersistenceStore:
@@ -808,6 +809,7 @@ class PersistenceStore:
                 raise ConflictingWriteError(
                     "PDF import is still required by an active processing job"
                 )
+            require_pdf_not_used_by_saved_work(connection, import_id)
             connection.execute(
                 """INSERT INTO pdf_import_trash(
                        import_id,source_id,trashed_at,purge_deadline_at,file_removed_at,updated_at
@@ -833,6 +835,12 @@ class PersistenceStore:
                 (now,),
             ).fetchall()
             return tuple(_pdf_import_trash(row) for row in rows)
+
+    def require_pdf_history_removable(self, import_id: str) -> None:
+        """Recheck saved work even when resuming an existing file reservation."""
+        validate_id(import_id)
+        with self.database.connect() as connection:
+            require_pdf_not_used_by_saved_work(connection, import_id)
 
     def mark_pdf_import_file_cleanup_complete(self, import_id: str) -> None:
         validate_id(import_id)
@@ -881,6 +889,7 @@ class PersistenceStore:
             )
             if expired is None:
                 raise ConflictingWriteError("PDF import is not eligible for physical removal")
+            require_pdf_not_used_by_saved_work(connection, import_id)
             state = _fetchone(
                 connection,
                 "SELECT * FROM source_pdf_state WHERE source_id=?",
@@ -947,6 +956,7 @@ class PersistenceStore:
                 raise ConflictingWriteError("PDF import trash retention has not expired")
             if trash["file_removed_at"] is None or trash["snapshots_removed_at"] is None:
                 raise PersistenceError("PDF import purge phases are incomplete")
+            require_pdf_not_used_by_saved_work(connection, import_id)
             item = _require_row(
                 _fetchone(connection, "SELECT * FROM pdf_imports WHERE id=?", (import_id,))
             )

@@ -626,6 +626,211 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/notebooks/{notebook_id}/conversations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Conversations */
+        get: operations["list_conversations_notebooks__notebook_id__conversations_get"];
+        put?: never;
+        /** Create Conversation */
+        post: operations["create_conversation_notebooks__notebook_id__conversations_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/notebooks/{notebook_id}/conversations/{conversation_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Open Conversation */
+        get: operations["open_conversation_notebooks__notebook_id__conversations__conversation_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/notebooks/{notebook_id}/conversations/{conversation_id}/picker": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Save Picker */
+        put: operations["save_picker_notebooks__notebook_id__conversations__conversation_id__picker_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/notebooks/{notebook_id}/conversations/{conversation_id}/questions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Submit Question */
+        post: operations["submit_question_notebooks__notebook_id__conversations__conversation_id__questions_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/notebooks/{notebook_id}/conversations/{conversation_id}/questions/{attempt_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Question Status */
+        get: operations["question_status_notebooks__notebook_id__conversations__conversation_id__questions__attempt_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/notebooks/{notebook_id}/conversations/{conversation_id}/questions/{attempt_id}/stop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Stop Question */
+        post: operations["stop_question_notebooks__notebook_id__conversations__conversation_id__questions__attempt_id__stop_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/notebooks/{notebook_id}/conversations/{conversation_id}/answers/{answer_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Open Answer */
+        get: operations["open_answer_notebooks__notebook_id__conversations__conversation_id__answers__answer_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/notebooks/{notebook_id}/conversations/{conversation_id}/answers/{answer_id}/note": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Save Note */
+        post: operations["save_note_notebooks__notebook_id__conversations__conversation_id__answers__answer_id__note_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/notebooks/{notebook_id}/notes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Notes */
+        get: operations["list_notes_notebooks__notebook_id__notes_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/notebooks/{notebook_id}/notes/{note_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Open Note */
+        get: operations["open_note_notebooks__notebook_id__notes__note_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/notebooks/{notebook_id}/conversations/{conversation_id}/answers/{answer_id}/citations/{ordinal}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Open Answer Citation */
+        get: operations["open_answer_citation_notebooks__notebook_id__conversations__conversation_id__answers__answer_id__citations__ordinal__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/notebooks/{notebook_id}/conversations/{conversation_id}/answers/{answer_id}/citations/{ordinal}/pdf": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Open Answer Citation Pdf */
+        get: operations["open_answer_citation_pdf_notebooks__notebook_id__conversations__conversation_id__answers__answer_id__citations__ordinal__pdf_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -686,6 +891,90 @@ export interface components {
             can_cancel: boolean;
             /** Requires Upload */
             requires_upload: boolean;
+        };
+        /** AttemptStatus */
+        AttemptStatus: {
+            /** Id */
+            id: string;
+            /** Conversation Id */
+            conversation_id: string;
+            /** Question Message Id */
+            question_message_id: string;
+            /** Status */
+            status: string;
+            /** Reason Code */
+            reason_code: string | null;
+            /** Checking Started */
+            checking_started: boolean;
+            /** Updated At */
+            updated_at: string;
+        };
+        /**
+         * CheckedAnswer
+         * @description Internal result of answer checking; never constructed from an HTTP request.
+         */
+        CheckedAnswer: {
+            /** Attempt Id */
+            attempt_id: string;
+            /** Schema Version */
+            schema_version: number;
+            /** Rendering Version */
+            rendering_version: number;
+            /** Payload Json */
+            payload_json: string;
+            /** Retrieval Settings Json */
+            retrieval_settings_json: string;
+            /** Citations */
+            citations: components["schemas"]["SavedPassageRef"][];
+        };
+        /** Conversation */
+        Conversation: {
+            /** Id */
+            id: string;
+            /** Notebook Id */
+            notebook_id: string;
+            /** Title */
+            title: string;
+            /** Picker Revision */
+            picker_revision: number;
+            /** Created At */
+            created_at: string;
+            /** Updated At */
+            updated_at: string;
+        };
+        /** ConversationCreate */
+        ConversationCreate: {
+            /** Title */
+            title: string;
+        };
+        /** ConversationMessage */
+        ConversationMessage: {
+            /** Id */
+            id: string;
+            /** Ordinal */
+            ordinal: number;
+            /** Role */
+            role: string;
+            /** User Text */
+            user_text: string | null;
+            /** Created At */
+            created_at: string;
+            /** Attempt Id */
+            attempt_id: string | null;
+            /** Attempt Status */
+            attempt_status: string | null;
+            /** Attempt Reason Code */
+            attempt_reason_code: string | null;
+            /** Answer Id */
+            answer_id: string | null;
+        };
+        /** ConversationView */
+        ConversationView: {
+            conversation: components["schemas"]["Conversation"];
+            /** Selected Source Ids */
+            selected_source_ids: string[];
+            /** Messages */
+            messages: components["schemas"]["ConversationMessage"][];
         };
         /** ExtractionPagePayload */
         ExtractionPagePayload: {
@@ -767,6 +1056,9 @@ export interface components {
             /** Is Pending */
             is_pending: boolean;
         };
+        JSONValue: boolean | number | string | components["schemas"]["JSONValue"][] | {
+            [key: string]: components["schemas"]["JSONValue"];
+        } | null;
         /** JobAttemptPayload */
         JobAttemptPayload: {
             /** Step Key */
@@ -855,6 +1147,15 @@ export interface components {
             /** Generation */
             generation: number;
         };
+        /** Note */
+        Note: {
+            /** Id */
+            id: string;
+            /** Answer Id */
+            answer_id: string;
+            /** Created At */
+            created_at: string;
+        };
         /** NotebookCreate */
         NotebookCreate: {
             /** Title */
@@ -906,6 +1207,18 @@ export interface components {
             created_at: string;
             /** Updated At */
             updated_at: string;
+        };
+        /** OpenNote */
+        OpenNote: {
+            note: components["schemas"]["Note"];
+            answer: components["schemas"]["SavedAnswer"];
+        };
+        /** PickerUpdate */
+        PickerUpdate: {
+            /** Expected Revision */
+            expected_revision: number;
+            /** Source Ids */
+            source_ids: string[];
         };
         /** PreparationAction */
         PreparationAction: {
@@ -1034,6 +1347,17 @@ export interface components {
             /** Created At */
             created_at: string;
         };
+        /** QuestionSubmit */
+        QuestionSubmit: {
+            /** Submission Id */
+            submission_id: string;
+            /** Text */
+            text: string;
+            /** Picker Revision */
+            picker_revision: number;
+            /** Selected */
+            selected: components["schemas"]["SelectedPdf"][];
+        };
         /** ResumePreparation */
         ResumePreparation: {
             /** Job Id */
@@ -1047,6 +1371,46 @@ export interface components {
             decision: string;
             /** Generation */
             generation: number;
+        };
+        /** SavedAnswer */
+        SavedAnswer: {
+            /** Id */
+            id: string;
+            /** Message Id */
+            message_id: string;
+            checked: components["schemas"]["CheckedAnswer"];
+        };
+        /** SavedPassageRef */
+        SavedPassageRef: {
+            /** Source Id */
+            source_id: string;
+            /** Source Version Id */
+            source_version_id: string;
+            /** Passage Id */
+            passage_id: string;
+            /** Text Range */
+            text_range?: [
+                number,
+                number
+            ] | null;
+        };
+        /** SavedPdfPassage */
+        SavedPdfPassage: {
+            reference: components["schemas"]["SavedPassageRef"];
+            /** Import Id */
+            import_id: string;
+            /** Extraction Version Id */
+            extraction_version_id: string;
+            /** Page Number */
+            page_number: number;
+            /** Quote */
+            quote: string;
+            /** Location Format Version */
+            location_format_version: number;
+            /** Location */
+            location: {
+                [key: string]: components["schemas"]["JSONValue"];
+            };
         };
         /** SearchCitation */
         SearchCitation: {
@@ -1128,6 +1492,13 @@ export interface components {
             notebook_id: string;
             /** Revision */
             revision: string;
+        };
+        /** SelectedPdf */
+        SelectedPdf: {
+            /** Source Id */
+            source_id: string;
+            /** Source Version Id */
+            source_version_id: string;
         };
         /** SourcePayload */
         SourcePayload: {
@@ -2408,6 +2779,439 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SearchResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_conversations_notebooks__notebook_id__conversations_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                notebook_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Conversation"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_conversation_notebooks__notebook_id__conversations_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                notebook_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConversationCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Conversation"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    open_conversation_notebooks__notebook_id__conversations__conversation_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                notebook_id: string;
+                conversation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConversationView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    save_picker_notebooks__notebook_id__conversations__conversation_id__picker_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                notebook_id: string;
+                conversation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PickerUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Conversation"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    submit_question_notebooks__notebook_id__conversations__conversation_id__questions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                notebook_id: string;
+                conversation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["QuestionSubmit"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/x-ndjson": string;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    question_status_notebooks__notebook_id__conversations__conversation_id__questions__attempt_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                notebook_id: string;
+                conversation_id: string;
+                attempt_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AttemptStatus"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    stop_question_notebooks__notebook_id__conversations__conversation_id__questions__attempt_id__stop_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                notebook_id: string;
+                conversation_id: string;
+                attempt_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AttemptStatus"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    open_answer_notebooks__notebook_id__conversations__conversation_id__answers__answer_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                notebook_id: string;
+                conversation_id: string;
+                answer_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SavedAnswer"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    save_note_notebooks__notebook_id__conversations__conversation_id__answers__answer_id__note_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                notebook_id: string;
+                conversation_id: string;
+                answer_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Note"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_notes_notebooks__notebook_id__notes_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                notebook_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Note"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    open_note_notebooks__notebook_id__notes__note_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                notebook_id: string;
+                note_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpenNote"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    open_answer_citation_notebooks__notebook_id__conversations__conversation_id__answers__answer_id__citations__ordinal__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                notebook_id: string;
+                conversation_id: string;
+                answer_id: string;
+                ordinal: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SavedPdfPassage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    open_answer_citation_pdf_notebooks__notebook_id__conversations__conversation_id__answers__answer_id__citations__ordinal__pdf_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                notebook_id: string;
+                conversation_id: string;
+                answer_id: string;
+                ordinal: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/pdf": string;
                 };
             };
             /** @description Validation Error */
