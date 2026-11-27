@@ -7,8 +7,8 @@ import json
 import sqlite3
 import threading
 from collections import defaultdict
-from collections.abc import Callable
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -41,6 +41,18 @@ class QueryService:
         self.session_factory = session_factory
         # Admission only, not a data lock. Concurrent word searches stay available.
         self._meaning_query = threading.BoundedSemaphore(1)
+
+    @contextmanager
+    def meaning_query_slot(self) -> Iterator[None]:
+        """Share Meaning capacity with a caller that owns its own embedding session."""
+        if not self._meaning_query.acquire(blocking=False):
+            raise SearchFailure(
+                "search_busy", "Another meaning search is running. Please retry shortly.", 503
+            )
+        try:
+            yield
+        finally:
+            self._meaning_query.release()
 
     def _scope(
         self, notebook_id: str, connection: sqlite3.Connection | None = None
@@ -176,29 +188,27 @@ class QueryService:
                 raise SearchFailure(
                     "model_not_installed", "Download the notebook model in Local search first."
                 )
-            if not self._meaning_query.acquire(blocking=False):
-                raise SearchFailure(
-                    "search_busy", "Another meaning search is running. Please retry shortly.", 503
-                )
             try:
-                # One owned session at a time. Old and new generations retain
-                # their saved runtime choices, even in the same notebook.
-                for (arena, spinning, threads), representations in runtime_groups.items():
-                    options = {} if threads is None else {"openblas_threads": threads}
-                    with self.session_factory(
-                        self.models_directory / profile.identity,
-                        profile,
-                        load_timeout=120,
-                        memory_limit=1024**3,
-                        memory_arena=arena,
-                        stop_spinning=spinning,
-                        **options,
-                    ) as session:
-                        for representation, versions in representations.items():
-                            encoded = encode_query(session, query, representation, timeout=120)
-                            hits.extend(
-                                storage.search_encoded(notebook_id, versions, encoded, limit=limit)
-                            )
+                with self.meaning_query_slot():
+                    # Old and new generations retain their saved runtime choices.
+                    for (arena, spinning, threads), representations in runtime_groups.items():
+                        options = {} if threads is None else {"openblas_threads": threads}
+                        with self.session_factory(
+                            self.models_directory / profile.identity,
+                            profile,
+                            load_timeout=120,
+                            memory_limit=1024**3,
+                            memory_arena=arena,
+                            stop_spinning=spinning,
+                            **options,
+                        ) as session:
+                            for representation, versions in representations.items():
+                                encoded = encode_query(session, query, representation, timeout=120)
+                                hits.extend(
+                                    storage.search_encoded(
+                                        notebook_id, versions, encoded, limit=limit
+                                    )
+                                )
             except EmbeddingFailure as error:
                 if error.code in {"model_input_too_long", "invalid_embedding_input"}:
                     raise ValueError("invalid_search_query") from None
@@ -209,8 +219,6 @@ class QueryService:
                 raise SearchFailure(
                     "embedding_timeout", "The local search worker reached its time limit.", 503
                 ) from None
-            finally:
-                self._meaning_query.release()
         return {
             "notebook_id": notebook_id,
             "mode": mode,
