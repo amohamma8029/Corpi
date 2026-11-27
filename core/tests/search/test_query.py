@@ -139,14 +139,11 @@ def test_missing_model_busy_and_failed_worker_are_explicit_and_release_admission
         service.search(notebook, "rainfall", "meaning")
     assert error.value.code == "model_not_installed"
     install(store, "bge-small-en")
-    assert service._meaning_query.acquire(blocking=False)
-    try:
+    with service.meaning_query_slot():
         with pytest.raises(SearchFailure) as error:
             service.search(notebook, "rainfall", "meaning")
         assert error.value.code == "search_busy"
         assert service.search(notebook, "rainfall", "words")["results"]
-    finally:
-        service._meaning_query.release()
     for _ in range(2):
         with pytest.raises(SearchFailure) as error:
             service.search(notebook, "rainfall", "meaning")
