@@ -13,11 +13,25 @@ def require_pdf_not_used_by_saved_work(connection: sqlite3.Connection, import_id
     if installed is None:
         return
     used = connection.execute(
-        """SELECT 1 FROM pdf_imports p JOIN qa_used_versions u
-               ON u.source_id=p.source_id AND u.source_version_id=p.source_version_id
-           JOIN qa_answers a ON a.attempt_id=u.attempt_id
-           WHERE p.id=? LIMIT 1""",
+        """SELECT 1 FROM pdf_imports p WHERE p.id=? AND (
+               EXISTS(
+                   SELECT 1 FROM qa_used_versions u
+                   WHERE u.source_id=p.source_id AND u.source_version_id=p.source_version_id
+                     AND (
+                         EXISTS(SELECT 1 FROM qa_answers a WHERE a.attempt_id=u.attempt_id)
+                         OR EXISTS(
+                             SELECT 1 FROM qa_citation_check_failures f
+                             WHERE f.attempt_id=u.attempt_id
+                         )
+                     )
+               ) OR EXISTS(
+                   SELECT 1 FROM qa_follow_up_versions u
+                   WHERE u.source_id=p.source_id AND u.source_version_id=p.source_version_id
+               )
+           )""",
         (import_id,),
     ).fetchone()
     if used is not None:
-        raise ConflictingWriteError("This PDF version is still needed by a saved answer.")
+        raise ConflictingWriteError(
+            "This PDF version is still needed by a saved answer, check, or follow-up."
+        )

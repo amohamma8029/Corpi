@@ -9,7 +9,13 @@ from starlette.concurrency import run_in_threadpool
 
 from core.questions.answers import CheckedAnswer
 from core.questions.citations import SavedPassageRef
-from core.questions.conversations import ConversationStore, QuestionAttempt, QuestionSubmission
+from core.questions.conversations import (
+    ConversationStore,
+    QuestionAttempt,
+    QuestionHistory,
+    QuestionSubmission,
+)
+from core.questions.history import FollowUpContext
 from core.questions.selection import ReadyQuestionPdf
 
 logger = logging.getLogger(__name__)
@@ -23,17 +29,72 @@ class RunningQuestion:
     selection: tuple[ReadyQuestionPdf, ...]
     _store: ConversationStore
 
-    async def begin_checking(
-        self, passages: Sequence[SavedPassageRef], history_answer_ids: Sequence[str] = ()
+    async def begin_generation(
+        self,
+        passages: Sequence[SavedPassageRef],
+        history_answer_ids: Sequence[str] = (),
+        *,
+        history_context_id: str | None = None,
     ) -> bool:
         return await run_in_threadpool(
-            self._store.begin_checking,
+            self._store.begin_generation,
             self.notebook_id,
             self.attempt.conversation_id,
             self.attempt.id,
             owner_instance_id=self.attempt.owner_instance_id,
             passages=passages,
             history_answer_ids=history_answer_ids,
+            history_context_id=history_context_id,
+        )
+
+    async def begin_checking(self) -> bool:
+        return await run_in_threadpool(
+            self._store.begin_checking,
+            self.notebook_id,
+            self.attempt.conversation_id,
+            self.attempt.id,
+            owner_instance_id=self.attempt.owner_instance_id,
+        )
+
+    async def load_history(self) -> QuestionHistory:
+        return await run_in_threadpool(
+            self._store.load_question_history,
+            self.notebook_id,
+            self.attempt.conversation_id,
+            self.attempt.id,
+        )
+
+    async def save_context(
+        self,
+        *,
+        through_ordinal: int,
+        schema_version: int,
+        payload_json: str,
+        history_answer_ids: Sequence[str],
+        reused_context_id: str | None = None,
+    ) -> FollowUpContext | None:
+        return await run_in_threadpool(
+            self._store.save_question_context,
+            self.notebook_id,
+            self.attempt.conversation_id,
+            self.attempt.id,
+            owner_instance_id=self.attempt.owner_instance_id,
+            through_ordinal=through_ordinal,
+            schema_version=schema_version,
+            payload_json=payload_json,
+            history_answer_ids=history_answer_ids,
+            reused_context_id=reused_context_id,
+        )
+
+    async def record_citation_check_failure(self, check_number: int, reason_code: str) -> bool:
+        return await run_in_threadpool(
+            self._store.record_citation_check_failure,
+            self.notebook_id,
+            self.attempt.conversation_id,
+            self.attempt.id,
+            owner_instance_id=self.attempt.owner_instance_id,
+            check_number=check_number,
+            reason_code=reason_code,
         )
 
 
@@ -90,9 +151,7 @@ class QuestionExecution:
                 owner_instance_id=self.owner_instance_id,
             )
 
-    async def run(
-        self, notebook_id: str, submission: QuestionSubmission, text: str
-    ) -> QuestionAttempt:
+    async def run(self, notebook_id: str, submission: QuestionSubmission) -> QuestionAttempt:
         attempt = submission.attempt
         if not submission.created:
             return await self.status(notebook_id, attempt)
@@ -102,7 +161,7 @@ class QuestionExecution:
         with anyio.CancelScope() as scope:
             self._running[attempt.id] = scope
             try:
-                await self._run_owned(notebook_id, attempt, text, scope)
+                await self._run_owned(notebook_id, attempt, submission.text, scope)
             finally:
                 del self._running[attempt.id]
         return await self.status(notebook_id, attempt)
