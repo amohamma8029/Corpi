@@ -695,6 +695,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/notebooks/{notebook_id}/conversations/{conversation_id}/questions/{attempt_id}/ask-again": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Ask Again */
+        post: operations["ask_again_notebooks__notebook_id__conversations__conversation_id__questions__attempt_id__ask_again_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/notebooks/{notebook_id}/conversations/{conversation_id}/questions/{attempt_id}": {
         parameters: {
             query?: never;
@@ -904,8 +921,14 @@ export interface components {
             status: string;
             /** Reason Code */
             reason_code: string | null;
+            /** Generation Started */
+            generation_started: boolean;
             /** Checking Started */
             checking_started: boolean;
+            /** Retry Of Attempt Id */
+            retry_of_attempt_id: string | null;
+            /** May Have Prior Charge */
+            may_have_prior_charge: boolean;
             /** Updated At */
             updated_at: string;
         };
@@ -1347,16 +1370,25 @@ export interface components {
             /** Created At */
             created_at: string;
         };
-        /** QuestionSubmit */
-        QuestionSubmit: {
+        /** QuestionRetry */
+        QuestionRetry: {
             /** Submission Id */
             submission_id: string;
-            /** Text */
-            text: string;
             /** Picker Revision */
             picker_revision: number;
             /** Selected */
             selected: components["schemas"]["SelectedPdf"][];
+        };
+        /** QuestionSubmit */
+        QuestionSubmit: {
+            /** Submission Id */
+            submission_id: string;
+            /** Picker Revision */
+            picker_revision: number;
+            /** Selected */
+            selected: components["schemas"]["SelectedPdf"][];
+            /** Text */
+            text: string;
         };
         /** ResumePreparation */
         ResumePreparation: {
@@ -2939,6 +2971,43 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["QuestionSubmit"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/x-ndjson": string;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    ask_again_notebooks__notebook_id__conversations__conversation_id__questions__attempt_id__ask_again_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                notebook_id: string;
+                conversation_id: string;
+                attempt_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["QuestionRetry"];
             };
         };
         responses: {

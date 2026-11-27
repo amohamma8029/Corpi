@@ -6,8 +6,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from core.persistence.errors import ConflictingWriteError
-from core.persistence.models import decode_json, new_id, validate_id
+from core.persistence.models import decode_json, new_id
 from core.questions.citations import SavedPassageRef, lookup_saved_pdf_passage
+from core.questions.history import context_versions, history_answer_versions
 from core.questions.selection import ReadyQuestionPdf
 
 
@@ -43,12 +44,13 @@ class OpenNote:
     answer: SavedAnswer
 
 
-def record_check_inputs(
+def record_generation_inputs(
     connection: sqlite3.Connection,
     attempt: sqlite3.Row,
     selection: Sequence[ReadyQuestionPdf],
     passages: Sequence[SavedPassageRef],
     history_answer_ids: Sequence[str],
+    history_context_id: str | None,
 ) -> None:
     """Record direct input and dependencies of the saved answers actually reused."""
     attempt_id = attempt["id"]
@@ -72,25 +74,16 @@ def record_check_inputs(
             ranges.append(reference.text_range)
 
     versions = {(source_id, version_id) for source_id, version_id, _ in direct}
-    for answer_id in dict.fromkeys(history_answer_ids):
-        validate_id(answer_id)
-        answer = connection.execute(
-            """SELECT a.attempt_id FROM qa_visible_answers a
-               JOIN qa_messages m ON m.id=a.message_id
-               WHERE a.id=? AND a.conversation_id=? AND m.ordinal<=?""",
-            (answer_id, attempt["conversation_id"], attempt["history_through_ordinal"]),
-        ).fetchone()
-        if answer is None:
-            raise ConflictingWriteError(
-                "A reused answer is outside the question's visible history."
-            )
-        versions.update(
-            (row["source_id"], row["source_version_id"])
-            for row in connection.execute(
-                "SELECT source_id,source_version_id FROM qa_used_versions WHERE attempt_id=?",
-                (answer["attempt_id"],),
-            )
+    versions.update(
+        history_answer_versions(
+            connection,
+            attempt["conversation_id"],
+            attempt["history_through_ordinal"],
+            history_answer_ids,
         )
+    )
+    if history_context_id is not None:
+        versions.update(context_versions(connection, attempt, history_context_id))
 
     connection.executemany(
         """INSERT INTO qa_used_versions(attempt_id,source_id,source_version_id) VALUES(?,?,?)""",

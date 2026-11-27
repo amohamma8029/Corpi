@@ -16,10 +16,16 @@ from core.questions.answers import (
     SavedAnswer,
     has_unavailable_used_version,
     read_checked_answer,
-    record_check_inputs,
+    record_generation_inputs,
     save_checked_answer,
 )
 from core.questions.citations import SavedPassageRef, SavedPdfPassage, lookup_saved_pdf_passage
+from core.questions.history import (
+    FollowUpContext,
+    latest_context_id,
+    load_context,
+    save_follow_up_context,
+)
 from core.questions.selection import (
     QuestionSelectionError,
     ReadyQuestionPdf,
@@ -64,6 +70,12 @@ class ConversationView:
 
 
 @dataclass(frozen=True, slots=True)
+class QuestionHistory:
+    messages: tuple[ConversationMessage, ...]
+    context: FollowUpContext | None
+
+
+@dataclass(frozen=True, slots=True)
 class QuestionAttempt:
     id: str
     conversation_id: str
@@ -74,12 +86,16 @@ class QuestionAttempt:
     reason_code: str | None
     created_at: str
     updated_at: str
+    generation_started: bool
     checking_started: bool
+    retry_of_attempt_id: str | None
+    may_have_prior_charge: bool
 
 
 @dataclass(frozen=True, slots=True)
 class QuestionSubmission:
     attempt: QuestionAttempt
+    text: str
     # Only the caller that created the attempt may dispatch it, after commit.
     created: bool
 
@@ -133,20 +149,10 @@ class ConversationStore:
         _validate_conversation_ids(notebook_id, conversation_id)
         with self._persistence._transaction(write=False) as connection:
             row = _require_conversation(connection, notebook_id, conversation_id)
-            messages = connection.execute(
-                """SELECT m.id,m.ordinal,m.role,m.user_text,m.created_at,
-                          q.id,q.status,q.reason_code,a.id
-                   FROM qa_messages m LEFT JOIN qa_attempts q
-                       ON q.question_message_id=m.id AND q.conversation_id=m.conversation_id
-                   LEFT JOIN qa_visible_answers a ON a.message_id=m.id
-                   WHERE m.conversation_id=? AND (m.role='user' OR a.id IS NOT NULL)
-                   ORDER BY m.ordinal""",
-                (conversation_id,),
-            )
             return ConversationView(
                 _conversation(row),
                 _picker_ids(connection, conversation_id),
-                tuple(ConversationMessage(*message) for message in messages),
+                _visible_messages(connection, conversation_id, row["last_message_ordinal"]),
             )
 
     def update_picker(
@@ -205,24 +211,45 @@ class ConversationStore:
         *,
         submission_id: str,
         owner_instance_id: str,
-        text: str,
+        text: str | None,
         picker_revision: int,
         selected: Sequence[SelectedPdf],
+        retry_of_attempt_id: str | None = None,
     ) -> QuestionSubmission:
         """Save the question, history boundary and exact versions before returning."""
         _validate_conversation_ids(notebook_id, conversation_id)
         validate_id(submission_id)
         _validate_attempt_owner(owner_instance_id)
-        if not text.strip():
+        if retry_of_attempt_id is not None:
+            validate_id(retry_of_attempt_id)
+            if text is not None:
+                raise ValueError("Ask again uses the original question text.")
+        elif text is None or not text.strip():
             raise ValueError("question text must not be empty")
         selected = tuple(selected)
         for pdf in selected:
             validate_id(pdf.source_id)
             validate_id(pdf.source_version_id)
-        fingerprint = _submission_fingerprint(text, picker_revision, selected)
-
         with self._persistence._transaction() as connection:
             conversation = _require_conversation(connection, notebook_id, conversation_id)
+            prior_charge = False
+            if retry_of_attempt_id is not None:
+                earlier = _require_attempt(
+                    connection, notebook_id, conversation_id, retry_of_attempt_id
+                )
+                if earlier["status"] in ("accepted", "running"):
+                    raise ConflictingWriteError("Stop the earlier question before asking again.")
+                text = connection.execute(
+                    "SELECT user_text FROM qa_messages WHERE id=?",
+                    (earlier["question_message_id"],),
+                ).fetchone()["user_text"]
+                # A generation admission may have reached the provider even if no reply was saved.
+                # The provider receipt will refine this once the shared admission boundary lands.
+                prior_charge = bool(earlier["generation_started"])
+            assert text is not None
+            fingerprint = _submission_fingerprint(
+                text, picker_revision, selected, retry_of_attempt_id
+            )
             previous = connection.execute(
                 "SELECT * FROM qa_attempts WHERE conversation_id=? AND submission_id=?",
                 (conversation_id, submission_id),
@@ -232,7 +259,7 @@ class ConversationStore:
                     raise ConflictingWriteError(
                         "The submission ID already belongs to a different question."
                     )
-                return QuestionSubmission(_attempt(previous), created=False)
+                return QuestionSubmission(_attempt(previous), text, created=False)
 
             if conversation["picker_revision"] != picker_revision or tuple(
                 pdf.source_id for pdf in selected
@@ -244,6 +271,7 @@ class ConversationStore:
             now = utc_timestamp()
             message_id, attempt_id = new_id(), new_id()
             history_end = conversation["last_message_ordinal"]
+            history_context_id = latest_context_id(connection, conversation_id, history_end)
             connection.execute(
                 """INSERT INTO qa_messages(id,conversation_id,ordinal,role,user_text,created_at)
                    VALUES(?,?,?,'user',?,?)""",
@@ -251,20 +279,24 @@ class ConversationStore:
             )
             row = connection.execute(
                 """INSERT INTO qa_attempts(
-                       id,conversation_id,notebook_id,question_message_id,submission_id,
-                       submission_sha256,owner_instance_id,history_through_ordinal,
-                       selected_source_count,status,
-                       created_at,updated_at
-                   ) VALUES(?,?,?,?,?,?,?,?,?,'accepted',?,?) RETURNING *""",
+                        id,conversation_id,notebook_id,question_message_id,submission_id,
+                        retry_of_attempt_id,may_have_prior_charge,submission_sha256,
+                        owner_instance_id,history_through_ordinal,
+                        history_context_id,selected_source_count,status,
+                        created_at,updated_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'accepted',?,?) RETURNING *""",
                 (
                     attempt_id,
                     conversation_id,
                     notebook_id,
                     message_id,
                     submission_id,
+                    retry_of_attempt_id,
+                    prior_charge,
                     fingerprint,
                     owner_instance_id,
                     history_end,
+                    history_context_id,
                     len(exact),
                     now,
                     now,
@@ -275,7 +307,7 @@ class ConversationStore:
                 "UPDATE qa_conversations SET last_message_ordinal=?,updated_at=? WHERE id=?",
                 (history_end + 1, now, conversation_id),
             )
-            return QuestionSubmission(_attempt(row), created=True)
+            return QuestionSubmission(_attempt(row), text, created=True)
 
     def load_attempt(
         self, notebook_id: str, conversation_id: str, attempt_id: str
@@ -285,6 +317,52 @@ class ConversationStore:
         with self._persistence._transaction(write=False) as connection:
             row = _require_attempt(connection, notebook_id, conversation_id, attempt_id)
             return _attempt(row), _attempt_sources(connection, attempt_id)
+
+    def load_question_history(
+        self, notebook_id: str, conversation_id: str, attempt_id: str
+    ) -> QuestionHistory:
+        """Read only messages and the context revision available at acceptance."""
+        _validate_conversation_ids(notebook_id, conversation_id)
+        validate_id(attempt_id)
+        with self._persistence._transaction(write=False) as connection:
+            row = _require_attempt(connection, notebook_id, conversation_id, attempt_id)
+            context_id = row["history_context_id"]
+            return QuestionHistory(
+                _visible_messages(connection, conversation_id, row["history_through_ordinal"]),
+                load_context(connection, conversation_id, context_id)
+                if context_id is not None
+                else None,
+            )
+
+    def save_question_context(
+        self,
+        notebook_id: str,
+        conversation_id: str,
+        attempt_id: str,
+        *,
+        owner_instance_id: str,
+        through_ordinal: int,
+        schema_version: int,
+        payload_json: str,
+        history_answer_ids: Sequence[str],
+        reused_context_id: str | None = None,
+    ) -> FollowUpContext | None:
+        _validate_conversation_ids(notebook_id, conversation_id)
+        validate_id(attempt_id)
+        _validate_attempt_owner(owner_instance_id)
+        with self._persistence._transaction() as connection:
+            row = _require_attempt(connection, notebook_id, conversation_id, attempt_id)
+            if row["status"] != "running" or row["owner_instance_id"] != owner_instance_id:
+                return None
+            return save_follow_up_context(
+                connection,
+                row,
+                through_ordinal=through_ordinal,
+                schema_version=schema_version,
+                payload_json=payload_json,
+                history_answer_ids=history_answer_ids,
+                reused_context_id=reused_context_id,
+            )
 
     def begin_attempt(
         self,
@@ -311,7 +389,7 @@ class ConversationStore:
             _set_attempt_status(connection, attempt_id, "running", None)
             return True
 
-    def begin_checking(
+    def begin_generation(
         self,
         notebook_id: str,
         conversation_id: str,
@@ -320,8 +398,9 @@ class ConversationStore:
         owner_instance_id: str,
         passages: Sequence[SavedPassageRef],
         history_answer_ids: Sequence[str] = (),
+        history_context_id: str | None = None,
     ) -> bool:
-        """Fence entry to checking and record the model inputs used by the result."""
+        """Fence entry to generation and record the content actually packed for it."""
         _validate_conversation_ids(notebook_id, conversation_id)
         validate_id(attempt_id)
         _validate_attempt_owner(owner_instance_id)
@@ -330,14 +409,46 @@ class ConversationStore:
             if (
                 row["status"] != "running"
                 or row["owner_instance_id"] != owner_instance_id
-                or row["checking_started"]
+                or row["generation_started"]
             ):
                 return False
             selection = _attempt_sources(connection, attempt_id)
             if not _versions_are_current(connection, row, selection):
                 _set_attempt_status(connection, attempt_id, "interrupted", "source_changed")
                 return False
-            record_check_inputs(connection, row, selection, passages, history_answer_ids)
+            record_generation_inputs(
+                connection, row, selection, passages, history_answer_ids, history_context_id
+            )
+            connection.execute(
+                "UPDATE qa_attempts SET generation_started=1,updated_at=? WHERE id=?",
+                (utc_timestamp(), attempt_id),
+            )
+            return True
+
+    def begin_checking(
+        self,
+        notebook_id: str,
+        conversation_id: str,
+        attempt_id: str,
+        *,
+        owner_instance_id: str,
+    ) -> bool:
+        """Fence checking against Stop and source changes before invoking the checker."""
+        _validate_conversation_ids(notebook_id, conversation_id)
+        validate_id(attempt_id)
+        _validate_attempt_owner(owner_instance_id)
+        with self._persistence._transaction() as connection:
+            row = _require_attempt(connection, notebook_id, conversation_id, attempt_id)
+            if (
+                row["status"] != "running"
+                or row["owner_instance_id"] != owner_instance_id
+                or not row["generation_started"]
+                or row["checking_started"]
+            ):
+                return False
+            if has_unavailable_used_version(connection, attempt_id):
+                _set_attempt_status(connection, attempt_id, "interrupted", "source_changed")
+                return False
             connection.execute(
                 "UPDATE qa_attempts SET checking_started=1,updated_at=? WHERE id=?",
                 (utc_timestamp(), attempt_id),
@@ -375,6 +486,47 @@ class ConversationStore:
             saved = save_checked_answer(connection, row, answer, utc_timestamp())
             _set_attempt_status(connection, attempt_id, "completed", None)
             return saved
+
+    def record_citation_check_failure(
+        self,
+        notebook_id: str,
+        conversation_id: str,
+        attempt_id: str,
+        *,
+        owner_instance_id: str,
+        check_number: int,
+        reason_code: str,
+    ) -> bool:
+        """Persist a check outcome even when checking never produces an answer."""
+        _validate_conversation_ids(notebook_id, conversation_id)
+        validate_id(attempt_id)
+        _validate_attempt_owner(owner_instance_id)
+        with self._persistence._transaction() as connection:
+            row = _require_attempt(connection, notebook_id, conversation_id, attempt_id)
+            if (
+                row["status"] != "running"
+                or row["owner_instance_id"] != owner_instance_id
+                or not row["checking_started"]
+            ):
+                return False
+            saved = connection.execute(
+                """INSERT INTO qa_citation_check_failures(
+                       attempt_id,check_number,reason_code,created_at
+                   ) VALUES(?,?,?,?)
+                   ON CONFLICT(attempt_id,check_number) DO NOTHING RETURNING reason_code""",
+                (attempt_id, check_number, reason_code, utc_timestamp()),
+            ).fetchone()
+            if saved is None:
+                previous = connection.execute(
+                    """SELECT reason_code FROM qa_citation_check_failures
+                       WHERE attempt_id=? AND check_number=?""",
+                    (attempt_id, check_number),
+                ).fetchone()
+                if previous["reason_code"] != reason_code:
+                    raise ConflictingWriteError(
+                        "This citation check already has a different outcome."
+                    )
+            return True
 
     def open_answer(self, notebook_id: str, conversation_id: str, answer_id: str) -> SavedAnswer:
         _validate_conversation_ids(notebook_id, conversation_id)
@@ -571,6 +723,22 @@ def _visible_answer(
     return answer
 
 
+def _visible_messages(
+    connection: sqlite3.Connection, conversation_id: str, through_ordinal: int
+) -> tuple[ConversationMessage, ...]:
+    messages = connection.execute(
+        """SELECT m.id,m.ordinal,m.role,m.user_text,m.created_at,
+                  q.id,q.status,q.reason_code,a.id
+           FROM qa_messages m LEFT JOIN qa_attempts q
+               ON q.question_message_id=m.id AND q.conversation_id=m.conversation_id
+           LEFT JOIN qa_visible_answers a ON a.message_id=m.id
+           WHERE m.conversation_id=? AND m.ordinal<=? AND (m.role='user' OR a.id IS NOT NULL)
+           ORDER BY m.ordinal""",
+        (conversation_id, through_ordinal),
+    )
+    return tuple(ConversationMessage(*message) for message in messages)
+
+
 def _attempt_sources(
     connection: sqlite3.Connection, attempt_id: str
 ) -> tuple[ReadyQuestionPdf, ...]:
@@ -662,14 +830,22 @@ def _attempt(row: sqlite3.Row) -> QuestionAttempt:
         row["reason_code"],
         row["created_at"],
         row["updated_at"],
+        bool(row["generation_started"]),
         bool(row["checking_started"]),
+        row["retry_of_attempt_id"],
+        bool(row["may_have_prior_charge"]),
     )
 
 
 def _submission_fingerprint(
-    text: str, picker_revision: int, selected: Sequence[SelectedPdf]
+    text: str,
+    picker_revision: int,
+    selected: Sequence[SelectedPdf],
+    retry_of_attempt_id: str | None,
 ) -> str:
     payload = [text, picker_revision, [[pdf.source_id, pdf.source_version_id] for pdf in selected]]
+    if retry_of_attempt_id is not None:
+        payload.append(retry_of_attempt_id)
     return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 

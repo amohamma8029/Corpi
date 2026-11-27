@@ -51,15 +51,20 @@ CREATE TABLE qa_attempts (
     notebook_id TEXT NOT NULL,
     question_message_id TEXT NOT NULL UNIQUE,
     submission_id TEXT NOT NULL,
+    retry_of_attempt_id TEXT,
+    may_have_prior_charge INTEGER NOT NULL DEFAULT 0 CHECK(may_have_prior_charge IN (0,1)),
     submission_sha256 TEXT NOT NULL CHECK(
         length(submission_sha256)=64 AND submission_sha256 NOT GLOB '*[^0-9a-f]*'
     ),
     owner_instance_id TEXT NOT NULL CHECK(length(trim(owner_instance_id)) > 0),
     history_through_ordinal INTEGER NOT NULL CHECK(history_through_ordinal >= 0),
+    -- The pinned ID survives expiry, but does not retain the context itself.
+    history_context_id TEXT,
     selected_source_count INTEGER NOT NULL CHECK(selected_source_count > 0),
     status TEXT NOT NULL CHECK(status IN (
         'accepted','running','completed','failed','stopped','interrupted'
     )),
+    generation_started INTEGER NOT NULL DEFAULT 0 CHECK(generation_started IN (0,1)),
     checking_started INTEGER NOT NULL DEFAULT 0 CHECK(checking_started IN (0,1)),
     reason_code TEXT,
     created_at TEXT NOT NULL CHECK(
@@ -71,6 +76,9 @@ CREATE TABLE qa_attempts (
     UNIQUE(id,notebook_id),
     UNIQUE(id,conversation_id),
     UNIQUE(conversation_id,submission_id),
+    CHECK(checking_started <= generation_started),
+    CHECK(retry_of_attempt_id IS NOT NULL OR may_have_prior_charge=0),
+    FOREIGN KEY(retry_of_attempt_id,conversation_id) REFERENCES qa_attempts(id,conversation_id),
     FOREIGN KEY(conversation_id,notebook_id)
         REFERENCES qa_conversations(id,notebook_id) ON DELETE CASCADE,
     FOREIGN KEY(question_message_id,conversation_id)
@@ -219,6 +227,18 @@ CREATE TABLE qa_answer_citations (
 CREATE INDEX qa_answer_citations_passage_idx
     ON qa_answer_citations(attempt_id,source_id,source_version_id,passage_id);
 
+CREATE TABLE qa_citation_check_failures (
+    attempt_id TEXT NOT NULL REFERENCES qa_attempts(id) ON DELETE CASCADE,
+    check_number INTEGER NOT NULL CHECK(check_number > 0),
+    reason_code TEXT NOT NULL CHECK(
+        length(reason_code) BETWEEN 1 AND 64 AND reason_code NOT GLOB '*[^a-z0-9_]*'
+    ),
+    created_at TEXT NOT NULL CHECK(
+        length(created_at)=27 AND created_at GLOB '????-??-??T??:??:??.??????Z'
+    ),
+    PRIMARY KEY(attempt_id,check_number)
+) STRICT;
+
 -- A saved answer is hidden as a unit when any used version is inaccessible.
 CREATE VIEW qa_unavailable_used_versions AS
 SELECT u.* FROM qa_used_versions u
@@ -244,6 +264,44 @@ CREATE TABLE qa_notes (
     )
 ) STRICT;
 
+CREATE TABLE qa_follow_up_contexts (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES qa_conversations(id) ON DELETE CASCADE,
+    through_ordinal INTEGER NOT NULL CHECK(through_ordinal >= 0),
+    schema_version INTEGER NOT NULL CHECK(schema_version > 0),
+    payload_json TEXT NOT NULL CHECK(json_valid(payload_json) AND json_type(payload_json)='object'),
+    created_at TEXT NOT NULL CHECK(
+        length(created_at)=27 AND created_at GLOB '????-??-??T??:??:??.??????Z'
+    )
+) STRICT;
+CREATE INDEX qa_follow_up_contexts_latest_idx
+    ON qa_follow_up_contexts(conversation_id,through_ordinal DESC,created_at DESC,id);
+
+CREATE TABLE qa_follow_up_versions (
+    context_id TEXT NOT NULL REFERENCES qa_follow_up_contexts(id) ON DELETE CASCADE,
+    source_id TEXT NOT NULL,
+    source_version_id TEXT NOT NULL,
+    PRIMARY KEY(context_id,source_id,source_version_id)
+) STRICT;
+CREATE INDEX qa_follow_up_versions_source_idx
+    ON qa_follow_up_versions(source_id,source_version_id,context_id);
+
+CREATE VIEW qa_visible_follow_up_contexts AS
+SELECT c.* FROM qa_follow_up_contexts c
+WHERE NOT EXISTS(
+    SELECT 1 FROM qa_follow_up_versions u
+    WHERE u.context_id=c.id AND (
+        NOT EXISTS(
+            SELECT 1 FROM source_versions v WHERE v.id=u.source_version_id AND v.source_id=u.source_id
+        )
+        OR EXISTS(SELECT 1 FROM source_trash t WHERE t.source_id=u.source_id)
+        OR EXISTS(
+            SELECT 1 FROM pdf_import_trash t JOIN pdf_imports p ON p.id=t.import_id
+            WHERE p.source_version_id=u.source_version_id
+        )
+    )
+);
+
 -- History can carry text from a source that isn't selected for this question.
 CREATE TRIGGER qa_interrupt_on_used_source_trash
 AFTER INSERT ON source_trash
@@ -258,12 +316,18 @@ END;
 -- The existing whole-source sweeper deletes this row only in its final
 -- transaction. Remove the entire derived answer; its notes/citations cascade.
 -- Keep the user question, receipt, and opaque selection snapshot.
-CREATE TRIGGER qa_remove_answers_on_source_purge
+CREATE TRIGGER qa_remove_derived_work_on_source_purge
 BEFORE DELETE ON sources
 BEGIN
+    DELETE FROM qa_follow_up_contexts WHERE id IN (
+        SELECT context_id FROM qa_follow_up_versions WHERE source_id=OLD.id
+    );
     DELETE FROM qa_messages WHERE id IN (
         SELECT a.message_id FROM qa_answers a JOIN qa_used_versions u ON u.attempt_id=a.attempt_id
         WHERE u.source_id=OLD.id
+    );
+    DELETE FROM qa_citation_check_failures WHERE attempt_id IN (
+        SELECT attempt_id FROM qa_used_versions WHERE source_id=OLD.id
     );
     DELETE FROM qa_used_versions WHERE attempt_id IN (
         SELECT attempt_id FROM qa_used_versions WHERE source_id=OLD.id

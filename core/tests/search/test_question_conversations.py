@@ -5,7 +5,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from importlib.resources import files
-from threading import Barrier
+from threading import Barrier, Event
 
 import pytest
 from fastapi.testclient import TestClient
@@ -18,6 +18,8 @@ from test_search_safety import prepare
 
 from core.api.app import create_app
 from core.ingest.service import PdfIngestService
+from core.jobs.runner import JobRunner
+from core.jobs.steps import build_pdf_extract_steps
 from core.jobs.sweeper import TrashSweeper
 from core.persistence.database import Database, DatabaseConfig
 from core.persistence.errors import ConflictingWriteError
@@ -459,6 +461,23 @@ def accept_for_checking(store, original):
     return questions, notebook, conversation, attempt, result
 
 
+def admit_checking(questions, notebook, conversation_id, attempt, passages, **history):
+    assert questions.begin_generation(
+        notebook,
+        conversation_id,
+        attempt.id,
+        owner_instance_id=attempt.owner_instance_id,
+        passages=passages,
+        **history,
+    )
+    assert questions.begin_checking(
+        notebook,
+        conversation_id,
+        attempt.id,
+        owner_instance_id=attempt.owner_instance_id,
+    )
+
+
 @pytest.mark.parametrize("first", ["completion", "stop", "trash"])
 def test_checked_completion_commits_once_or_loses_to_stop_or_trash(store, original, first):
     questions, notebook, conversation, attempt, result = accept_for_checking(store, original)
@@ -473,12 +492,15 @@ def test_checked_completion_commits_once_or_loses_to_stop_or_trash(store, origin
         notebook, conversation.id, attempt.id, owner_instance_id=attempt.owner_instance_id
     )
     assert complete() is None
-    assert questions.begin_checking(
+    assert not questions.begin_checking(
+        notebook, conversation.id, attempt.id, owner_instance_id=attempt.owner_instance_id
+    )
+    admit_checking(
+        questions,
         notebook,
         conversation.id,
-        attempt.id,
-        owner_instance_id=attempt.owner_instance_id,
-        passages=result.citations,
+        attempt,
+        result.citations,
     )
 
     if first == "stop":
@@ -509,9 +531,7 @@ def test_completion_cannot_widen_citation_beyond_the_checked_range(store, origin
     questions, notebook, conversation, attempt, result = accept_for_checking(store, original)
     owner = attempt.owner_instance_id
     assert questions.begin_attempt(notebook, conversation.id, attempt.id, owner_instance_id=owner)
-    assert questions.begin_checking(
-        notebook, conversation.id, attempt.id, owner_instance_id=owner, passages=result.citations
-    )
+    admit_checking(questions, notebook, conversation.id, attempt, result.citations)
     with pytest.raises(ConflictingWriteError, match="not supplied"):
         questions.complete_checked_answer(
             notebook,
@@ -529,9 +549,7 @@ def test_concurrent_stop_and_completion_leave_one_consistent_outcome(store, orig
     questions, notebook, conversation, attempt, result = accept_for_checking(store, original)
     owner = attempt.owner_instance_id
     assert questions.begin_attempt(notebook, conversation.id, attempt.id, owner_instance_id=owner)
-    assert questions.begin_checking(
-        notebook, conversation.id, attempt.id, owner_instance_id=owner, passages=result.citations
-    )
+    admit_checking(questions, notebook, conversation.id, attempt, result.citations)
     go = Barrier(2, timeout=10)
 
     def stop():
@@ -561,9 +579,7 @@ def test_authenticated_notes_and_citation_reads_reopen_the_original_pdf(store, o
     _, import_client, old = original
     owner = attempt.owner_instance_id
     assert questions.begin_attempt(notebook, conversation.id, attempt.id, owner_instance_id=owner)
-    assert questions.begin_checking(
-        notebook, conversation.id, attempt.id, owner_instance_id=owner, passages=result.citations
-    )
+    admit_checking(questions, notebook, conversation.id, attempt, result.citations)
     saved = questions.complete_checked_answer(
         notebook, conversation.id, owner_instance_id=owner, answer=result
     )
@@ -591,6 +607,75 @@ def test_authenticated_notes_and_citation_reads_reopen_the_original_pdf(store, o
         assert client.get(answer_path + "/citations/1", headers=HEADERS).status_code == 404
         store.trash_source(old.item.source_id, "2099-01-01T00:00:00.000000Z")
         assert client.get(citation_path + "/pdf", headers=HEADERS).status_code == 404
+
+
+def test_ask_again_after_restart_uses_current_pdf_and_rejects_the_old_reply(store, original):
+    questions, notebook, conversation, old_attempt, old_result = accept_for_checking(
+        store, original
+    )
+    _, import_client, old = original
+    assert questions.begin_attempt(
+        notebook, conversation.id, old_attempt.id, owner_instance_id=old_attempt.owner_instance_id
+    )
+    admit_checking(questions, notebook, conversation.id, old_attempt, old_result.citations)
+    owner = f"core-{new_id()}"
+    reopened_db = candidate_database(store.database.config)
+    reopened_db.initialize()
+    reopened = ConversationStore.open_installed(PersistenceStore(reopened_db), owner)
+    assert reopened is not None
+    assert (
+        reopened.load_attempt(notebook, conversation.id, old_attempt.id)[0].status == "interrupted"
+    )
+
+    replacement = native_text_pdf("Ask again uses the new current PDF.")
+    latest = publish_import(
+        store, upload(import_client, notebook, replacement, old.item.source_id), replacement
+    )
+    observed = []
+
+    async def fake_worker(question):
+        observed.append(question)
+        assert await question.begin_generation(())
+        assert await question.begin_checking()
+        return replace(old_result, attempt_id=question.attempt.id, citations=())
+
+    execution = QuestionExecution(reopened, owner, fake_worker)
+    app = create_app(TOKEN, store=store, question_execution=execution)
+    thread = f"/notebooks/{notebook}/conversations/{conversation.id}"
+    path = f"{thread}/questions/{old_attempt.id}/ask-again"
+    payload = {
+        "submission_id": new_id(),
+        "picker_revision": conversation.picker_revision,
+        "selected": [
+            {"source_id": latest.item.source_id, "source_version_id": latest.item.source_version_id}
+        ],
+    }
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        result = client.post(path, json=payload, headers=HEADERS)
+        assert result.status_code == 200
+        receipt, settled = map(json.loads, result.text.splitlines())
+        assert receipt["retry_of_attempt_id"] == old_attempt.id and receipt["may_have_prior_charge"]
+        assert settled["status"] == "completed" and settled["id"] != old_attempt.id
+        replay = client.post(path, json=payload, headers=HEADERS)
+        assert [json.loads(replay.text)["id"]] == [settled["id"]]
+    assert len(observed) == 1
+    assert observed[0].selection[0].source_version_id == latest.item.source_version_id
+    assert observed[0].text == "What does the PDF say?"
+    assert (
+        reopened.complete_checked_answer(
+            notebook,
+            conversation.id,
+            owner_instance_id=old_attempt.owner_instance_id,
+            answer=old_result,
+        )
+        is None
+    )
+    assert not reopened.begin_checking(
+        notebook,
+        conversation.id,
+        old_attempt.id,
+        owner_instance_id=old_attempt.owner_instance_id,
+    )
 
 
 def test_owning_question_http_disconnect_interrupts_work_but_duplicate_observer_does_not(
@@ -684,22 +769,100 @@ def test_owning_question_http_disconnect_interrupts_work_but_duplicate_observer_
     asyncio.run(scenario())
 
 
+def test_question_and_stop_run_while_pdf_extraction_has_its_worker(store, original):
+    notebook, client, ready = original
+    pending = store.load_pdf_import(
+        upload(client, notebook, native_text_pdf("An unrelated import is still being extracted."))
+    )
+    with store.database.connect() as connection:
+        extract_job = connection.execute(
+            "SELECT id FROM jobs WHERE source_version_id=? AND kind='pdf-extract'",
+            (pending.source_version_id,),
+        ).fetchone()[0]
+
+    import_running, release_import = Event(), Event()
+    extract, *remaining = build_pdf_extract_steps(store)
+
+    def delayed_extract(context):
+        import_running.set()
+        assert release_import.wait(timeout=15)
+        return extract.run(context)
+
+    questions = ConversationStore(store)
+    conversation, selection = new_conversation_with_selection(
+        questions, notebook, ready.item, "Ask"
+    )
+    owner = f"core-{new_id()}"
+
+    async def scenario():
+        question_running, question_reaped = asyncio.Event(), asyncio.Event()
+
+        async def worker(question):
+            assert await question.begin_generation(())
+            question_running.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                question_reaped.set()
+
+        runner = JobRunner(
+            store, {"pdf-extract": (replace(extract, run=delayed_extract), *remaining)}
+        )
+        execution = QuestionExecution(questions, owner, worker)
+        await runner.start()
+        try:
+            assert await asyncio.to_thread(import_running.wait, 5)
+            submission = await asyncio.to_thread(
+                questions.submit_question,
+                notebook,
+                conversation.id,
+                submission_id=new_id(),
+                owner_instance_id=owner,
+                text="What was ready before?",
+                picker_revision=conversation.picker_revision,
+                selected=(selection,),
+            )
+            question = asyncio.create_task(execution.run(notebook, submission))
+            try:
+                await asyncio.wait_for(question_running.wait(), 5)
+                stopped = await asyncio.wait_for(
+                    execution.stop(notebook, conversation.id, submission.attempt.id), 5
+                )
+                assert stopped.status == "stopped"
+                assert (await asyncio.wait_for(question, 5)).status == "stopped"
+                assert question_reaped.is_set() and runner.snapshot().claimed_job_id == extract_job
+            finally:
+                if not question.done():
+                    question.cancel()
+                    await asyncio.gather(question, return_exceptions=True)
+            release_import.set()
+            async with asyncio.timeout(10):
+                while runner.snapshot().claimed_job_id == extract_job:
+                    await asyncio.sleep(0.02)
+            assert store.load_job_status(extract_job).status == "completed"
+        finally:
+            release_import.set()
+            await runner.stop()
+
+    asyncio.run(scenario())
+
+
 def test_notes_and_answers_follow_used_evidence_through_trash_and_expiry(store, original):
     questions, notebook, conversation, attempt, result = accept_for_checking(store, original)
     _, client, old = original
     owner = attempt.owner_instance_id
 
-    def finish(active, checked, history=()):
+    def finish(active, checked, context_id=None):
         assert questions.begin_attempt(
             notebook, conversation.id, active.id, owner_instance_id=owner
         )
-        assert questions.begin_checking(
+        admit_checking(
+            questions,
             notebook,
             conversation.id,
-            active.id,
-            owner_instance_id=owner,
-            passages=checked.citations,
-            history_answer_ids=history,
+            active,
+            checked.citations,
+            history_context_id=context_id,
         )
         saved = questions.complete_checked_answer(
             notebook, conversation.id, owner_instance_id=owner, answer=checked
@@ -713,7 +876,9 @@ def test_notes_and_answers_follow_used_evidence_through_trash_and_expiry(store, 
     assert questions.open_note(notebook, first_note.id).answer == first
 
     replacement = native_text_pdf("An updated PDF must not replace the notes' original evidence.")
-    publish_import(store, upload(client, notebook, replacement, old.item.source_id), replacement)
+    current = publish_import(
+        store, upload(client, notebook, replacement, old.item.source_id), replacement
+    )
     with pytest.raises(ConflictingWriteError, match="needed by a saved answer"):
         store.trash_pdf_import(old.item.id, "2000-01-01T00:00:00.000000Z")
     assert old.original.exists()
@@ -741,14 +906,81 @@ def test_notes_and_answers_follow_used_evidence_through_trash_and_expiry(store, 
             selected=[other_pdf],
         ).attempt
 
+    context_attempt = submit_next()
+    accepted_before_context = submit_next()
+    assert questions.begin_attempt(
+        notebook, conversation.id, context_attempt.id, owner_instance_id=owner
+    )
+    context = questions.save_question_context(
+        notebook,
+        conversation.id,
+        context_attempt.id,
+        owner_instance_id=owner,
+        through_ordinal=2,
+        schema_version=1,
+        payload_json='{"summary":"Rainfall"}',
+        history_answer_ids=(first.id,),
+    )
+    assert context is not None
+    assert (
+        questions.load_question_history(
+            notebook, conversation.id, accepted_before_context.id
+        ).context
+        is None
+    )
     inherited_attempt = submit_next()
+    assert (
+        questions.load_question_history(notebook, conversation.id, inherited_attempt.id).context
+        == context
+    )
     inherited = finish(
         inherited_attempt,
         replace(result, attempt_id=inherited_attempt.id, citations=(other_ref,)),
-        history=(first.id,),
+        context_id=context.id,
     )
     inherited_note = questions.save_note(notebook, conversation.id, inherited.id)
-    independent_attempt = submit_next()
+    failed_attempt = submit_next()
+    assert questions.begin_attempt(
+        notebook, conversation.id, failed_attempt.id, owner_instance_id=owner
+    )
+    admit_checking(
+        questions,
+        notebook,
+        conversation.id,
+        failed_attempt,
+        (other_ref,),
+        history_answer_ids=(first.id,),
+        history_context_id=context.id,
+    )
+    assert questions.record_citation_check_failure(
+        notebook,
+        conversation.id,
+        failed_attempt.id,
+        owner_instance_id=owner,
+        check_number=1,
+        reason_code="unsupported_citation",
+    )
+    assert (
+        questions.fail_attempt(
+            notebook, conversation.id, failed_attempt.id, owner_instance_id=owner
+        ).status
+        == "failed"
+    )
+    combined_picker = questions.update_picker(
+        notebook,
+        conversation.id,
+        expected_revision=updated.picker_revision,
+        source_ids=[current.item.source_id, other.item.source_id],
+    )
+    independent_attempt = questions.submit_question(
+        notebook,
+        conversation.id,
+        submission_id=new_id(),
+        owner_instance_id=owner,
+        text="What does the other PDF say?",
+        picker_revision=combined_picker.picker_revision,
+        selected=[SelectedPdf(current.item.source_id, current.item.source_version_id), other_pdf],
+    ).attempt
     independent = finish(
         independent_attempt,
         replace(result, attempt_id=independent_attempt.id, citations=(other_ref,)),
@@ -760,6 +992,15 @@ def test_notes_and_answers_follow_used_evidence_through_trash_and_expiry(store, 
 
     store.trash_source(old.item.source_id, "2099-01-01T00:00:00.000000Z")
     assert questions.list_notes(notebook) == (independent_note,)
+    assert (
+        questions.load_question_history(notebook, conversation.id, inherited_attempt.id).context
+        is None
+    )
+    with store.database.connect() as connection:
+        assert (
+            connection.execute("SELECT reason_code FROM qa_citation_check_failures").fetchone()[0]
+            == "unsupported_citation"
+        )
     for result_answer, result_note in ((first, first_note), (inherited, inherited_note)):
         with pytest.raises(ConversationUnavailable):
             questions.open_answer(notebook, conversation.id, result_answer.id)
@@ -777,4 +1018,8 @@ def test_notes_and_answers_follow_used_evidence_through_trash_and_expiry(store, 
     with store.database.connect() as connection:
         assert connection.execute("SELECT id FROM qa_answers").fetchone()[0] == independent.id
         assert connection.execute("SELECT count(*) FROM qa_answers").fetchone()[0] == 1
+        assert connection.execute("SELECT count(*) FROM qa_follow_up_contexts").fetchone()[0] == 0
+        assert (
+            connection.execute("SELECT count(*) FROM qa_citation_check_failures").fetchone()[0] == 0
+        )
         assert not connection.execute("PRAGMA foreign_key_check").fetchall()

@@ -1813,6 +1813,76 @@
         }
       }
     },
+    "/notebooks/{notebook_id}/conversations/{conversation_id}/questions/{attempt_id}/ask-again": {
+      "post": {
+        "tags": [
+          "questions"
+        ],
+        "summary": "Ask Again",
+        "operationId": "ask_again_notebooks__notebook_id__conversations__conversation_id__questions__attempt_id__ask_again_post",
+        "parameters": [
+          {
+            "name": "notebook_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Notebook Id"
+            }
+          },
+          {
+            "name": "conversation_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Conversation Id"
+            }
+          },
+          {
+            "name": "attempt_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Attempt Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QuestionRetry"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/x-ndjson": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/notebooks/{notebook_id}/conversations/{conversation_id}/questions/{attempt_id}": {
       "get": {
         "tags": [
@@ -2523,9 +2593,28 @@
             ],
             "title": "Reason Code"
           },
+          "generation_started": {
+            "type": "boolean",
+            "title": "Generation Started"
+          },
           "checking_started": {
             "type": "boolean",
             "title": "Checking Started"
+          },
+          "retry_of_attempt_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retry Of Attempt Id"
+          },
+          "may_have_prior_charge": {
+            "type": "boolean",
+            "title": "May Have Prior Charge"
           },
           "updated_at": {
             "type": "string",
@@ -2539,7 +2628,10 @@
           "question_message_id",
           "status",
           "reason_code",
+          "generation_started",
           "checking_started",
+          "retry_of_attempt_id",
+          "may_have_prior_charge",
           "updated_at"
         ],
         "title": "AttemptStatus"
@@ -3960,17 +4052,11 @@
         ],
         "title": "ProviderUsagePayload"
       },
-      "QuestionSubmit": {
+      "QuestionRetry": {
         "properties": {
           "submission_id": {
             "type": "string",
             "title": "Submission Id"
-          },
-          "text": {
-            "type": "string",
-            "maxLength": 8192,
-            "minLength": 1,
-            "title": "Text"
           },
           "picker_revision": {
             "type": "integer",
@@ -3988,9 +4074,42 @@
         "type": "object",
         "required": [
           "submission_id",
-          "text",
           "picker_revision",
           "selected"
+        ],
+        "title": "QuestionRetry"
+      },
+      "QuestionSubmit": {
+        "properties": {
+          "submission_id": {
+            "type": "string",
+            "title": "Submission Id"
+          },
+          "picker_revision": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Picker Revision"
+          },
+          "selected": {
+            "items": {
+              "$ref": "#/components/schemas/SelectedPdf"
+            },
+            "type": "array",
+            "title": "Selected"
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 8192,
+            "minLength": 1,
+            "title": "Text"
+          }
+        },
+        "type": "object",
+        "required": [
+          "submission_id",
+          "picker_revision",
+          "selected",
+          "text"
         ],
         "title": "QuestionSubmit"
       },

@@ -2,6 +2,7 @@
 
 from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
+from typing import Any
 
 import anyio
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -29,6 +30,9 @@ router = APIRouter(prefix="/notebooks/{notebook_id}", tags=["questions"])
 _CONVERSATION = "/conversations/{conversation_id}"
 _ANSWER = _CONVERSATION + "/answers/{answer_id}"
 _ATTEMPT = _CONVERSATION + "/questions/{attempt_id}"
+_QUESTION_STREAM: dict[int | str, dict[str, Any]] = {
+    200: {"content": {"application/x-ndjson": {"schema": {"type": "string"}}}}
+}
 
 
 class ConversationCreate(BaseModel):
@@ -40,11 +44,14 @@ class PickerUpdate(BaseModel):
     source_ids: list[str]
 
 
-class QuestionSubmit(BaseModel):
+class QuestionRetry(BaseModel):
     submission_id: str
-    text: str = Field(min_length=1, max_length=8192)
     picker_revision: int = Field(ge=0)
     selected: list[SelectedPdf]
+
+
+class QuestionSubmit(QuestionRetry):
+    text: str = Field(min_length=1, max_length=8192)
 
 
 class AttemptStatus(BaseModel):
@@ -53,7 +60,10 @@ class AttemptStatus(BaseModel):
     question_message_id: str
     status: str
     reason_code: str | None
+    generation_started: bool
     checking_started: bool
+    retry_of_attempt_id: str | None
+    may_have_prior_charge: bool
     updated_at: str
 
 
@@ -69,21 +79,20 @@ class QuestionStream(StreamingResponse):
         execution: QuestionExecution,
         notebook_id: str,
         submission: QuestionSubmission,
-        text: str,
     ) -> None:
         self.execution = execution
         self.notebook_id = notebook_id
         self.submission = submission
         super().__init__(
-            self._events(text),
+            self._events(),
             media_type="application/x-ndjson",
             headers={"Cache-Control": "no-store"},
         )
 
-    async def _events(self, text: str) -> AsyncIterator[str]:
+    async def _events(self) -> AsyncIterator[str]:
         yield _status(self.submission.attempt).model_dump_json() + "\n"
         if self.submission.created:
-            attempt = await self.execution.run(self.notebook_id, self.submission, text)
+            attempt = await self.execution.run(self.notebook_id, self.submission)
             yield _status(attempt).model_dump_json() + "\n"
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -171,10 +180,35 @@ def save_picker(
 @router.post(
     _CONVERSATION + "/questions",
     response_class=Response,
-    responses={200: {"content": {"application/x-ndjson": {"schema": {"type": "string"}}}}},
+    responses=_QUESTION_STREAM,
 )
 async def submit_question(
     notebook_id: str, conversation_id: str, payload: QuestionSubmit, request: Request
+) -> Response:
+    return await _submit(notebook_id, conversation_id, payload, request, text=payload.text)
+
+
+@router.post(_ATTEMPT + "/ask-again", response_class=Response, responses=_QUESTION_STREAM)
+async def ask_again(
+    notebook_id: str,
+    conversation_id: str,
+    attempt_id: str,
+    payload: QuestionRetry,
+    request: Request,
+) -> Response:
+    return await _submit(
+        notebook_id, conversation_id, payload, request, retry_of_attempt_id=attempt_id
+    )
+
+
+async def _submit(
+    notebook_id: str,
+    conversation_id: str,
+    payload: QuestionRetry,
+    request: Request,
+    *,
+    text: str | None = None,
+    retry_of_attempt_id: str | None = None,
 ) -> Response:
     execution: QuestionExecution | None = getattr(request.app.state, "question_execution", None)
     if execution is None:
@@ -188,13 +222,14 @@ async def submit_question(
                 conversation_id,
                 submission_id=payload.submission_id,
                 owner_instance_id=execution.owner_instance_id,
-                text=payload.text,
+                text=text,
                 picker_revision=payload.picker_revision,
                 selected=payload.selected,
+                retry_of_attempt_id=retry_of_attempt_id,
             )
         if submission is None:
             raise HTTPException(503, "Question submission was interrupted.")
-        return QuestionStream(execution, notebook_id, submission, payload.text)
+        return QuestionStream(execution, notebook_id, submission)
 
 
 @router.get(_ATTEMPT)
