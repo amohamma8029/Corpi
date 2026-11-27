@@ -24,9 +24,11 @@ from core.questions.citations import SavedPassageRef, SavedPdfPassage, lookup_sa
 from core.questions.history import (
     FollowUpContext,
     HistoryMessage,
+    has_unavailable_history,
     history_messages,
     latest_context_id,
     load_context,
+    pin_history_answers,
     save_follow_up_context,
 )
 from core.questions.selection import (
@@ -308,6 +310,7 @@ class ConversationStore:
                 ),
             ).fetchone()
             _save_selection(connection, notebook_id, attempt_id, exact)
+            pin_history_answers(connection, row)
             connection.execute(
                 "UPDATE qa_conversations SET last_message_ordinal=?,updated_at=? WHERE id=?",
                 (history_end + 1, now, conversation_id),
@@ -336,7 +339,7 @@ class ConversationStore:
             if context_id is not None and context is None:
                 raise ConflictingWriteError("The pinned follow-up context is no longer available.")
             return QuestionHistory(
-                history_messages(connection, conversation_id, row["history_through_ordinal"]),
+                history_messages(connection, row),
                 context,
             )
 
@@ -386,11 +389,7 @@ class ConversationStore:
             row = _require_attempt(connection, notebook_id, conversation_id, attempt_id)
             if row["status"] != "accepted" or row["owner_instance_id"] != owner_instance_id:
                 return False
-            context_id = row["history_context_id"]
-            if (
-                context_id is not None
-                and load_context(connection, conversation_id, context_id) is None
-            ):
+            if has_unavailable_history(connection, row):
                 _set_attempt_status(connection, attempt_id, "interrupted", "history_unavailable")
                 return False
             saved = _attempt_sources(connection, attempt_id)
@@ -424,6 +423,9 @@ class ConversationStore:
                 or row["owner_instance_id"] != owner_instance_id
                 or row["generation_started"]
             ):
+                return False
+            if has_unavailable_history(connection, row):
+                _set_attempt_status(connection, attempt_id, "interrupted", "history_unavailable")
                 return False
             selection = _attempt_sources(connection, attempt_id)
             if not _versions_are_current(connection, row, selection):
