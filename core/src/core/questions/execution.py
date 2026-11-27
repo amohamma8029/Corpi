@@ -8,6 +8,7 @@ import anyio
 from starlette.concurrency import run_in_threadpool
 
 from core.questions.answers import CheckedAnswer
+from core.questions.check_failures import CitationCheckFailure
 from core.questions.citations import SavedPassageRef
 from core.questions.conversations import (
     ConversationStore,
@@ -86,15 +87,14 @@ class RunningQuestion:
             reused_context_id=reused_context_id,
         )
 
-    async def record_citation_check_failure(self, check_number: int, reason_code: str) -> bool:
+    async def record_citation_check_failure(self, failure: CitationCheckFailure) -> bool:
         return await run_in_threadpool(
             self._store.record_citation_check_failure,
             self.notebook_id,
             self.attempt.conversation_id,
             self.attempt.id,
             owner_instance_id=self.attempt.owner_instance_id,
-            check_number=check_number,
-            reason_code=reason_code,
+            failure=failure,
         )
 
 
