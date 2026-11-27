@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from importlib.resources import files
@@ -13,6 +15,8 @@ from fastapi.testclient import TestClient
 from pdf_fixtures import native_text_pdf
 from test_import_cancellation import partial_pdf
 from test_import_expiry import HEADERS, TOKEN, publish_import
+from test_model_switch import complete as complete_index_rebuild
+from test_model_switch import mark_installed, pending_jobs
 from test_replacement_safety import finish_extraction, upload
 from test_replacement_safety import original as original
 from test_search_safety import prepare
@@ -23,7 +27,7 @@ from core.jobs.runner import JobRunner
 from core.jobs.steps import build_pdf_extract_steps
 from core.jobs.sweeper import TrashSweeper
 from core.persistence.database import Database, DatabaseConfig
-from core.persistence.errors import ConflictingWriteError
+from core.persistence.errors import ConflictingWriteError, PersistenceError
 from core.persistence.migrations import Migration, load_migrations
 from core.persistence.models import new_id
 from core.persistence.store import PersistenceStore
@@ -32,6 +36,8 @@ from core.questions.citations import SavedPassageRef
 from core.questions.conversations import ConversationStore, ConversationUnavailable
 from core.questions.execution import QuestionExecution
 from core.questions.selection import QuestionSelectionError, SelectedPdf
+from core.search.supervisor import stop_owned_process_tree, worker_environment
+from core.search.switching import NotebookModelService
 
 
 def candidate_database(config):
@@ -85,6 +91,102 @@ def test_candidate_upgrade_is_explicit_and_keeps_existing_records(tmp_path):
         )
         assert not connection.execute("PRAGMA foreign_key_check").fetchall()
     assert ConversationStore(persistence).list_conversations(notebook.id) == ()
+
+
+def test_source_expiry_restarts_after_rolling_back_uncommitted_question_cleanup(
+    store, original, monkeypatch
+):
+    questions, notebook, conversation, attempt, result = accept_for_checking(store, original)
+    _, _, pdf = original
+    owner = attempt.owner_instance_id
+    assert questions.begin_attempt(notebook, conversation.id, attempt.id, owner_instance_id=owner)
+    admit_checking(questions, notebook, conversation.id, attempt, result.citations)
+    answer = questions.complete_checked_answer(
+        notebook, conversation.id, owner_instance_id=owner, answer=result
+    )
+    assert answer is not None
+    note = questions.save_note(notebook, conversation.id, answer.id)
+    source_id = pdf.item.source_id
+    store.trash_source(source_id, "2000-01-01T00:00:00.000000Z")
+
+    def leave_record_phase_pending(_source_id):
+        raise PersistenceError("controlled pause before the final purge transaction")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "remove_trashed_records", leave_record_phase_pending)
+        assert TrashSweeper(store).sweep_once() == ()
+    phases = store.load_trash(source_id)
+    assert phases is not None and phases.files_removed_at and phases.snapshots_removed_at
+    assert not pdf.original.exists()
+
+    script = """
+import os
+import sys
+from contextlib import contextmanager
+from importlib.resources import files
+from pathlib import Path
+from core.persistence.database import Database, DatabaseConfig
+from core.persistence.migrations import Migration, load_migrations
+from core.persistence.store import PersistenceStore
+
+sql = files("core.persistence.migrations").joinpath(
+    "question_lifecycle_candidate.sql"
+).read_text(encoding="utf-8")
+migrations = load_migrations()
+revision = len(migrations) + 1
+database = Database(
+    DatabaseConfig(Path(sys.argv[1])),
+    migrations + (Migration(revision, f"{revision:04}_questions.sql", sql),),
+)
+database.initialize()
+store = PersistenceStore(database)
+transaction = store._transaction
+
+@contextmanager
+def halt_after_source_delete():
+    with transaction() as connection:
+        def crash():
+            assert connection.in_transaction
+            assert connection.execute("SELECT count(*) FROM qa_answers").fetchone()[0] == 0
+            assert connection.execute("SELECT count(*) FROM qa_notes").fetchone()[0] == 0
+            os._exit(73)
+
+        connection.create_function("crash", 0, crash)
+        connection.execute(
+            "CREATE TEMP TRIGGER qa_test_crash AFTER DELETE ON main.sources "
+            "BEGIN SELECT crash(); END"
+        )
+        yield connection
+
+store._transaction = halt_after_source_delete
+store.remove_trashed_records(sys.argv[2])
+raise AssertionError("the final source deletion did not run")
+"""
+    process = subprocess.Popen(
+        [sys.executable, "-c", script, str(store.database.config.data_dir), source_id],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=worker_environment(),
+    )
+    try:
+        stdout, stderr = process.communicate(timeout=20)
+    finally:
+        stop_owned_process_tree(process)
+    assert process.returncode == 73, (stdout, stderr)
+
+    restarted_db = candidate_database(store.database.config)
+    restarted_db.initialize()
+    restarted = PersistenceStore(restarted_db)
+    with restarted_db.connect() as connection:
+        assert connection.execute("SELECT id FROM qa_answers").fetchone()[0] == answer.id
+        assert connection.execute("SELECT id FROM qa_notes").fetchone()[0] == note.id
+    with pytest.raises(ConversationUnavailable):
+        ConversationStore(restarted).open_note(notebook, note.id)
+    assert TrashSweeper(restarted).sweep_once() == (source_id,)
+    with restarted_db.connect() as connection:
+        assert connection.execute("SELECT count(*) FROM qa_answers").fetchone()[0] == 0
+        assert connection.execute("SELECT count(*) FROM qa_notes").fetchone()[0] == 0
+        assert not connection.execute("PRAGMA foreign_key_check").fetchall()
 
 
 def new_conversation_with_selection(questions, notebook_id, item, title):
@@ -374,9 +476,19 @@ def test_source_change_interrupts_only_affected_active_questions(store, original
             selected=[selection],
         ).attempt
 
-    running, waiting, stopped = (accept(conversation, selected) for _ in range(3))
+    retrieving, generating, checking, waiting, stopped = (
+        accept(conversation, selected) for _ in range(5)
+    )
     other_attempt = accept(unrelated, other_selection)
-    assert questions.begin_attempt(notebook, conversation.id, running.id, owner_instance_id=owner)
+    active = (retrieving, generating, checking)
+    for attempt in active:
+        assert questions.begin_attempt(
+            notebook, conversation.id, attempt.id, owner_instance_id=owner
+        )
+    assert questions.begin_generation(
+        notebook, conversation.id, generating.id, owner_instance_id=owner, passages=()
+    )
+    admit_checking(questions, notebook, conversation.id, checking, ())
     assert questions.begin_attempt(
         notebook, unrelated.id, other_attempt.id, owner_instance_id=owner
     )
@@ -384,12 +496,15 @@ def test_source_change_interrupts_only_affected_active_questions(store, original
     if change == "source_replaced":
         replacement = native_text_pdf("This replacement must not change a running question's PDF.")
         candidate = upload(client, notebook, replacement, selected.source_id)
-        assert questions.load_attempt(notebook, conversation.id, running.id)[0].status == "running"
+        for attempt in active:
+            assert (
+                questions.load_attempt(notebook, conversation.id, attempt.id)[0].status == "running"
+            )
         publish_import(store, candidate, replacement)
     else:
         store.trash_source(selected.source_id, "2099-01-01T00:00:00.000000Z")
 
-    for original_attempt in (running, waiting):
+    for original_attempt in (*active, waiting):
         current, sources = questions.load_attempt(notebook, conversation.id, original_attempt.id)
         assert (current.status, current.reason_code) == ("interrupted", change)
         assert sources[0].source_version_id == selected.source_version_id
@@ -585,13 +700,25 @@ def test_authenticated_notes_and_citation_reads_reopen_the_original_pdf(store, o
         notebook, conversation.id, owner_instance_id=owner, answer=result
     )
     assert saved is not None
+    saved_note = questions.save_note(notebook, conversation.id, saved.id)
     replacement = native_text_pdf("A different PDF is now current for this source.")
     publish_import(
         store, upload(import_client, notebook, replacement, old.item.source_id), replacement
     )
+    mark_installed(store)
+    models = NotebookModelService(store)
+    models.choose(notebook, "multilingual-e5", 0, "rebuild-with-saved-question-note")
+    for job in pending_jobs(store, notebook):
+        complete_index_rebuild(store, job[0])
+    assert models.state(notebook)["pending_manifest_id"] is None
 
-    service = PdfIngestService(store, "question-api")
-    app = create_app(TOKEN, store=store, questions=questions, pdf_ingest=service)
+    reopened_db = candidate_database(store.database.config)
+    reopened_db.initialize()
+    reopened = PersistenceStore(reopened_db)
+    service = PdfIngestService(reopened, "question-api")
+    app = create_app(
+        TOKEN, store=reopened, questions=ConversationStore(reopened), pdf_ingest=service
+    )
     thread = f"/notebooks/{notebook}/conversations/{conversation.id}"
     answer_path = f"{thread}/answers/{saved.id}"
     citation_path = f"{answer_path}/citations/0"
@@ -600,6 +727,7 @@ def test_authenticated_notes_and_citation_reads_reopen_the_original_pdf(store, o
         response = client.get(thread, headers=HEADERS)
         assert response.json()["messages"][-1]["answer_id"] == saved.id
         note = client.post(answer_path + "/note", headers=HEADERS).json()
+        assert note["id"] == saved_note.id
         opened = client.get(f"/notebooks/{notebook}/notes/{note['id']}", headers=HEADERS).json()
         assert opened["answer"]["checked"]["payload_json"] == result.payload_json
         citation = client.get(citation_path, headers=HEADERS)
@@ -1012,6 +1140,18 @@ def test_notes_and_answers_follow_used_evidence_through_trash_and_expiry(store, 
         ).status
         == "failed"
     )
+    running_attempt = submit_next()
+    assert questions.begin_attempt(
+        notebook, conversation.id, running_attempt.id, owner_instance_id=owner
+    )
+    assert questions.begin_generation(
+        notebook,
+        conversation.id,
+        running_attempt.id,
+        owner_instance_id=owner,
+        passages=(other_ref,),
+        history_context_id=context.id,
+    )
     combined_picker = questions.update_picker(
         notebook,
         conversation.id,
@@ -1037,6 +1177,11 @@ def test_notes_and_answers_follow_used_evidence_through_trash_and_expiry(store, 
         questions.open_note(new_id(), independent_note.id)
 
     store.trash_source(old.item.source_id, "2099-01-01T00:00:00.000000Z")
+    interrupted, _ = questions.load_attempt(notebook, conversation.id, running_attempt.id)
+    assert (interrupted.status, interrupted.reason_code) == ("interrupted", "source_trashed")
+    assert not questions.begin_checking(
+        notebook, conversation.id, running_attempt.id, owner_instance_id=owner
+    )
     assert questions.list_notes(notebook) == (independent_note,)
     assert (
         questions.load_question_history(notebook, conversation.id, inherited_attempt.id).context
