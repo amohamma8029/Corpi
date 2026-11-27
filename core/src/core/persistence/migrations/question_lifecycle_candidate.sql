@@ -264,6 +264,15 @@ CREATE VIEW qa_visible_messages AS
 SELECT m.*,a.id AS answer_id FROM qa_messages m LEFT JOIN qa_visible_answers a ON a.message_id=m.id
 WHERE m.role='user' OR a.id IS NOT NULL;
 
+-- These opaque IDs record accepted history without keeping hidden answers alive.
+CREATE TABLE qa_attempt_history_answers (
+    attempt_id TEXT NOT NULL REFERENCES qa_attempts(id) ON DELETE CASCADE,
+    answer_id TEXT NOT NULL,
+    PRIMARY KEY(attempt_id,answer_id)
+) STRICT;
+CREATE INDEX qa_attempt_history_answers_answer_idx
+    ON qa_attempt_history_answers(answer_id,attempt_id);
+
 CREATE TABLE qa_notes (
     id TEXT PRIMARY KEY,
     answer_id TEXT NOT NULL UNIQUE REFERENCES qa_answers(id) ON DELETE CASCADE,
@@ -313,7 +322,7 @@ WHERE NOT EXISTS(
     )
 );
 
--- Losing the pinned context changes the accepted history, even before generation.
+-- Losing a pinned summary or answer changes the accepted history before generation.
 CREATE TRIGGER qa_interrupt_on_history_source_trash
 AFTER INSERT ON source_trash
 BEGIN
@@ -323,6 +332,12 @@ BEGIN
         id IN (SELECT attempt_id FROM qa_used_versions WHERE source_id=NEW.source_id)
         OR history_context_id IN (
             SELECT context_id FROM qa_follow_up_versions WHERE source_id=NEW.source_id
+        )
+        OR id IN (
+            SELECT h.attempt_id FROM qa_used_versions u
+            JOIN qa_answers a ON a.attempt_id=u.attempt_id
+            JOIN qa_attempt_history_answers h ON h.answer_id=a.id
+            WHERE u.source_id=NEW.source_id
         )
     );
 END;

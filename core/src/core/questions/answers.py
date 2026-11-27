@@ -77,7 +77,7 @@ def record_generation_inputs(
     versions.update(
         history_answer_versions(
             connection,
-            attempt["conversation_id"],
+            attempt,
             attempt["history_through_ordinal"],
             history_answer_ids,
         )

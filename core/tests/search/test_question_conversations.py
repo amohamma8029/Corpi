@@ -1049,6 +1049,63 @@ def test_question_and_stop_run_while_pdf_extraction_has_its_worker(store, origin
     asyncio.run(scenario())
 
 
+def test_trash_interrupts_only_questions_that_accepted_the_unsummarized_answer(store, original):
+    questions, notebook, conversation, first, result = accept_for_checking(store, original)
+    _, client, first_pdf = original
+    owner = first.owner_instance_id
+    assert questions.begin_attempt(notebook, conversation.id, first.id, owner_instance_id=owner)
+    admit_checking(questions, notebook, conversation.id, first, result.citations)
+
+    content = native_text_pdf("An independently selected PDF.")
+    other_pdf = publish_import(store, upload(client, notebook, content), content)
+    picker = questions.update_picker(
+        notebook,
+        conversation.id,
+        expected_revision=conversation.picker_revision,
+        source_ids=[other_pdf.item.source_id],
+    )
+
+    def follow_up():
+        attempt = questions.submit_question(
+            notebook,
+            conversation.id,
+            submission_id=new_id(),
+            owner_instance_id=owner,
+            text="Can you expand on that?",
+            picker_revision=picker.picker_revision,
+            selected=[SelectedPdf(other_pdf.item.source_id, other_pdf.item.source_version_id)],
+        ).attempt
+        assert questions.begin_attempt(
+            notebook, conversation.id, attempt.id, owner_instance_id=owner
+        )
+        return attempt
+
+    before_answer = follow_up()
+    saved = questions.complete_checked_answer(
+        notebook, conversation.id, owner_instance_id=owner, answer=result
+    )
+    assert saved is not None
+    with_answer = follow_up()
+    frozen = questions.load_question_history(notebook, conversation.id, with_answer.id)
+    assert frozen.context is None
+    assert saved.id in {message.answer_id for message in frozen.messages}
+
+    store.trash_source(first_pdf.item.source_id, "2099-01-01T00:00:00.000000Z")
+    lost = questions.load_attempt(notebook, conversation.id, with_answer.id)[0]
+    assert (lost.status, lost.reason_code) == ("interrupted", "source_trashed")
+    with pytest.raises(ConflictingWriteError, match="accepted history"):
+        questions.load_question_history(notebook, conversation.id, with_answer.id)
+    assert not questions.begin_generation(
+        notebook, conversation.id, with_answer.id, owner_instance_id=owner, passages=()
+    )
+    for independent in (before_answer, follow_up()):
+        history = questions.load_question_history(notebook, conversation.id, independent.id)
+        assert saved.id not in {message.answer_id for message in history.messages}
+        assert questions.begin_generation(
+            notebook, conversation.id, independent.id, owner_instance_id=owner, passages=()
+        )
+
+
 def test_notes_and_answers_follow_used_evidence_through_trash_and_expiry(
     store, original, monkeypatch
 ):

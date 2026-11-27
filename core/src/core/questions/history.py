@@ -26,15 +26,42 @@ class HistoryMessage:
     answer_id: str | None
 
 
+def pin_history_answers(connection: sqlite3.Connection, attempt: sqlite3.Row) -> None:
+    connection.execute(
+        """INSERT INTO qa_attempt_history_answers(attempt_id,answer_id)
+           SELECT ?,answer_id FROM qa_visible_messages
+           WHERE conversation_id=? AND ordinal<=? AND answer_id IS NOT NULL""",
+        (attempt["id"], attempt["conversation_id"], attempt["history_through_ordinal"]),
+    )
+
+
+def has_unavailable_history_answers(connection: sqlite3.Connection, attempt_id: str) -> bool:
+    return (
+        connection.execute(
+            """SELECT 1 FROM qa_attempt_history_answers h
+           WHERE h.attempt_id=? AND NOT EXISTS (
+               SELECT 1 FROM qa_visible_answers a WHERE a.id=h.answer_id
+           ) LIMIT 1""",
+            (attempt_id,),
+        ).fetchone()
+        is not None
+    )
+
+
 def history_messages(
-    connection: sqlite3.Connection, conversation_id: str, through_ordinal: int
+    connection: sqlite3.Connection, attempt: sqlite3.Row
 ) -> tuple[HistoryMessage, ...]:
+    if has_unavailable_history_answers(connection, attempt["id"]):
+        raise ConflictingWriteError("An answer in the accepted history is no longer available.")
     return tuple(
         HistoryMessage(*row)
         for row in connection.execute(
             """SELECT id,ordinal,role,user_text,created_at,answer_id FROM qa_visible_messages
-               WHERE conversation_id=? AND ordinal<=? ORDER BY ordinal""",
-            (conversation_id, through_ordinal),
+               WHERE conversation_id=? AND ordinal<=? AND (role='user' OR answer_id IN (
+                   SELECT answer_id FROM qa_attempt_history_answers WHERE attempt_id=?
+               ))
+               ORDER BY ordinal""",
+            (attempt["conversation_id"], attempt["history_through_ordinal"], attempt["id"]),
         )
     )
 
@@ -48,6 +75,18 @@ def load_context(
         (conversation_id, context_id),
     ).fetchone()
     return None if row is None else FollowUpContext(*row)
+
+
+def has_unavailable_history(connection: sqlite3.Connection, attempt: sqlite3.Row) -> bool:
+    context_id = attempt["history_context_id"]
+    return has_unavailable_history_answers(connection, attempt["id"]) or (
+        context_id is not None
+        and connection.execute(
+            "SELECT 1 FROM qa_visible_follow_up_contexts WHERE conversation_id=? AND id=?",
+            (attempt["conversation_id"], context_id),
+        ).fetchone()
+        is None
+    )
 
 
 def latest_context_id(
@@ -64,7 +103,7 @@ def latest_context_id(
 
 def history_answer_versions(
     connection: sqlite3.Connection,
-    conversation_id: str,
+    attempt: sqlite3.Row,
     through_ordinal: int,
     answer_ids: Sequence[str],
 ) -> set[tuple[str, str]]:
@@ -72,10 +111,11 @@ def history_answer_versions(
     for answer_id in dict.fromkeys(answer_ids):
         validate_id(answer_id)
         answer = connection.execute(
-            """SELECT a.attempt_id FROM qa_visible_answers a
+            """SELECT a.attempt_id FROM qa_attempt_history_answers h
+               JOIN qa_visible_answers a ON a.id=h.answer_id
                JOIN qa_messages m ON m.id=a.message_id
-               WHERE a.id=? AND a.conversation_id=? AND m.ordinal<=?""",
-            (answer_id, conversation_id, through_ordinal),
+               WHERE h.attempt_id=? AND a.id=? AND a.conversation_id=? AND m.ordinal<=?""",
+            (attempt["id"], answer_id, attempt["conversation_id"], through_ordinal),
         ).fetchone()
         if answer is None:
             raise ConflictingWriteError(
@@ -123,9 +163,7 @@ def save_follow_up_context(
     if schema_version < 1 or not isinstance(decode_json(payload_json), dict):
         raise ValueError("Follow-up context requires a versioned JSON object.")
     conversation_id = attempt["conversation_id"]
-    versions = history_answer_versions(
-        connection, conversation_id, through_ordinal, history_answer_ids
-    )
+    versions = history_answer_versions(connection, attempt, through_ordinal, history_answer_ids)
     if reused_context_id is not None:
         previous = load_context(connection, conversation_id, reused_context_id)
         if previous is None or previous.through_ordinal > through_ordinal:
