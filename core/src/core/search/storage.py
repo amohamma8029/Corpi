@@ -276,6 +276,8 @@ class SearchStorage:
             JOIN source_pdf_state p ON p.source_id=f.source_id AND p.current_import_id=f.import_id
             JOIN pdf_imports pdf ON pdf.id=f.import_id AND pdf.source_id=f.source_id
                 AND pdf.source_version_id=f.source_version_id
+            JOIN source_readiness ready ON ready.source_id=f.source_id
+                AND ready.source_version_id=f.source_version_id
             JOIN json_each(f.index_version_ids_json) frozen
             JOIN index_versions i ON i.id=frozen.value AND i.source_id=f.source_id
                 AND i.source_version_id=f.source_version_id
@@ -304,6 +306,9 @@ class SearchStorage:
                  ORDER BY e.created_at DESC,e.rowid DESC LIMIT 1)
               AND NOT EXISTS(SELECT 1 FROM source_trash t WHERE t.source_id=f.source_id)
               AND NOT EXISTS(SELECT 1 FROM pdf_import_trash t WHERE t.import_id=f.import_id)
+              AND NOT EXISTS(SELECT 1 FROM job_status j WHERE j.job_id=ready.published_by_job_id
+                             AND (j.status IN ('failed','cancelled')
+                                  OR j.superseded_by_job_id IS NOT NULL))
               AND (SELECT count(*) FROM search_components c WHERE c.index_version_id=i.id)=2"""
         parameters = (
             notebook_id,

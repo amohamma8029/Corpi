@@ -47,6 +47,7 @@ from core.questions.citations import SavedPassageRef
 from core.questions.conversations import ConversationStore, ConversationUnavailable
 from core.questions.execution import QuestionExecution, RunningQuestion
 from core.questions.selection import QuestionSelectionError, SelectedPdf
+from core.search.controls import PreparationControl
 from core.search.representation import EncodedQuery, settings_for
 from core.search.representation import selected as selected_representation
 from core.search.storage import SearchStorage, verify_generation
@@ -975,22 +976,8 @@ def test_accepted_attempt_keeps_its_retained_index_after_same_pdf_rebuild(store,
     if not available:
         return
 
-    with store.database.connect() as connection:
-        settings = connection.execute(
-            "SELECT settings_json FROM search_generations WHERE index_version_id=?", (pdf.index,)
-        ).fetchone()[0]
-        vector = connection.execute(
-            """SELECT v.embedding FROM search_vectors v JOIN search_rows r ON r.row_id=v.rowid
-               WHERE r.index_version_id=? LIMIT 1""",
-            (pdf.index,),
-        ).fetchone()[0]
-    representation = selected_representation(json.loads(settings))
-    encoded = EncodedQuery(
-        vector,
-        selection[0].manifest_id,
-        representation,
-        settings_for(representation).get("search_rule_sha256"),
-    )
+    encoded = stored_query_vector(store, pdf.index, selection[0].manifest_id)
+    representation = encoded.representation
     storage = SearchStorage(store)
     arguments = (notebook, attempt.id, attempt.owner_instance_id)
     for query in ("rainfall", encoded):
@@ -1018,6 +1005,66 @@ def test_accepted_attempt_keeps_its_retained_index_after_same_pdf_rebuild(store,
     assert not storage.search_frozen_question(
         *arguments, (pdf.index,), encoded, representation=representation
     )
+
+
+def stored_query_vector(store, index_id, manifest_id):
+    with store.database.connect() as connection:
+        settings = connection.execute(
+            "SELECT settings_json FROM search_generations WHERE index_version_id=?", (index_id,)
+        ).fetchone()[0]
+        vector = connection.execute(
+            """SELECT v.embedding FROM search_vectors v JOIN search_rows r ON r.row_id=v.rowid
+               WHERE r.index_version_id=? LIMIT 1""",
+            (index_id,),
+        ).fetchone()[0]
+    representation = selected_representation(json.loads(settings))
+    return EncodedQuery(
+        vector, manifest_id, representation, settings_for(representation).get("search_rule_sha256")
+    )
+
+
+@pytest.mark.parametrize("cancellation", ["job", "preparation"])
+def test_frozen_search_rejects_cancelled_publication(store, original, monkeypatch, cancellation):
+    notebook, client, _ = original
+    content = native_text_pdf("Rainfall evidence from a publishing job that is still running.")
+    import_id = upload(client, notebook, content)
+    finish_job = store.finish_job
+
+    def leave_search_running(job_id, status, *args, **kwargs):
+        if store.load_job_by_id(job_id).kind == "pdf-search" and status == "completed":
+            return None
+        return finish_job(job_id, status, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "finish_job", leave_search_running)
+        pdf = publish_import(store, import_id, content)
+    readiness = store.load_readiness(pdf.item.source_id)
+    assert readiness is not None and readiness.published_by_job_id is not None
+    job = readiness.published_by_job_id
+    assert store.load_job_status(job).status == "running"
+    questions, notebook, conversation, attempt, _ = accept_for_checking(
+        store, (notebook, client, pdf)
+    )
+    owner = attempt.owner_instance_id
+    assert questions.begin_attempt(notebook, conversation.id, attempt.id, owner_instance_id=owner)
+    _, selection = questions.load_attempt(notebook, conversation.id, attempt.id)
+    encoded = stored_query_vector(store, pdf.index, selection[0].manifest_id)
+    storage = SearchStorage(store)
+    arguments = (notebook, attempt.id, owner, (pdf.index,))
+    assert storage.search_frozen_question(
+        *arguments, "rainfall", representation=encoded.representation
+    )
+    assert storage.search_frozen_question(*arguments, encoded)
+
+    if cancellation == "job":
+        store.cancel_job(job)
+    else:
+        PreparationControl(store).cancel(pdf.item.source_id, job)
+    assert store.load_job_status(job).status == "cancelled"
+    assert not storage.search_frozen_question(
+        *arguments, "rainfall", representation=encoded.representation
+    )
+    assert not storage.search_frozen_question(*arguments, encoded)
 
 
 def test_stop_can_commit_while_question_checks_saved_search_rows(store, original, monkeypatch):
