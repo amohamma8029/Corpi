@@ -97,6 +97,7 @@ class QuestionAttempt:
     checking_started: bool
     retry_of_attempt_id: str | None
     may_have_prior_charge: bool
+    retry_may_repeat_charge: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -244,11 +245,7 @@ class ConversationStore:
                     "SELECT user_text FROM qa_messages WHERE id=?",
                     (earlier["question_message_id"],),
                 ).fetchone()["user_text"]
-                # A generation admission may have reached the provider even if no reply was saved.
-                # The provider receipt will refine this once the shared admission boundary lands.
-                prior_charge = bool(
-                    earlier["generation_started"] or earlier["may_have_prior_charge"]
-                )
+                prior_charge = _retry_may_repeat_charge(connection, earlier)
             assert text is not None
             fingerprint = _submission_fingerprint(
                 text, picker_revision, selected, retry_of_attempt_id
@@ -262,7 +259,7 @@ class ConversationStore:
                     raise ConflictingWriteError(
                         "The submission ID already belongs to a different question."
                     )
-                return QuestionSubmission(_attempt(previous), text, created=False)
+                return QuestionSubmission(_attempt(connection, previous), text, created=False)
 
             if conversation["picker_revision"] != picker_revision or tuple(
                 pdf.source_id for pdf in selected
@@ -311,7 +308,7 @@ class ConversationStore:
                 "UPDATE qa_conversations SET last_message_ordinal=?,updated_at=? WHERE id=?",
                 (history_end + 1, now, conversation_id),
             )
-            return QuestionSubmission(_attempt(row), text, created=True)
+            return QuestionSubmission(_attempt(connection, row), text, created=True)
 
     def load_attempt(
         self, notebook_id: str, conversation_id: str, attempt_id: str
@@ -320,7 +317,7 @@ class ConversationStore:
         validate_id(attempt_id)
         with self._persistence._transaction(write=False) as connection:
             row = _require_attempt(connection, notebook_id, conversation_id, attempt_id)
-            return _attempt(row), _attempt_sources(connection, attempt_id)
+            return _attempt(connection, row), _attempt_sources(connection, attempt_id)
 
     def load_question_history(
         self, notebook_id: str, conversation_id: str, attempt_id: str
@@ -598,7 +595,7 @@ class ConversationStore:
             row = _require_attempt(connection, notebook_id, conversation_id, attempt_id)
             if row["status"] in ("accepted", "running"):
                 row = _set_attempt_status(connection, attempt_id, "stopped", "user_stopped")
-            return _attempt(row)
+            return _attempt(connection, row)
 
     def interrupt_attempt(
         self,
@@ -621,7 +618,7 @@ class ConversationStore:
                 row = _set_attempt_status(
                     connection, attempt_id, "interrupted", "client_disconnected"
                 )
-            return _attempt(row)
+            return _attempt(connection, row)
 
     def fail_attempt(
         self,
@@ -647,7 +644,7 @@ class ConversationStore:
                     "failed",
                     "question_busy" if busy else "question_processing_failed",
                 )
-            return _attempt(row)
+            return _attempt(connection, row)
 
     def open_answer_citation(
         self, notebook_id: str, conversation_id: str, answer_id: str, ordinal: int
@@ -813,7 +810,22 @@ def _conversation(row: sqlite3.Row) -> Conversation:
     )
 
 
-def _attempt(row: sqlite3.Row) -> QuestionAttempt:
+def _retry_may_repeat_charge(connection: sqlite3.Connection, row: sqlite3.Row) -> bool:
+    if row["may_have_prior_charge"]:
+        return True
+    # Even a cancelled receipt can follow a provider response and a retry delay.
+    # Until the provider can prove no send in the logical call, warn conservatively.
+    return (
+        connection.execute(
+            """SELECT 1 FROM model_call_usage
+           WHERE parent_request_id=? AND call_type <> 'settings_test' LIMIT 1""",
+            (row["id"],),
+        ).fetchone()
+        is not None
+    )
+
+
+def _attempt(connection: sqlite3.Connection, row: sqlite3.Row) -> QuestionAttempt:
     return QuestionAttempt(
         row["id"],
         row["conversation_id"],
@@ -828,6 +840,7 @@ def _attempt(row: sqlite3.Row) -> QuestionAttempt:
         bool(row["checking_started"]),
         row["retry_of_attempt_id"],
         bool(row["may_have_prior_charge"]),
+        _retry_may_repeat_charge(connection, row),
     )
 
 
