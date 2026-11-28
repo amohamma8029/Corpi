@@ -47,7 +47,9 @@ from core.questions.citations import SavedPassageRef
 from core.questions.conversations import ConversationStore, ConversationUnavailable
 from core.questions.execution import QuestionExecution, RunningQuestion
 from core.questions.selection import QuestionSelectionError, SelectedPdf
-from core.search.storage import verify_generation
+from core.search.representation import EncodedQuery, settings_for
+from core.search.representation import selected as selected_representation
+from core.search.storage import SearchStorage, verify_generation
 from core.search.supervisor import stop_owned_process_tree, worker_environment
 from core.search.switching import NotebookModelService
 
@@ -943,6 +945,52 @@ def test_accepted_attempt_keeps_its_retained_index_after_same_pdf_rebuild(store,
     assert selection == accepted
     assert (running.status, running.reason_code) == (
         ("running", None) if available else ("interrupted", "saved_index_unavailable")
+    )
+    if not available:
+        return
+
+    with store.database.connect() as connection:
+        settings = connection.execute(
+            "SELECT settings_json FROM search_generations WHERE index_version_id=?", (pdf.index,)
+        ).fetchone()[0]
+        vector = connection.execute(
+            """SELECT v.embedding FROM search_vectors v JOIN search_rows r ON r.row_id=v.rowid
+               WHERE r.index_version_id=? LIMIT 1""",
+            (pdf.index,),
+        ).fetchone()[0]
+    representation = selected_representation(json.loads(settings))
+    encoded = EncodedQuery(
+        vector,
+        selection[0].manifest_id,
+        representation,
+        settings_for(representation).get("search_rule_sha256"),
+    )
+    storage = SearchStorage(store)
+    arguments = (notebook, attempt.id, attempt.owner_instance_id)
+    for query in ("rainfall", encoded):
+        hits = storage.search_frozen_question(
+            *arguments,
+            (pdf.index, *ready.index_version_ids),
+            query,
+            representation=representation,
+            limit=1,
+        )
+        assert len(hits) == 1 and hits[0].index_version_id == pdf.index
+        assert hits[0].source_version_id == pdf.item.source_version_id and hits[0].mappings
+        assert not storage.search_frozen_question(
+            *arguments, ready.index_version_ids, query, representation=representation
+        )
+        assert not storage.search_frozen_question(
+            new_id(),
+            attempt.id,
+            attempt.owner_instance_id,
+            (pdf.index,),
+            query,
+            representation=representation,
+        )
+    questions.stop_attempt(notebook, conversation.id, attempt.id)
+    assert not storage.search_frozen_question(
+        *arguments, (pdf.index,), encoded, representation=representation
     )
 
 
