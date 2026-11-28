@@ -6,7 +6,6 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from importlib.resources import files
 from threading import Barrier, Event
 
 import anyio
@@ -28,8 +27,8 @@ from core.jobs.steps import build_pdf_extract_steps
 from core.jobs.sweeper import TrashSweeper
 from core.persistence.database import Database, DatabaseConfig
 from core.persistence.errors import ConflictingWriteError, PersistenceError
-from core.persistence.migrations import Migration, load_migrations
-from core.persistence.models import new_id
+from core.persistence.migrations import load_migrations
+from core.persistence.models import ModelCallUsage, ProviderSettings, new_id, utc_timestamp
 from core.persistence.store import PersistenceStore
 from core.questions import conversations as conversation_module
 from core.questions.answers import CheckedAnswer
@@ -43,49 +42,81 @@ from core.search.supervisor import stop_owned_process_tree, worker_environment
 from core.search.switching import NotebookModelService
 
 
-def candidate_database(config):
-    migrations = load_migrations()
-    sql = (
-        files("core.persistence.migrations")
-        .joinpath("question_lifecycle_candidate.sql")
-        .read_text(encoding="utf-8")
-    )
-    revision = len(migrations) + 1
-    return Database(
-        config, migrations + (Migration(revision, f"{revision:04}_questions.sql", sql),)
-    )
-
-
 @pytest.fixture
 def store(tmp_path):
-    database = candidate_database(DatabaseConfig(tmp_path / "synthetic-library"))
+    database = Database(DatabaseConfig(tmp_path / "synthetic-library"))
     database.initialize()
     return PersistenceStore(database)
 
 
-def test_candidate_upgrade_is_explicit_and_keeps_existing_records(tmp_path):
+@pytest.mark.parametrize("old_revision", [15, 17], ids=["M1", "M2.1"])
+def test_question_upgrade_keeps_existing_library_and_provider_records(tmp_path, old_revision):
     config = DatabaseConfig(tmp_path / "upgrade-test")
-    baseline = Database(config)
+    migrations = load_migrations()
+    baseline = Database(config, migrations[:old_revision])
     baseline.initialize()
     persistence = PersistenceStore(baseline)
     notebook = persistence.create_notebook(new_id(), "Already saved")
     source = persistence.create_source(new_id(), notebook.id, "Earlier evidence")
     version = persistence.create_source_version(source.id, "f" * 64)
+    provider_id = "google-gemini"
+    provider_records = None
+    if old_revision == 17:
+        now = utc_timestamp()
+        settings = persistence.save_provider_settings(
+            ProviderSettings(
+                provider_id=provider_id,
+                settings_format_version=1,
+                generation_model="fixture-generation-model",
+                checker_model="fixture-checker-model",
+                free_tier_acknowledged=True,
+                output_token_allowance=1024,
+                safety_margin_tokens=512,
+                call_policies={},
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        usage = persistence.record_model_call_usage(
+            ModelCallUsage(
+                id=new_id(),
+                request_id=new_id(),
+                provider_request_id="fixture-provider-request",
+                parent_request_id=None,
+                call_type="settings_test",
+                provider_id=provider_id,
+                model=settings.generation_model,
+                input_tokens=24,
+                output_tokens=8,
+                thought_tokens=None,
+                cached_tokens=None,
+                total_tokens=32,
+                outcome="completed",
+                error_code=None,
+                started_at=now,
+                finished_at=now,
+                created_at=now,
+            )
+        )
+        provider_records = settings, usage
     with baseline.connect() as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == old_revision
         assert (
             connection.execute(
                 "SELECT 1 FROM sqlite_schema WHERE name='qa_conversations'"
             ).fetchone()
             is None
         )
-        old_revision = connection.execute("PRAGMA user_version").fetchone()[0]
-
-    upgraded = candidate_database(config)
+    upgraded = Database(config)
     upgraded.initialize()
     persistence = PersistenceStore(upgraded)
     assert persistence.load_notebook(notebook.id) == notebook
     with upgraded.connect() as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == old_revision + 1
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == len(migrations)
+        assert (
+            connection.execute("SELECT name FROM schema_migrations WHERE revision=18").fetchone()[0]
+            == "0018_question_lifecycle.sql"
+        )
         assert (
             connection.execute(
                 "SELECT id FROM source_versions WHERE source_id=?", (source.id,)
@@ -94,6 +125,10 @@ def test_candidate_upgrade_is_explicit_and_keeps_existing_records(tmp_path):
         )
         assert not connection.execute("PRAGMA foreign_key_check").fetchall()
     assert ConversationStore(persistence).list_conversations(notebook.id) == ()
+    if provider_records is not None:
+        settings, usage = provider_records
+        assert persistence.load_provider_settings(provider_id) == settings
+        assert persistence.list_model_call_usage() == (usage,)
 
 
 def test_source_expiry_restarts_after_rolling_back_uncommitted_question_cleanup(
@@ -126,21 +161,11 @@ def test_source_expiry_restarts_after_rolling_back_uncommitted_question_cleanup(
 import os
 import sys
 from contextlib import contextmanager
-from importlib.resources import files
 from pathlib import Path
 from core.persistence.database import Database, DatabaseConfig
-from core.persistence.migrations import Migration, load_migrations
 from core.persistence.store import PersistenceStore
 
-sql = files("core.persistence.migrations").joinpath(
-    "question_lifecycle_candidate.sql"
-).read_text(encoding="utf-8")
-migrations = load_migrations()
-revision = len(migrations) + 1
-database = Database(
-    DatabaseConfig(Path(sys.argv[1])),
-    migrations + (Migration(revision, f"{revision:04}_questions.sql", sql),),
-)
+database = Database(DatabaseConfig(Path(sys.argv[1])))
 database.initialize()
 store = PersistenceStore(database)
 transaction = store._transaction
@@ -177,7 +202,7 @@ raise AssertionError("the final source deletion did not run")
         stop_owned_process_tree(process)
     assert process.returncode == 73, (stdout, stderr)
 
-    restarted_db = candidate_database(store.database.config)
+    restarted_db = Database(store.database.config)
     restarted_db.initialize()
     restarted = PersistenceStore(restarted_db)
     with restarted_db.connect() as connection:
@@ -228,7 +253,7 @@ def test_two_conversations_reopen_with_distinct_pickers_and_ordered_questions(st
         )
     assert all(submission.created for submission in submissions)
 
-    database = candidate_database(store.database.config)
+    database = Database(store.database.config)
     database.initialize()
     reopened = ConversationStore(PersistenceStore(database))
     assert {record.id for record in reopened.list_conversations(notebook)} == {one.id, two.id}
@@ -429,7 +454,7 @@ def test_restart_interrupts_accepted_and_running_attempts_without_replaying(stor
         notebook, conversation.id, started.id, owner_instance_id=previous_owner
     )
     replacement_owner = f"core-{new_id()}"
-    database = candidate_database(store.database.config)
+    database = Database(store.database.config)
     database.initialize()
     questions = ConversationStore(PersistenceStore(database))
     assert questions.interrupt_abandoned_attempts(replacement_owner) == 2
@@ -638,7 +663,7 @@ def test_checked_completion_commits_once_or_loses_to_stop_or_trash(store, origin
     assert view.messages[0].attempt_status == "completed"
     assert view.messages[1].answer_id == saved.id
     assert questions.stop_attempt(notebook, conversation.id, attempt.id).status == "completed"
-    reopened_db = candidate_database(store.database.config)
+    reopened_db = Database(store.database.config)
     reopened_db.initialize()
     reopened = ConversationStore(PersistenceStore(reopened_db))
     assert reopened.open_answer(notebook, conversation.id, saved.id) == saved
@@ -807,7 +832,7 @@ def test_authenticated_notes_and_citation_reads_reopen_the_original_pdf(store, o
         complete_index_rebuild(store, job[0])
     assert models.state(notebook)["pending_manifest_id"] is None
 
-    reopened_db = candidate_database(store.database.config)
+    reopened_db = Database(store.database.config)
     reopened_db.initialize()
     reopened = PersistenceStore(reopened_db)
     service = PdfIngestService(reopened, "question-api")
@@ -843,10 +868,9 @@ def test_ask_again_after_restart_uses_current_pdf_and_rejects_the_old_reply(stor
     )
     admit_checking(questions, notebook, conversation.id, old_attempt, old_result.citations)
     owner = f"core-{new_id()}"
-    reopened_db = candidate_database(store.database.config)
+    reopened_db = Database(store.database.config)
     reopened_db.initialize()
-    reopened = ConversationStore.open_installed(PersistenceStore(reopened_db), owner)
-    assert reopened is not None
+    reopened = ConversationStore.open_and_recover(PersistenceStore(reopened_db), owner)
     assert (
         reopened.load_attempt(notebook, conversation.id, old_attempt.id)[0].status == "interrupted"
     )
