@@ -152,14 +152,7 @@ def resolve_question_selection(
             raise QuestionSelectionError("duplicate_source", pdf.source_id)
         source_ids.add(pdf.source_id)
 
-    by_source: dict[str, list[sqlite3.Row]] = {}
-    if source_ids:
-        rows = connection.execute(
-            _READY_PDFS + " AND s.id IN (SELECT value FROM json_each(?)) ORDER BY i.id",
-            (notebook_id, json.dumps(list(source_ids))),
-        )
-        for row in rows:
-            by_source.setdefault(row["source_id"], []).append(row)
+    by_source = _ready_matches(connection, notebook_id, source_ids) if source_ids else {}
 
     if not by_source:
         has_ready_pdf = connection.execute(
@@ -194,3 +187,28 @@ def resolve_question_selection(
             )
         )
     return tuple(result)
+
+
+def list_ready_question_pdfs(
+    connection: sqlite3.Connection, notebook_id: str
+) -> tuple[SelectedPdf, ...]:
+    """Expose current eligible PDF identities for the picker; submit rechecks them."""
+    return tuple(
+        SelectedPdf(source_id, matches[0]["source_version_id"])
+        for source_id, matches in _ready_matches(connection, notebook_id).items()
+        if all(_supports_saved_search_settings(row["settings_json"]) for row in matches)
+    )
+
+
+def _ready_matches(
+    connection: sqlite3.Connection, notebook_id: str, source_ids: set[str] | None = None
+) -> dict[str, list[sqlite3.Row]]:
+    query = _READY_PDFS
+    parameters = (notebook_id,)
+    if source_ids is not None:
+        query += " AND s.id IN (SELECT value FROM json_each(?))"
+        parameters += (json.dumps(list(source_ids)),)
+    matches: dict[str, list[sqlite3.Row]] = {}
+    for row in connection.execute(query + " ORDER BY s.id,i.id", parameters):
+        matches.setdefault(row["source_id"], []).append(row)
+    return matches

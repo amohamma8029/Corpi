@@ -157,6 +157,12 @@ def list_conversations(notebook_id: str, request: Request) -> tuple[Conversation
         return _questions(request).list_conversations(notebook_id)
 
 
+@router.get("/questions/ready-pdfs")
+def ready_question_pdfs(notebook_id: str, request: Request) -> tuple[SelectedPdf, ...]:
+    with _question_errors():
+        return _questions(request).ready_question_pdfs(notebook_id)
+
+
 @router.get(_CONVERSATION)
 def open_conversation(notebook_id: str, conversation_id: str, request: Request) -> ConversationView:
     with _question_errors():

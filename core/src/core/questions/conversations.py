@@ -35,6 +35,7 @@ from core.questions.selection import (
     QuestionSelectionError,
     ReadyQuestionPdf,
     SelectedPdf,
+    list_ready_question_pdfs,
     resolve_question_selection,
     saved_question_indexes_are_available,
     saved_question_indexes_have_search_rows,
@@ -135,6 +136,12 @@ class ConversationStore:
                 (conversation_id, notebook_id, title, now, now),
             )
         return Conversation(conversation_id, notebook_id, title, 0, now, now)
+
+    def ready_question_pdfs(self, notebook_id: str) -> tuple[SelectedPdf, ...]:
+        validate_id(notebook_id)
+        with self._persistence._transaction(write=False) as connection:
+            _require_notebook(connection, notebook_id)
+            return list_ready_question_pdfs(connection, notebook_id)
 
     def list_conversations(self, notebook_id: str) -> tuple[Conversation, ...]:
         validate_id(notebook_id)
@@ -617,6 +624,7 @@ class ConversationStore:
             return OpenNote(
                 Note(row["note_id"], row["id"], row["note_created_at"]),
                 read_checked_answer(connection, row),
+                row["conversation_id"],
             )
 
     def stop_attempt(

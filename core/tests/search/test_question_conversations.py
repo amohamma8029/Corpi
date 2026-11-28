@@ -1036,7 +1036,7 @@ def test_authenticated_notes_and_citation_reads_reopen_the_original_pdf(store, o
     assert saved is not None
     saved_note = questions.save_note(notebook, conversation.id, saved.id)
     replacement = native_text_pdf("A different PDF is now current for this source.")
-    publish_import(
+    latest = publish_import(
         store, upload(import_client, notebook, replacement, old.item.source_id), replacement
     )
     mark_installed(store)
@@ -1064,12 +1064,22 @@ def test_authenticated_notes_and_citation_reads_reopen_the_original_pdf(store, o
         assert note["id"] == saved_note.id
         opened = client.get(f"/notebooks/{notebook}/notes/{note['id']}", headers=HEADERS).json()
         assert opened["answer"]["checked"]["payload_json"] == result.payload_json
+        assert opened["conversation_id"] == conversation.id
+        ready_path = f"/notebooks/{notebook}/questions/ready-pdfs"
+        assert client.get(ready_path).status_code == 401
+        assert client.get(ready_path, headers=HEADERS).json() == [
+            {
+                "source_id": old.item.source_id,
+                "source_version_id": latest.item.source_version_id,
+            }
+        ]
         citation = client.get(citation_path, headers=HEADERS)
         assert citation.json()["import_id"] == old.item.id and citation.json()["page_number"] == 1
         assert client.get(citation_path + "/pdf", headers=HEADERS).content == old.content
         assert client.get(answer_path + "/citations/1", headers=HEADERS).status_code == 404
         store.trash_source(old.item.source_id, "2099-01-01T00:00:00.000000Z")
         assert client.get(citation_path + "/pdf", headers=HEADERS).status_code == 404
+        assert client.get(ready_path, headers=HEADERS).json() == []
 
 
 @pytest.mark.parametrize("provider_call", [False, True], ids=["no-call", "pending-summary"])

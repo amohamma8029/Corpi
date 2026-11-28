@@ -42,6 +42,7 @@ class Note:
 class OpenNote:
     note: Note
     answer: SavedAnswer
+    conversation_id: str
 
 
 def record_generation_inputs(
