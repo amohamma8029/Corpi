@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
 from pathlib import PurePosixPath, PureWindowsPath
+from typing import overload
 
 from core.persistence.database import Database
 from core.persistence.errors import (
@@ -3439,7 +3440,23 @@ class PersistenceStore:
             ).fetchone()
             return _provider_settings(_require_row(row))
 
-    def record_model_call_usage(self, usage: ModelCallUsage) -> ModelCallUsage:
+    @overload
+    def record_model_call_usage(
+        self, usage: ModelCallUsage, *, admit: None = None
+    ) -> ModelCallUsage: ...
+
+    @overload
+    def record_model_call_usage(
+        self, usage: ModelCallUsage, *, admit: Callable[[sqlite3.Connection], bool]
+    ) -> ModelCallUsage | None: ...
+
+    def record_model_call_usage(
+        self,
+        usage: ModelCallUsage,
+        *,
+        admit: Callable[[sqlite3.Connection], bool] | None = None,
+    ) -> ModelCallUsage | None:
+        """Optionally decide admission in the same transaction as the pending receipt."""
         validate_id(usage.id)
         request_id = _required_text(usage.request_id, "request id")
         provider_id = _required_text(usage.provider_id, "provider id")
@@ -3482,8 +3499,12 @@ class PersistenceStore:
             raise ValueError("pending model calls cannot have a finish time")
         if usage.outcome != "pending" and usage.finished_at is None:
             raise ValueError("finished model calls require a finish time")
+        if admit is not None and usage.outcome != "pending":
+            raise ValueError("only pending model calls need admission")
         validate_utc_timestamp(usage.created_at)
         with self._transaction() as connection:
+            if admit is not None and not admit(connection):
+                return None
             connection.execute(
                 """INSERT INTO model_call_usage(
                        id,request_id,provider_request_id,parent_request_id,call_type,

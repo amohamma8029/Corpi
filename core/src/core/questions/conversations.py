@@ -427,32 +427,56 @@ class ConversationStore:
         history_context_id: str | None = None,
     ) -> bool:
         """Fence entry to generation and record the content actually packed for it."""
+        with self._persistence._transaction() as connection:
+            return self.admit_generation(
+                connection,
+                notebook_id,
+                conversation_id,
+                attempt_id,
+                owner_instance_id=owner_instance_id,
+                passages=passages,
+                history_answer_ids=history_answer_ids,
+                history_context_id=history_context_id,
+            )
+
+    def admit_generation(
+        self,
+        connection: sqlite3.Connection,
+        notebook_id: str,
+        conversation_id: str,
+        attempt_id: str,
+        *,
+        owner_instance_id: str,
+        passages: Sequence[SavedPassageRef],
+        history_answer_ids: Sequence[str] = (),
+        history_context_id: str | None = None,
+    ) -> bool:
+        """Reserve the first generation call using the caller's write transaction."""
         _validate_conversation_ids(notebook_id, conversation_id)
         validate_id(attempt_id)
         _validate_attempt_owner(owner_instance_id)
-        with self._persistence._transaction() as connection:
-            row = _require_attempt(connection, notebook_id, conversation_id, attempt_id)
-            if (
-                row["status"] != "running"
-                or row["owner_instance_id"] != owner_instance_id
-                or row["generation_started"]
-            ):
-                return False
-            if has_unavailable_history(connection, row):
-                _set_attempt_status(connection, attempt_id, "interrupted", "history_unavailable")
-                return False
-            selection = _attempt_sources(connection, attempt_id)
-            if not _versions_are_current(connection, row, selection):
-                _set_attempt_status(connection, attempt_id, "interrupted", "source_changed")
-                return False
-            record_generation_inputs(
-                connection, row, selection, passages, history_answer_ids, history_context_id
-            )
-            connection.execute(
-                "UPDATE qa_attempts SET generation_started=1,updated_at=? WHERE id=?",
-                (utc_timestamp(), attempt_id),
-            )
-            return True
+        row = _require_attempt(connection, notebook_id, conversation_id, attempt_id)
+        if (
+            row["status"] != "running"
+            or row["owner_instance_id"] != owner_instance_id
+            or row["generation_started"]
+        ):
+            return False
+        if has_unavailable_history(connection, row):
+            _set_attempt_status(connection, attempt_id, "interrupted", "history_unavailable")
+            return False
+        selection = _attempt_sources(connection, attempt_id)
+        if not _versions_are_current(connection, row, selection):
+            _set_attempt_status(connection, attempt_id, "interrupted", "source_changed")
+            return False
+        record_generation_inputs(
+            connection, row, selection, passages, history_answer_ids, history_context_id
+        )
+        connection.execute(
+            "UPDATE qa_attempts SET generation_started=1,updated_at=? WHERE id=?",
+            (utc_timestamp(), attempt_id),
+        )
+        return True
 
     def begin_checking(
         self,

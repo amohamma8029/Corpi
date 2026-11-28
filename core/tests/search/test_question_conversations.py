@@ -31,12 +31,21 @@ from core.persistence.errors import ConflictingWriteError, PersistenceError
 from core.persistence.migrations import load_migrations
 from core.persistence.models import ModelCallUsage, ProviderSettings, new_id, utc_timestamp
 from core.persistence.store import PersistenceStore
+from core.providers.credentials import InMemoryCredentialStore
+from core.providers.errors import ProviderFailure
+from core.providers.gemini import GeminiClient
+from core.providers.service import (
+    DEFAULT_CHECKER_MODEL,
+    DEFAULT_GENERATION_MODEL,
+    ProviderService,
+    ProviderSettingsUpdate,
+)
 from core.questions import conversations as conversation_module
 from core.questions.answers import CheckedAnswer
 from core.questions.check_failures import CitationCheckFailure
 from core.questions.citations import SavedPassageRef
 from core.questions.conversations import ConversationStore, ConversationUnavailable
-from core.questions.execution import QuestionExecution
+from core.questions.execution import QuestionExecution, RunningQuestion
 from core.questions.selection import QuestionSelectionError, SelectedPdf
 from core.search.storage import verify_generation
 from core.search.supervisor import stop_owned_process_tree, worker_environment
@@ -642,6 +651,124 @@ def accept_for_checking(store, original):
     citation = SavedPassageRef(selection.source_id, selection.source_version_id, passage.id, (0, 8))
     result = CheckedAnswer(attempt.id, 2, 3, '{ "text": "Rainfall" }', '{"limit": 10}', (citation,))
     return questions, notebook, conversation, attempt, result
+
+
+@pytest.mark.parametrize(
+    "outcome", ["stop-first", "stop-after-send", "unavailable", "cancel-admission"]
+)
+def test_generation_receipt_and_stop_share_admission_order(store, original, monkeypatch, outcome):
+    questions, notebook, conversation, attempt, result = accept_for_checking(store, original)
+    owner = attempt.owner_instance_id
+    assert questions.begin_attempt(notebook, conversation.id, attempt.id, owner_instance_id=owner)
+    saved, selection = questions.load_attempt(notebook, conversation.id, attempt.id)
+    running = RunningQuestion(saved, notebook, "What does the PDF say?", selection, questions)
+    sends = []
+    admission_started, release_admission = Event(), Event()
+    if outcome == "cancel-admission":
+        admit_generation = questions.admit_generation
+
+        def pause_admission(*args, **kwargs):
+            admitted = admit_generation(*args, **kwargs)
+            admission_started.set()
+            assert release_admission.wait(10)
+            return admitted
+
+        monkeypatch.setattr(questions, "admit_generation", pause_admission)
+
+    async def transport(request):
+        sends.append(request)
+        receipts = store.list_model_call_usage()
+        assert len(receipts) == 1
+        assert (receipts[0].parent_request_id, receipts[0].outcome) == (attempt.id, "pending")
+        assert questions.load_attempt_status(
+            notebook, conversation.id, attempt.id
+        ).generation_started
+        with store.database.connect() as connection:
+            assert (
+                connection.execute(
+                    "SELECT passage_id FROM qa_checked_passages WHERE attempt_id=?", (attempt.id,)
+                ).fetchone()[0]
+                == result.citations[0].passage_id
+            )
+        if outcome == "unavailable":
+            return httpx.Response(503, json={})
+        assert questions.stop_attempt(notebook, conversation.id, attempt.id).status == "stopped"
+        return httpx.Response(
+            200,
+            json={
+                "id": "fixture-provider-call",
+                "status": "completed",
+                "steps": [
+                    {"type": "model_output", "content": [{"type": "text", "text": "Rainfall"}]}
+                ],
+                "usage": {"total_input_tokens": 10, "total_output_tokens": 2, "total_tokens": 12},
+            },
+        )
+
+    provider = ProviderService(
+        store,
+        InMemoryCredentialStore(),
+        client_factory=lambda key: GeminiClient(key, transport=httpx.MockTransport(transport)),
+    )
+    provider.save(
+        ProviderSettingsUpdate(DEFAULT_GENERATION_MODEL, DEFAULT_CHECKER_MODEL, True),
+        api_key="fixture-key",
+    )
+
+    async def send():
+        return await running.generate_with_provider(
+            provider,
+            instructions="Use the passage.",
+            input_text="Rainfall",
+            passages=result.citations,
+        )
+
+    async def scenario():
+        if outcome == "cancel-admission":
+            call = asyncio.create_task(send())
+            try:
+                assert await asyncio.to_thread(admission_started.wait, 5)
+                call.cancel()
+                await asyncio.sleep(0)
+            finally:
+                release_admission.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(call, 5)
+            receipts = store.list_model_call_usage()
+            assert len(receipts) == 1 and receipts[0].outcome == "cancelled"
+            assert sends == []
+            return
+        if outcome == "stop-first":
+            questions.stop_attempt(notebook, conversation.id, attempt.id)
+            with pytest.raises(ProviderFailure) as rejected:
+                await send()
+            assert rejected.value.code == "question_call_not_admitted"
+            assert sends == [] and store.list_model_call_usage() == ()
+            return
+        if outcome == "unavailable":
+            with pytest.raises(ProviderFailure):
+                await send()
+            assert store.list_model_call_usage()[0].outcome == "failed"
+        else:
+            assert (await send()).output_text == "Rainfall"
+            usage = store.list_model_call_usage()[0]
+            assert (usage.outcome, usage.provider_request_id, usage.total_tokens) == (
+                "completed",
+                "fixture-provider-call",
+                12,
+            )
+            assert (
+                questions.complete_checked_answer(
+                    notebook, conversation.id, owner_instance_id=owner, answer=result
+                )
+                is None
+            )
+        with pytest.raises(ProviderFailure) as rejected:
+            await send()
+        assert rejected.value.code == "question_call_not_admitted"
+        assert len(sends) == len(store.list_model_call_usage()) == 1
+
+    asyncio.run(scenario())
 
 
 def admit_checking(questions, notebook, conversation_id, attempt, passages, **history):
