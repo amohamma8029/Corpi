@@ -3,8 +3,10 @@
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 
 import anyio
+from anyio.lowlevel import RunVar
 from starlette.concurrency import run_in_threadpool
 
 from core.questions.answers import CheckedAnswer
@@ -20,6 +22,18 @@ from core.questions.history import FollowUpContext
 from core.questions.selection import ReadyQuestionPdf
 
 logger = logging.getLogger(__name__)
+_control_limiter = RunVar[anyio.CapacityLimiter | None]("question_control_limiter", default=None)
+
+
+async def run_question_control[Result, **Params](
+    operation: Callable[Params, Result], *args: Params.args, **kwargs: Params.kwargs
+) -> Result:
+    """Reserve thread capacity for short attempt operations, even during slow PDF reads."""
+    limiter = _control_limiter.get()
+    if limiter is None:
+        limiter = anyio.CapacityLimiter(2)
+        _control_limiter.set(limiter)
+    return await anyio.to_thread.run_sync(partial(operation, *args, **kwargs), limiter=limiter)
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,15 +137,14 @@ class QuestionExecution:
         await run_in_threadpool(self.store.interrupt_abandoned_attempts, self.owner_instance_id)
 
     async def status(self, notebook_id: str, attempt: QuestionAttempt) -> QuestionAttempt:
-        saved, _ = await run_in_threadpool(
-            self.store.load_attempt, notebook_id, attempt.conversation_id, attempt.id
+        return await run_question_control(
+            self.store.load_attempt_status, notebook_id, attempt.conversation_id, attempt.id
         )
-        return saved
 
     async def stop(
         self, notebook_id: str, conversation_id: str, attempt_id: str
     ) -> QuestionAttempt:
-        stopped = await run_in_threadpool(
+        stopped = await run_question_control(
             self.store.stop_attempt, notebook_id, conversation_id, attempt_id
         )
         if stopped.status == "stopped":
@@ -143,7 +156,7 @@ class QuestionExecution:
     async def disconnect(self, notebook_id: str, submission: QuestionSubmission) -> None:
         if submission.created:
             attempt = submission.attempt
-            await run_in_threadpool(
+            await run_question_control(
                 self.store.interrupt_attempt,
                 notebook_id,
                 attempt.conversation_id,

@@ -23,7 +23,7 @@ from core.questions.conversations import (
     QuestionAttempt,
     QuestionSubmission,
 )
-from core.questions.execution import QuestionExecution
+from core.questions.execution import QuestionExecution, run_question_control
 from core.questions.selection import QuestionSelectionError, SelectedPdf
 
 router = APIRouter(prefix="/notebooks/{notebook_id}", tags=["questions"])
@@ -255,7 +255,7 @@ def question_status(
     notebook_id: str, conversation_id: str, attempt_id: str, request: Request
 ) -> AttemptStatus:
     with _question_errors():
-        attempt, _ = _questions(request).load_attempt(notebook_id, conversation_id, attempt_id)
+        attempt = _questions(request).load_attempt_status(notebook_id, conversation_id, attempt_id)
         return _status(attempt)
 
 
@@ -266,7 +266,7 @@ async def stop_question(
     with _question_errors():
         execution: QuestionExecution | None = getattr(request.app.state, "question_execution", None)
         if execution is None:
-            attempt = await run_in_threadpool(
+            attempt = await run_question_control(
                 _questions(request).stop_attempt, notebook_id, conversation_id, attempt_id
             )
         else:
