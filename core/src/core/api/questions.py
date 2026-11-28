@@ -64,6 +64,9 @@ class AttemptStatus(BaseModel):
     checking_started: bool
     retry_of_attempt_id: str | None
     may_have_prior_charge: bool
+    retry_may_repeat_charge: bool = Field(
+        description="Whether to warn before Ask again about a possible earlier provider charge."
+    )
     updated_at: str
 
 

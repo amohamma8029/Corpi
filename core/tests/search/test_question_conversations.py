@@ -59,46 +59,7 @@ def test_question_upgrade_keeps_existing_library_and_provider_records(tmp_path, 
     notebook = persistence.create_notebook(new_id(), "Already saved")
     source = persistence.create_source(new_id(), notebook.id, "Earlier evidence")
     version = persistence.create_source_version(source.id, "f" * 64)
-    provider_id = "google-gemini"
-    provider_records = None
-    if old_revision == 17:
-        now = utc_timestamp()
-        settings = persistence.save_provider_settings(
-            ProviderSettings(
-                provider_id=provider_id,
-                settings_format_version=1,
-                generation_model="fixture-generation-model",
-                checker_model="fixture-checker-model",
-                free_tier_acknowledged=True,
-                output_token_allowance=1024,
-                safety_margin_tokens=512,
-                call_policies={},
-                created_at=now,
-                updated_at=now,
-            )
-        )
-        usage = persistence.record_model_call_usage(
-            ModelCallUsage(
-                id=new_id(),
-                request_id=new_id(),
-                provider_request_id="fixture-provider-request",
-                parent_request_id=None,
-                call_type="settings_test",
-                provider_id=provider_id,
-                model=settings.generation_model,
-                input_tokens=24,
-                output_tokens=8,
-                thought_tokens=None,
-                cached_tokens=None,
-                total_tokens=32,
-                outcome="completed",
-                error_code=None,
-                started_at=now,
-                finished_at=now,
-                created_at=now,
-            )
-        )
-        provider_records = settings, usage
+    provider_records = record_fixture_provider_call(persistence) if old_revision == 17 else None
     with baseline.connect() as connection:
         assert connection.execute("PRAGMA user_version").fetchone()[0] == old_revision
         assert (
@@ -127,8 +88,51 @@ def test_question_upgrade_keeps_existing_library_and_provider_records(tmp_path, 
     assert ConversationStore(persistence).list_conversations(notebook.id) == ()
     if provider_records is not None:
         settings, usage = provider_records
-        assert persistence.load_provider_settings(provider_id) == settings
+        assert persistence.load_provider_settings(settings.provider_id) == settings
         assert persistence.list_model_call_usage() == (usage,)
+
+
+def record_fixture_provider_call(
+    store, *, parent_request_id=None, call_type="settings_test", outcome="completed"
+):
+    now = utc_timestamp()
+    settings = store.save_provider_settings(
+        ProviderSettings(
+            provider_id="google-gemini",
+            settings_format_version=1,
+            generation_model="fixture-generation-model",
+            checker_model="fixture-checker-model",
+            free_tier_acknowledged=True,
+            output_token_allowance=1024,
+            safety_margin_tokens=512,
+            call_policies={},
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    pending = outcome == "pending"
+    usage = store.record_model_call_usage(
+        ModelCallUsage(
+            id=new_id(),
+            request_id=new_id(),
+            provider_request_id=None if pending else "fixture-provider-request",
+            parent_request_id=parent_request_id,
+            call_type=call_type,
+            provider_id=settings.provider_id,
+            model=settings.generation_model,
+            input_tokens=None if pending else 24,
+            output_tokens=None if pending else 8,
+            thought_tokens=None,
+            cached_tokens=None,
+            total_tokens=None if pending else 32,
+            outcome=outcome,
+            error_code=None,
+            started_at=now,
+            finished_at=None if pending else now,
+            created_at=now,
+        )
+    )
+    return settings, usage
 
 
 def test_source_expiry_restarts_after_rolling_back_uncommitted_question_cleanup(
@@ -858,7 +862,10 @@ def test_authenticated_notes_and_citation_reads_reopen_the_original_pdf(store, o
         assert client.get(citation_path + "/pdf", headers=HEADERS).status_code == 404
 
 
-def test_ask_again_after_restart_uses_current_pdf_and_rejects_the_old_reply(store, original):
+@pytest.mark.parametrize("provider_call", [False, True], ids=["no-call", "pending-summary"])
+def test_ask_again_after_restart_uses_current_pdf_and_rejects_the_old_reply(
+    store, original, provider_call
+):
     questions, notebook, conversation, old_attempt, old_result = accept_for_checking(
         store, original
     )
@@ -866,10 +873,21 @@ def test_ask_again_after_restart_uses_current_pdf_and_rejects_the_old_reply(stor
     assert questions.begin_attempt(
         notebook, conversation.id, old_attempt.id, owner_instance_id=old_attempt.owner_instance_id
     )
+    record_fixture_provider_call(store, parent_request_id=old_attempt.id)
+    record_fixture_provider_call(store, parent_request_id=new_id(), call_type="summary")
+    if provider_call:
+        record_fixture_provider_call(
+            store, parent_request_id=old_attempt.id, call_type="summary", outcome="pending"
+        )
+    # A question can incur a charge during follow-up processing, before generation.
+    running, _ = questions.load_attempt(notebook, conversation.id, old_attempt.id)
+    assert not running.generation_started
+    assert running.retry_may_repeat_charge is provider_call
     admit_checking(questions, notebook, conversation.id, old_attempt, old_result.citations)
     owner = f"core-{new_id()}"
     reopened_db = Database(store.database.config)
     reopened_db.initialize()
+    PersistenceStore(reopened_db).recover_pending_model_calls()
     reopened = ConversationStore.open_and_recover(PersistenceStore(reopened_db), owner)
     assert (
         reopened.load_attempt(notebook, conversation.id, old_attempt.id)[0].status == "interrupted"
@@ -907,14 +925,22 @@ def test_ask_again_after_restart_uses_current_pdf_and_rejects_the_old_reply(stor
         selected=(SelectedPdf(latest.item.source_id, latest.item.source_version_id),),
         retry_of_attempt_id=old_attempt.id,
     ).attempt
-    assert skipped.may_have_prior_charge and not skipped.generation_started
+    assert skipped.may_have_prior_charge is provider_call
+    assert not skipped.generation_started
     assert reopened.stop_attempt(notebook, conversation.id, skipped.id).status == "stopped"
     path = f"{thread}/questions/{skipped.id}/ask-again"
     with TestClient(app, base_url="http://127.0.0.1") as client:
+        original_status = client.get(f"{thread}/questions/{old_attempt.id}", headers=HEADERS)
+        assert original_status.status_code == 200
+        assert original_status.json()["retry_may_repeat_charge"] is provider_call
+        skipped_status = client.get(f"{thread}/questions/{skipped.id}", headers=HEADERS)
+        assert skipped_status.status_code == 200
+        assert skipped_status.json()["retry_may_repeat_charge"] is provider_call
         result = client.post(path, json=payload, headers=HEADERS)
         assert result.status_code == 200
         receipt, settled = map(json.loads, result.text.splitlines())
-        assert receipt["retry_of_attempt_id"] == skipped.id and receipt["may_have_prior_charge"]
+        assert receipt["retry_of_attempt_id"] == skipped.id
+        assert receipt["may_have_prior_charge"] is provider_call
         assert settled["status"] == "completed" and settled["id"] != old_attempt.id
         replay = client.post(path, json=payload, headers=HEADERS)
         assert [json.loads(replay.text)["id"]] == [settled["id"]]

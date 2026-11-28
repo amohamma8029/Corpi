@@ -2616,6 +2616,11 @@
             "type": "boolean",
             "title": "May Have Prior Charge"
           },
+          "retry_may_repeat_charge": {
+            "type": "boolean",
+            "title": "Retry May Repeat Charge",
+            "description": "Whether to warn before Ask again about a possible earlier provider charge."
+          },
           "updated_at": {
             "type": "string",
             "title": "Updated At"
@@ -2632,6 +2637,7 @@
           "checking_started",
           "retry_of_attempt_id",
           "may_have_prior_charge",
+          "retry_may_repeat_charge",
           "updated_at"
         ],
         "title": "AttemptStatus"

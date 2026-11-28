@@ -929,6 +929,11 @@ export interface components {
             retry_of_attempt_id: string | null;
             /** May Have Prior Charge */
             may_have_prior_charge: boolean;
+            /**
+             * Retry May Repeat Charge
+             * @description Whether to warn before Ask again about a possible earlier provider charge.
+             */
+            retry_may_repeat_charge: boolean;
             /** Updated At */
             updated_at: string;
         };
