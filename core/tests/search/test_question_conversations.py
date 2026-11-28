@@ -9,6 +9,7 @@ from dataclasses import replace
 from threading import Barrier, Event
 
 import anyio
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from pdf_fixtures import native_text_pdf
@@ -964,9 +965,18 @@ def test_ask_again_after_restart_uses_current_pdf_and_rejects_the_old_reply(
     )
 
 
-@pytest.mark.parametrize("end", ["disconnect", "cancel_accepting", "cancel_running"])
+@pytest.mark.parametrize(
+    ("end", "pool_saturated"),
+    [
+        ("disconnect", False),
+        ("cancel_accepting", False),
+        ("cancel_running", False),
+        ("disconnect", True),
+        ("stop", True),
+    ],
+)
 def test_question_connection_loss_interrupts_only_its_owned_attempt(
-    store, original, monkeypatch, end
+    store, original, monkeypatch, end, pool_saturated
 ):
     notebook, _, pdf = original
     questions = ConversationStore(store)
@@ -1050,6 +1060,15 @@ def test_question_connection_loss_interrupts_only_its_owned_attempt(
         initial, replay_events = [], []
         client = request_events()
         running = asyncio.create_task(send_request(initial, client))
+        default_limiter = anyio.to_thread.current_default_thread_limiter()
+        original_tokens = default_limiter.total_tokens
+        pool_busy, release_pool = Event(), Event()
+        pool_work = None
+
+        def occupy_default_pool():
+            pool_busy.set()
+            assert release_pool.wait(15)
+
         try:
             if end == "cancel_accepting":
                 assert await asyncio.to_thread(accepting.wait, 5)
@@ -1069,8 +1088,22 @@ def test_question_connection_loss_interrupts_only_its_owned_attempt(
             replay = json.loads(replay_events[1]["body"])
             assert replay["id"] == attempt_id and replay["status"] == "running"
             assert len(starts) == 1 and not left.is_set()
+            if pool_saturated:
+                default_limiter.total_tokens = 1
+                pool_work = asyncio.create_task(anyio.to_thread.run_sync(occupy_default_pool))
+                assert await asyncio.to_thread(pool_busy.wait, 5)
+                assert default_limiter.borrowed_tokens == default_limiter.total_tokens
             if end == "cancel_running":
                 running.cancel()
+            elif end == "stop":
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
+                ) as observer:
+                    response = await asyncio.wait_for(
+                        observer.post(f"{path}/{attempt_id}/stop", headers=HEADERS), 5
+                    )
+                    assert response.status_code == 200
+                    assert response.json()["status"] == "stopped"
             else:
                 client.put_nowait({"type": "http.disconnect"})
             await asyncio.wait_for(reaping.wait(), 5)
@@ -1086,13 +1119,19 @@ def test_question_connection_loss_interrupts_only_its_owned_attempt(
                 await asyncio.wait_for(running, 5)
             assert left.is_set()
             persisted, _ = questions.load_attempt(notebook, conversation.id, attempt_id)
-            assert (persisted.status, persisted.reason_code) == (
-                "interrupted",
-                "client_disconnected",
+            expected = (
+                ("stopped", "user_stopped")
+                if end == "stop"
+                else ("interrupted", "client_disconnected")
             )
+            assert (persisted.status, persisted.reason_code) == expected
         finally:
             allow_acceptance.set()
             allow_reap.set()
+            release_pool.set()
+            if pool_work is not None:
+                await pool_work
+                default_limiter.total_tokens = original_tokens
             if not running.done():
                 running.cancel()
                 await asyncio.gather(running, return_exceptions=True)

@@ -310,6 +310,16 @@ class ConversationStore:
             )
             return QuestionSubmission(_attempt(connection, row), text, created=True)
 
+    def load_attempt_status(
+        self, notebook_id: str, conversation_id: str, attempt_id: str
+    ) -> QuestionAttempt:
+        _validate_conversation_ids(notebook_id, conversation_id)
+        validate_id(attempt_id)
+        with self._persistence._transaction(write=False) as connection:
+            return _attempt(
+                connection, _require_attempt(connection, notebook_id, conversation_id, attempt_id)
+            )
+
     def load_attempt(
         self, notebook_id: str, conversation_id: str, attempt_id: str
     ) -> tuple[QuestionAttempt, tuple[ReadyQuestionPdf, ...]]:
