@@ -1640,6 +1640,52 @@
         }
       }
     },
+    "/notebooks/{notebook_id}/questions/ready-pdfs": {
+      "get": {
+        "tags": [
+          "questions"
+        ],
+        "summary": "Ready Question Pdfs",
+        "operationId": "ready_question_pdfs_notebooks__notebook_id__questions_ready_pdfs_get",
+        "parameters": [
+          {
+            "name": "notebook_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Notebook Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SelectedPdf"
+                  },
+                  "title": "Response Ready Question Pdfs Notebooks  Notebook Id  Questions Ready Pdfs Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/notebooks/{notebook_id}/conversations/{conversation_id}": {
       "get": {
         "tags": [
@@ -3598,12 +3644,17 @@
           },
           "answer": {
             "$ref": "#/components/schemas/SavedAnswer"
+          },
+          "conversation_id": {
+            "type": "string",
+            "title": "Conversation Id"
           }
         },
         "type": "object",
         "required": [
           "note",
-          "answer"
+          "answer",
+          "conversation_id"
         ],
         "title": "OpenNote"
       },
