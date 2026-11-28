@@ -345,8 +345,18 @@ def test_stale_selection_cannot_partially_accept_and_selected_only_does_not_pin_
     store, original
 ):
     notebook, client, old = original
+    other_content = native_text_pdf("This selected PDF stays ready throughout.")
+    other = publish_import(store, upload(client, notebook, other_content), other_content)
     questions = ConversationStore(store)
-    conversation, first = new_conversation_with_selection(questions, notebook, old.item, "One")
+    conversation = questions.create_conversation(notebook, "Two PDFs")
+    first = SelectedPdf(old.item.source_id, old.item.source_version_id)
+    second = SelectedPdf(other.item.source_id, other.item.source_version_id)
+    conversation = questions.update_picker(
+        notebook,
+        conversation.id,
+        expected_revision=conversation.picker_revision,
+        source_ids=[second.source_id, first.source_id],
+    )
     sub = new_id()
 
     def submit(selected, submission_id):
@@ -357,7 +367,7 @@ def test_stale_selection_cannot_partially_accept_and_selected_only_does_not_pin_
             owner_instance_id=new_id(),
             text="Read the selected PDF.",
             picker_revision=conversation.picker_revision,
-            selected=[selected],
+            selected=[second, selected],
         )
 
     attempt = submit(first, sub).attempt
@@ -369,11 +379,13 @@ def test_stale_selection_cannot_partially_accept_and_selected_only_does_not_pin_
     with pytest.raises(QuestionSelectionError, match="selected_version_changed"):
         submit(first, rejected)
     assert len(questions.open_conversation(notebook, conversation.id).messages) == 1
+    with store.database.connect() as connection:
+        assert connection.execute("SELECT count(*) FROM qa_attempts").fetchone()[0] == 1
     new_selection = replace(first, source_version_id=replacement.item.source_version_id)
     accepted = submit(new_selection, rejected)
     assert accepted.created and accepted.attempt.history_through_ordinal == 1
     assert (
-        questions.load_attempt(notebook, conversation.id, attempt.id)[1][0].import_id == old.item.id
+        questions.load_attempt(notebook, conversation.id, attempt.id)[1][1].import_id == old.item.id
     )
 
     store.trash_pdf_import(old.item.id, "2000-01-01T00:00:00.000000Z")
@@ -384,7 +396,10 @@ def test_stale_selection_cannot_partially_accept_and_selected_only_does_not_pin_
     )
     saved, sources = questions.load_attempt(notebook, conversation.id, attempt.id)
     assert saved.id == attempt.id
-    assert [pdf.source_version_id for pdf in sources] == [first.source_version_id]
+    assert [pdf.source_version_id for pdf in sources] == [
+        second.source_version_id,
+        first.source_version_id,
+    ]
     assert (saved.status, saved.reason_code) == ("interrupted", "source_replaced")
     assert not submit(first, sub).created
     assert len(questions.open_conversation(notebook, conversation.id).messages) == 2
@@ -571,22 +586,41 @@ def test_withdrawn_review_cannot_revive_question_after_reconfirmation(store, ori
     questions = ConversationStore(store)
     conversation, selection = new_conversation_with_selection(questions, notebook, item, "Review")
     owner = f"core-{new_id()}"
-    attempt = questions.submit_question(
-        notebook,
-        conversation.id,
-        submission_id=new_id(),
-        owner_instance_id=owner,
-        text="Which pages are readable?",
-        picker_revision=conversation.picker_revision,
-        selected=[selection],
-    ).attempt
-    assert questions.begin_attempt(notebook, conversation.id, attempt.id, owner_instance_id=owner)
+
+    def start():
+        attempt = questions.submit_question(
+            notebook,
+            conversation.id,
+            submission_id=new_id(),
+            owner_instance_id=owner,
+            text="Which pages are readable?",
+            picker_revision=conversation.picker_revision,
+            selected=[selection],
+        ).attempt
+        assert questions.begin_attempt(
+            notebook, conversation.id, attempt.id, owner_instance_id=owner
+        )
+        return attempt
+
+    retrieving, generating, checking = start(), start(), start()
+    assert questions.begin_generation(
+        notebook, conversation.id, generating.id, owner_instance_id=owner, passages=()
+    )
+    admit_checking(questions, notebook, conversation.id, checking, ())
 
     reopened = store.reopen_review(extraction)
-    invalidated = questions.load_attempt(notebook, conversation.id, attempt.id)[0]
-    assert (invalidated.status, invalidated.reason_code) == ("interrupted", "review_withdrawn")
+    invalidated = [
+        questions.load_attempt_status(notebook, conversation.id, attempt.id)
+        for attempt in (retrieving, generating, checking)
+    ]
+    assert [(attempt.status, attempt.reason_code) for attempt in invalidated] == [
+        ("interrupted", "review_withdrawn")
+    ] * 3
     assert publish_reviewed(reopened.generation) == index
-    assert questions.load_attempt(notebook, conversation.id, attempt.id)[0] == invalidated
+    assert [
+        questions.load_attempt_status(notebook, conversation.id, attempt.id)
+        for attempt in invalidated
+    ] == invalidated
 
 
 def accept_for_checking(store, original):
