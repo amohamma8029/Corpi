@@ -9,6 +9,8 @@ import anyio
 from anyio.lowlevel import RunVar
 from starlette.concurrency import run_in_threadpool
 
+from core.providers.protocol import JSONSchema, ProviderCallResult
+from core.providers.service import ProviderService
 from core.questions.answers import CheckedAnswer
 from core.questions.check_failures import CitationCheckFailure
 from core.questions.citations import SavedPassageRef
@@ -69,6 +71,39 @@ class RunningQuestion:
             self.attempt.conversation_id,
             self.attempt.id,
             owner_instance_id=self.attempt.owner_instance_id,
+        )
+
+    async def generate_with_provider(
+        self,
+        provider: ProviderService,
+        *,
+        instructions: str,
+        input_text: str,
+        passages: Sequence[SavedPassageRef],
+        history_answer_ids: Sequence[str] = (),
+        history_context_id: str | None = None,
+        schema: JSONSchema | None = None,
+        max_output_tokens: int | None = None,
+    ) -> ProviderCallResult:
+        """Admit the exact packed inputs and the pending receipt together before sending."""
+        admit = partial(
+            self._store.admit_generation,
+            notebook_id=self.notebook_id,
+            conversation_id=self.attempt.conversation_id,
+            attempt_id=self.attempt.id,
+            owner_instance_id=self.attempt.owner_instance_id,
+            passages=passages,
+            history_answer_ids=history_answer_ids,
+            history_context_id=history_context_id,
+        )
+        return await provider.complete(
+            "generation",
+            instructions=instructions,
+            input_text=input_text,
+            schema=schema,
+            max_output_tokens=max_output_tokens,
+            parent_request_id=self.attempt.id,
+            admit=admit,
         )
 
     async def load_history(self) -> QuestionHistory:

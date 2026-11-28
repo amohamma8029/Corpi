@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
+
+import anyio
 
 from core.jobs.runner import PaidCallOutcomeUnknown
 from core.persistence.models import (
@@ -263,6 +267,7 @@ class ProviderService:
         schema: JSONSchema | None = None,
         max_output_tokens: int | None = None,
         parent_request_id: str | None = None,
+        admit: Callable[[sqlite3.Connection], bool] | None = None,
     ) -> ProviderCallResult:
         if call_type not in CALL_TYPES:
             raise ValueError("unsupported model call type")
@@ -290,29 +295,34 @@ class ProviderService:
         request_id = new_id()
         usage_id = new_id()
         started_at = utc_timestamp()
-        self._store.record_model_call_usage(
-            ModelCallUsage(
-                id=usage_id,
-                request_id=request_id,
-                provider_request_id=None,
-                parent_request_id=parent_request_id,
-                call_type=call_type,
-                provider_id=PROVIDER_ID,
-                model=model,
-                input_tokens=None,
-                output_tokens=None,
-                thought_tokens=None,
-                cached_tokens=None,
-                total_tokens=None,
-                outcome="pending",
-                error_code=None,
-                started_at=started_at,
-                finished_at=None,
-                created_at=started_at,
-            )
+        usage = ModelCallUsage(
+            id=usage_id,
+            request_id=request_id,
+            provider_request_id=None,
+            parent_request_id=parent_request_id,
+            call_type=call_type,
+            provider_id=PROVIDER_ID,
+            model=model,
+            input_tokens=None,
+            output_tokens=None,
+            thought_tokens=None,
+            cached_tokens=None,
+            total_tokens=None,
+            outcome="pending",
+            error_code=None,
+            started_at=started_at,
+            finished_at=None,
+            created_at=started_at,
         )
-        client = self._client_factory(api_key)
+        if admit is None:
+            self._store.record_model_call_usage(usage)
+        else:
+            await self._record_admitted_call(usage, admit)
+            # The first-generation guard covers one send. Transport retries need
+            # their own durable recheck and a known-unprocessed prior outcome.
+            attempts = 1
         try:
+            client = self._client_factory(api_key)
             result = await client.generate(
                 model=model,
                 instructions=instructions,
@@ -326,7 +336,7 @@ class ProviderService:
             )
         except ProviderCleanupCancelled as stopped:
             if stopped.result is not None:
-                self._finalize_usage(
+                await self._finalize_usage(
                     usage_id,
                     outcome="completed",
                     error_code=None,
@@ -335,26 +345,26 @@ class ProviderService:
             elif stopped.failure is not None:
                 failure = stopped.failure
                 if isinstance(failure, ProviderCancelled):
-                    self._finalize_usage(
+                    await self._finalize_usage(
                         usage_id,
                         outcome="unknown" if failure.possibly_processed else "cancelled",
                         error_code=failure.code,
                     )
                 else:
-                    self._finalize_usage(
+                    await self._finalize_usage(
                         usage_id,
                         outcome="failed",
                         error_code=failure.code,
                         details=failure,
                     )
             elif stopped.paid_outcome_unknown:
-                self._finalize_usage(
+                await self._finalize_usage(
                     usage_id,
                     outcome="unknown",
                     error_code="paid_outcome_unknown",
                 )
             else:
-                self._finalize_usage(
+                await self._finalize_usage(
                     usage_id,
                     outcome="unknown",
                     error_code=(
@@ -363,21 +373,21 @@ class ProviderService:
                 )
             raise asyncio.CancelledError from None
         except ProviderCancelled as error:
-            self._finalize_usage(
+            await self._finalize_usage(
                 usage_id,
                 outcome="unknown" if error.possibly_processed else "cancelled",
                 error_code=error.code,
             )
             raise asyncio.CancelledError from None
         except PaidCallOutcomeUnknown:
-            self._finalize_usage(
+            await self._finalize_usage(
                 usage_id,
                 outcome="unknown",
                 error_code="paid_outcome_unknown",
             )
             raise
         except ProviderFailure as error:
-            self._finalize_usage(
+            await self._finalize_usage(
                 usage_id,
                 outcome="failed",
                 error_code=error.code,
@@ -385,26 +395,55 @@ class ProviderService:
             )
             raise
         except asyncio.CancelledError:
-            self._finalize_usage(
+            await self._finalize_usage(
                 usage_id,
                 outcome="unknown",
                 error_code="call_cancelled",
             )
             raise
         except Exception:
-            self._finalize_usage(
+            await self._finalize_usage(
                 usage_id,
                 outcome="unknown",
                 error_code="call_interrupted",
             )
             raise
-        self._finalize_usage(
+        await self._finalize_usage(
             usage_id,
             outcome="completed",
             error_code=None,
             details=result,
         )
         return result
+
+    async def _record_admitted_call(
+        self, usage: ModelCallUsage, admit: Callable[[sqlite3.Connection], bool]
+    ) -> None:
+        recorded = False
+
+        async def record() -> None:
+            nonlocal recorded
+            with anyio.CancelScope(shield=True):
+                receipt = await anyio.to_thread.run_sync(
+                    partial(self._store.record_model_call_usage, usage, admit=admit)
+                )
+                recorded = receipt is not None
+
+        try:
+            # Join the write on raw task cancellation as well as AnyIO Stop.
+            async with anyio.create_task_group() as group:
+                group.start_soon(record)
+            await anyio.lowlevel.checkpoint_if_cancelled()
+        except asyncio.CancelledError:
+            if recorded:
+                await self._finalize_usage(usage.id, outcome="cancelled", error_code="cancelled")
+            raise
+        if not recorded:
+            raise ProviderFailure(
+                "question_call_not_admitted",
+                "The question no longer owns this provider call.",
+                status=409,
+            )
 
     async def count_input_tokens(
         self,
@@ -502,7 +541,7 @@ class ProviderService:
             total = timeout * attempts
         return float(timeout), min(attempts, 3), float(total)
 
-    def _finalize_usage(
+    async def _finalize_usage(
         self,
         usage_id: str,
         *,
@@ -510,7 +549,8 @@ class ProviderService:
         error_code: str | None,
         details: ProviderCallResult | ProviderFailure | None = None,
     ) -> None:
-        self._store.finalize_model_call_usage(
+        settle = partial(
+            self._store.finalize_model_call_usage,
             usage_id,
             outcome=outcome,
             error_code=error_code,
@@ -524,3 +564,11 @@ class ProviderService:
             total_tokens=None if details is None else details.total_tokens,
             finished_at=utc_timestamp(),
         )
+
+        async def finalize() -> None:
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(settle)
+
+        # Usage belongs to the call even after the question has stopped.
+        async with anyio.create_task_group() as group:
+            group.start_soon(finalize)
