@@ -10,6 +10,7 @@ from functools import partial
 from typing import Any
 
 import anyio
+from anyio.lowlevel import RunVar
 
 from core.jobs.runner import PaidCallOutcomeUnknown
 from core.persistence.models import (
@@ -80,6 +81,18 @@ DEFAULT_POLICIES: dict[str, JSONValue] = {
     },
 }
 CALL_TYPES = frozenset(DEFAULT_POLICIES)
+_usage_write_limiter = RunVar[anyio.CapacityLimiter | None](
+    "provider_usage_write_limiter", default=None
+)
+
+
+async def _write_usage[Result](operation: Callable[[], Result]) -> Result:
+    """Keep receipt writes independent of ordinary API work and question controls."""
+    limiter = _usage_write_limiter.get()
+    if limiter is None:
+        limiter = anyio.CapacityLimiter(2)
+        _usage_write_limiter.set(limiter)
+    return await anyio.to_thread.run_sync(operation, limiter=limiter)
 
 
 @dataclass(frozen=True, slots=True)
@@ -424,7 +437,7 @@ class ProviderService:
         async def record() -> None:
             nonlocal recorded
             with anyio.CancelScope(shield=True):
-                receipt = await anyio.to_thread.run_sync(
+                receipt = await _write_usage(
                     partial(self._store.record_model_call_usage, usage, admit=admit)
                 )
                 recorded = receipt is not None
@@ -567,7 +580,7 @@ class ProviderService:
 
         async def finalize() -> None:
             with anyio.CancelScope(shield=True):
-                await anyio.to_thread.run_sync(settle)
+                await _write_usage(settle)
 
         # Usage belongs to the call even after the question has stopped.
         async with anyio.create_task_group() as group:
