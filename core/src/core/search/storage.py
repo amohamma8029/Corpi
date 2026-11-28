@@ -244,6 +244,90 @@ class SearchStorage:
             limit=limit,
         )
 
+    def search_frozen_question(
+        self,
+        notebook_id: str,
+        attempt_id: str,
+        owner_instance_id: str,
+        index_ids: tuple[str, ...],
+        query: str | EncodedQuery,
+        *,
+        representation: str = CANONICAL,
+        limit: int = 50,
+    ) -> tuple[SearchHit, ...]:
+        """Rank only the specified indexes in this running question's saved selection."""
+        if not 1 <= limit <= 50:
+            raise ValueError("invalid_search_limit")
+        if not index_ids:
+            return ()
+        vector = None
+        manifest_id = None
+        if isinstance(query, EncodedQuery):
+            representation = query.representation
+            manifest_id = query.manifest_id
+            vector = query.vector
+            validate_vector(vector)
+        rules = settings_for(representation)
+        if isinstance(query, EncodedQuery) and query.rule_sha256 != rules.get("search_rule_sha256"):
+            raise ConflictingWriteError("query vector rule differs from current search input")
+        eligible = """SELECT r.row_id FROM qa_attempts q
+            JOIN qa_attempt_sources f ON f.attempt_id=q.id AND f.notebook_id=q.notebook_id
+            JOIN sources s ON s.id=f.source_id AND s.notebook_id=q.notebook_id
+            JOIN source_pdf_state p ON p.source_id=f.source_id AND p.current_import_id=f.import_id
+            JOIN pdf_imports pdf ON pdf.id=f.import_id AND pdf.source_id=f.source_id
+                AND pdf.source_version_id=f.source_version_id
+            JOIN json_each(f.index_version_ids_json) frozen
+            JOIN index_versions i ON i.id=frozen.value AND i.source_id=f.source_id
+                AND i.source_version_id=f.source_version_id
+                AND i.extraction_version_id=f.extraction_version_id
+                AND i.embedding_revision=f.manifest_id
+            JOIN search_rows r ON r.index_version_id=i.id
+            JOIN search_generations g ON g.index_version_id=i.id AND g.manifest_id=f.manifest_id
+            JOIN extraction_outcomes o ON o.extraction_version_id=f.extraction_version_id
+            LEFT JOIN extraction_reviews review
+                ON review.extraction_version_id=f.extraction_version_id
+            WHERE q.notebook_id=? AND q.id=? AND q.owner_instance_id=? AND q.status='running'
+              AND i.id IN (SELECT value FROM json_each(?))
+              AND (? IS NULL OR g.manifest_id=?)
+              AND COALESCE(json_extract(g.settings_json,'$.search_representation'),
+                           'canonical-v1')=?
+              AND ((?='canonical-v1'
+                  AND json_type(g.settings_json,'$.search_unicode_version') IS NULL
+                  AND json_type(g.settings_json,'$.search_rule_sha256') IS NULL) OR (
+                 json_extract(g.settings_json,'$.search_unicode_version')=?
+                 AND json_extract(g.settings_json,'$.search_rule_sha256')=?))
+              AND (o.outcome='complete' OR (
+                 o.outcome='partial' AND review.state='confirmed'
+                 AND review.generation=f.review_generation))
+              AND i.extraction_version_id=(SELECT e.id FROM extraction_versions e
+                 WHERE e.source_version_id=f.source_version_id
+                 ORDER BY e.created_at DESC,e.rowid DESC LIMIT 1)
+              AND NOT EXISTS(SELECT 1 FROM source_trash t WHERE t.source_id=f.source_id)
+              AND NOT EXISTS(SELECT 1 FROM pdf_import_trash t WHERE t.import_id=f.import_id)
+              AND (SELECT count(*) FROM search_components c WHERE c.index_version_id=i.id)=2"""
+        parameters = (
+            notebook_id,
+            attempt_id,
+            owner_instance_id,
+            json.dumps(index_ids),
+            manifest_id,
+            manifest_id,
+            representation,
+            representation,
+            rules.get("search_unicode_version"),
+            rules.get("search_rule_sha256"),
+        )
+        with self.store._transaction(write=False) as connection:
+            return _rank_search_rows(
+                connection,
+                eligible,
+                parameters,
+                query=query if isinstance(query, str) else None,
+                vector=vector,
+                representation=representation,
+                limit=limit,
+            )
+
     def lookup_generation(
         self, job_id: str, profile: ModelProfile, settings: dict[str, JSONValue]
     ) -> str | None:
@@ -656,57 +740,75 @@ class SearchStorage:
                     raise ConflictingWriteError(
                         "query vector model is not the active notebook model"
                     )
-            # Both native tables receive the eligible-row restriction before K/limit.
-            if query is not None:
-                tokens = re.findall(
-                    r"[^\W_]+", search_text(query, representation), flags=re.UNICODE
-                )
-                if not tokens:
-                    return ()
-                literal = " OR ".join('"' + token.replace('"', '""') + '"' for token in tokens)
-                # Unary '+' keeps INTEGER rowid membership as a SQL filter,
-                # avoiding one FTS5 MATCH/ranking restart per eligible row.
-                # Eligibility still applies before ORDER BY and LIMIT.
-                matches = connection.execute(
-                    f"""SELECT rowid,bm25(search_words) AS score FROM search_words
-                         WHERE search_words MATCH ? AND +rowid IN ({eligible})
-                        ORDER BY score,rowid LIMIT ?""",
-                    (literal, *parameters, limit),
-                ).fetchall()
-            else:
-                matches = connection.execute(
-                    f"""WITH nearest AS MATERIALIZED (
-                        SELECT rowid,distance FROM search_vectors
-                        WHERE embedding MATCH ? AND k=? AND rowid IN ({eligible})
-                        ) SELECT rowid,distance AS score FROM nearest ORDER BY distance,rowid""",
-                    (vector, limit, *parameters),
-                ).fetchall()
-            hits = []
-            for match in matches:
-                row = connection.execute(
-                    """SELECT c.*,g.manifest_id FROM search_rows r
-                       JOIN retrieval_chunks c ON c.id=r.chunk_id
-                       JOIN search_generations g ON g.index_version_id=r.index_version_id
-                       WHERE r.row_id=?""",
-                    (match["rowid"],),
-                ).fetchone()
-                links = connection.execute(
-                    "SELECT * FROM chunk_passages WHERE retrieval_chunk_id=? ORDER BY ordinal",
-                    (row["id"],),
-                ).fetchall()
-                hits.append(
-                    SearchHit(
-                        row["source_id"],
-                        row["source_version_id"],
-                        row["index_version_id"],
-                        row["id"],
-                        row["manifest_id"],
-                        row["text"],
-                        match["score"],
-                        tuple(ChunkPassage(**dict(link)) for link in links),
-                    )
-                )
-            return tuple(hits)
+            return _rank_search_rows(
+                connection,
+                eligible,
+                parameters,
+                query=query,
+                vector=vector,
+                representation=representation,
+                limit=limit,
+            )
+
+
+def _rank_search_rows(
+    connection: sqlite3.Connection,
+    eligible: str,
+    parameters: tuple[object, ...],
+    *,
+    query: str | None,
+    vector: bytes | None,
+    representation: str,
+    limit: int,
+) -> tuple[SearchHit, ...]:
+    # Both native tables receive the eligible-row restriction before K/limit.
+    if query is not None:
+        tokens = re.findall(r"[^\W_]+", search_text(query, representation), flags=re.UNICODE)
+        if not tokens:
+            return ()
+        literal = " OR ".join('"' + token.replace('"', '""') + '"' for token in tokens)
+        # Unary '+' keeps INTEGER rowid membership as a SQL filter, avoiding one
+        # FTS5 MATCH/ranking restart per eligible row.
+        matches = connection.execute(
+            f"""SELECT rowid,bm25(search_words) AS score FROM search_words
+                 WHERE search_words MATCH ? AND +rowid IN ({eligible})
+                 ORDER BY score,rowid LIMIT ?""",
+            (literal, *parameters, limit),
+        ).fetchall()
+    else:
+        matches = connection.execute(
+            f"""WITH nearest AS MATERIALIZED (
+                SELECT rowid,distance FROM search_vectors
+                WHERE embedding MATCH ? AND k=? AND rowid IN ({eligible})
+                ) SELECT rowid,distance AS score FROM nearest ORDER BY distance,rowid""",
+            (vector, limit, *parameters),
+        ).fetchall()
+    hits = []
+    for match in matches:
+        row = connection.execute(
+            """SELECT c.*,g.manifest_id FROM search_rows r
+               JOIN retrieval_chunks c ON c.id=r.chunk_id
+               JOIN search_generations g ON g.index_version_id=r.index_version_id
+               WHERE r.row_id=?""",
+            (match["rowid"],),
+        ).fetchone()
+        links = connection.execute(
+            "SELECT * FROM chunk_passages WHERE retrieval_chunk_id=? ORDER BY ordinal",
+            (row["id"],),
+        ).fetchall()
+        hits.append(
+            SearchHit(
+                row["source_id"],
+                row["source_version_id"],
+                row["index_version_id"],
+                row["id"],
+                row["manifest_id"],
+                row["text"],
+                match["score"],
+                tuple(ChunkPassage(**dict(link)) for link in links),
+            )
+        )
+    return tuple(hits)
 
 
 def purge_search(
