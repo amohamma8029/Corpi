@@ -1,5 +1,4 @@
--- M2.2 work-ahead: loaded explicitly by disposable database tests only.
--- Assign the final revision after the provider migrations are integrated.
+-- M2.2: durable conversations, question attempts, and retained evidence.
 CREATE TABLE qa_conversations (
     id TEXT PRIMARY KEY,
     notebook_id TEXT NOT NULL REFERENCES notebooks(id) ON DELETE RESTRICT,

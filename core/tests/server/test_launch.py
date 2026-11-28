@@ -81,6 +81,22 @@ def test_health_accepts_launch_token(core_server: int) -> None:
     assert response.json()["status"] == "ok"
 
 
+def test_startup_serves_conversations_and_provider_usage(core_server: int) -> None:
+    with httpx.Client(
+        base_url=f"http://127.0.0.1:{core_server}",
+        headers={"Authorization": f"Bearer {TOKEN}"},
+    ) as client:
+        notebook = client.post("/notebooks", json={"title": "Question library"})
+        assert notebook.status_code == 201
+        path = f"/notebooks/{notebook.json()['id']}/conversations"
+        conversation = client.post(path, json={"title": "Saved conversation"})
+        assert conversation.status_code == 201
+        assert client.get(path).json() == [conversation.json()]
+        usage = client.get("/provider/usage")
+        assert usage.status_code == 200
+        assert usage.json() == []
+
+
 def test_non_local_host_is_rejected(core_server: int) -> None:
     response = httpx.get(
         f"http://127.0.0.1:{core_server}/health",

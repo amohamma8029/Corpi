@@ -6,12 +6,6 @@ from core.persistence.errors import ConflictingWriteError
 
 
 def require_pdf_not_used_by_saved_work(connection: sqlite3.Connection, import_id: str) -> None:
-    # Until the question migration is installed, M1 databases have no saved answers.
-    installed = connection.execute(
-        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qa_answers'"
-    ).fetchone()
-    if installed is None:
-        return
     used = connection.execute(
         """SELECT 1 FROM pdf_imports p WHERE p.id=? AND (
                EXISTS(

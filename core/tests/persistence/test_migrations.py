@@ -50,7 +50,7 @@ def test_application_id_and_schema_fingerprint_are_stable(database: Database) ->
         assert connection.execute("PRAGMA application_id").fetchone()[0] == 0x434F5250
         assert CORPI_APPLICATION_ID == 0x434F5250
         assert schema_fingerprint(connection) == (
-            "4558bf779dda54e900298966d276b331a6486f084fc4c6c35fbdb5beabb1c6d4"
+            "21dbf2bf3d9d871f9e7802bfa070ce326216f933facfa2b71027bd7071ab87b6"
         )
 
 

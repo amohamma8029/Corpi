@@ -100,7 +100,7 @@ def main() -> None:
 
         store = PersistenceStore(database)
         owner_instance_id = f"core-{new_id()}"
-        questions = ConversationStore.open_installed(store, owner_instance_id)
+        questions = ConversationStore.open_and_recover(store, owner_instance_id)
         fingerprint_locks = FingerprintLockCoordinator()
         step_sets = register_pdf_extract_steps(store)
         models_directory = database_config.data_dir / "models"

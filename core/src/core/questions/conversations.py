@@ -112,16 +112,10 @@ class ConversationStore:
         self._persistence = persistence
 
     @classmethod
-    def open_installed(
+    def open_and_recover(
         cls, persistence: PersistenceStore, owner_instance_id: str
-    ) -> "ConversationStore | None":
+    ) -> "ConversationStore":
         """Open and recover under the core's existing exclusive library lock."""
-        with persistence.database.connect() as connection:
-            installed = connection.execute(
-                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qa_attempts'"
-            ).fetchone()
-        if installed is None:
-            return None
         questions = cls(persistence)
         questions.interrupt_abandoned_attempts(owner_instance_id)
         return questions
