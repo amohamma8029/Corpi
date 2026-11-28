@@ -656,7 +656,7 @@ def accept_for_checking(store, original):
 
 
 @pytest.mark.parametrize(
-    "outcome", ["stop-first", "stop-after-send", "unavailable", "cancel-admission"]
+    "outcome", ["stop-first", "stop-after-send", "unavailable", "cancel-admission", "pool-busy"]
 )
 def test_generation_receipt_and_stop_share_admission_order(store, original, monkeypatch, outcome):
     questions, notebook, conversation, attempt, result = accept_for_checking(store, original)
@@ -770,7 +770,33 @@ def test_generation_receipt_and_stop_share_admission_order(store, original, monk
         assert rejected.value.code == "question_call_not_admitted"
         assert len(sends) == len(store.list_model_call_usage()) == 1
 
-    asyncio.run(scenario())
+    async def run_with_default_pool_occupied():
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        original_tokens = limiter.total_tokens
+        limiter.total_tokens = 1
+        occupied, release = Event(), Event()
+
+        def hold_slot():
+            occupied.set()
+            assert release.wait(15)
+
+        blocker = asyncio.create_task(anyio.to_thread.run_sync(hold_slot))
+        call = None
+        try:
+            assert await asyncio.to_thread(occupied.wait, 5)
+            assert limiter.borrowed_tokens == limiter.total_tokens
+            call = asyncio.create_task(scenario())
+            finished, _ = await asyncio.wait((call,), timeout=5)
+            assert call in finished, "Provider admission or settlement waited for the normal pool."
+            await call
+        finally:
+            release.set()
+            await blocker
+            if call is not None:
+                await asyncio.gather(call, return_exceptions=True)
+            limiter.total_tokens = original_tokens
+
+    asyncio.run(run_with_default_pool_occupied() if outcome == "pool-busy" else scenario())
 
 
 def admit_checking(questions, notebook, conversation_id, attempt, passages, **history):
