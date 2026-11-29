@@ -296,11 +296,19 @@ def test_retrieval_uses_the_saved_language_representation(store, text, query, re
     assert questions.begin_attempt(notebook, conversation.id, attempt.id, owner_instance_id=owner)
     service = QuestionRetrieval(questions, FakeQueries(store))
 
+    with store.database.connect() as connection:
+        expected_passage = connection.execute(
+            "SELECT id FROM passages WHERE source_id=?", (source,)
+        ).fetchone()[0]
     result = retrieve(service, notebook, conversation.id, attempt.id, owner, query=query)
 
     assert {candidate.source_id for candidate in result.candidates} == {source}
     assert result.settings.representation == representation
     assert any(candidate.keyword_rank is not None for candidate in result.candidates)
+    assert any(
+        expected_passage in {mapping.passage_id for mapping in candidate.mappings}
+        for candidate in result.candidates
+    )
 
 
 def test_retrieval_keeps_the_ready_import_while_a_replacement_is_pending(store, original):
