@@ -159,6 +159,7 @@ def test_retrieval_uses_only_the_recorded_selection_and_returns_settings(
     assert {candidate.source_version_id for candidate in result.candidates} == {
         selected.source_version_id
     }
+    assert all(candidate.mappings for candidate in result.candidates)
     assert result.settings.manifest_id == expected[0].manifest_id
     assert result.settings.source_version_ids == (selected.source_version_id,)
     assert result.settings.index_version_ids == expected[0].index_version_ids
@@ -286,9 +287,7 @@ def test_retrieval_rejects_stopped_and_owner_mismatched_attempts(store, original
         retrieve(service, notebook, conversation.id, attempt.id, owner)
     assert stopped.value.reason_code == "question_not_running"
 
-    questions_again, conversation_again, attempt_again, _, owner_again = start_question(
-        store, original
-    )
+    questions_again, conversation_again, attempt_again, _, _ = start_question(store, original)
     service_again = QuestionRetrieval(questions_again, FakeQueries(store))
     with pytest.raises(QuestionNotRetrievable) as owner_error:
         retrieve(
@@ -299,7 +298,6 @@ def test_retrieval_rejects_stopped_and_owner_mismatched_attempts(store, original
             "core-not-the-owner",
         )
     assert owner_error.value.reason_code == "owner_mismatch"
-    assert owner_again
 
 
 def test_retrieval_reports_source_changed(store, original):
@@ -411,8 +409,21 @@ def test_settings_payload_is_stable_and_complete():
     payload = settings.payload()
     assert payload["keyword_weight"] == payload["meaning_weight"] == 0.5
     assert payload["source_ids"] == ["source-1"]
-    assert settings.to_json() == settings.to_json()
-    assert '"policy_version":1' in settings.to_json()
+    assert json.loads(settings.to_json()) == payload
+    assert set(payload) == {
+        "policy_version",
+        "keyword_limit",
+        "meaning_limit",
+        "rrf_k",
+        "keyword_weight",
+        "meaning_weight",
+        "result_limit",
+        "representation",
+        "manifest_id",
+        "source_ids",
+        "source_version_ids",
+        "index_version_ids",
+    }
 
 
 def test_saved_generation_encoder_uses_recorded_runtime_settings(store):
