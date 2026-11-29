@@ -27,9 +27,10 @@ from core.questions.retrieval import (
 from core.questions.selection import SelectedPdf
 from core.search.profiles import profiles
 from core.search.query import QueryService, SearchFailure
-from core.search.representation import CANONICAL, EncodedQuery, settings_for
+from core.search.representation import ARABIC, CANONICAL, EncodedQuery, settings_for
 from core.search.runtime import vector_bytes
 from core.search.storage import SearchHit
+from core.search.supervisor import EmbeddingFailure
 
 
 @pytest.fixture
@@ -51,6 +52,7 @@ class FakeQueries:
         representation: str,
         query: str,
         settings: dict[str, Any],
+        should_stop=lambda: False,
         timeout_seconds: float = 120,
     ) -> EncodedQuery:
         self.calls.append((manifest_id, representation, query, settings))
@@ -131,8 +133,32 @@ def test_fusion_uses_equal_weight_rrf_and_merges_by_source_version_and_chunk():
     assert by_chunk["chunk-b"].keyword_rank == 2
     assert by_chunk["chunk-b"].meaning_rank == 1
     assert by_chunk["chunk-b"].score == pytest.approx(0.5 / 62 + 0.5 / 61)
+    assert by_chunk["chunk-a"].score == pytest.approx(0.5 / 61)
     assert by_chunk["chunk-c"].keyword_rank is None
     assert by_chunk["chunk-c"].meaning_rank == 2
+    assert by_chunk["chunk-c"].score == pytest.approx(0.5 / 62)
+
+
+def test_fusion_keeps_the_same_chunk_id_from_different_source_versions():
+    first = hit(source_version_id="version-1", chunk_id="chunk-x", text="first version")
+    second = hit(source_version_id="version-2", chunk_id="chunk-x", text="second version")
+    candidates = fuse_question_hits((first, second), ())
+    assert {candidate.source_version_id for candidate in candidates} == {
+        "version-1",
+        "version-2",
+    }
+
+
+def test_fusion_returns_at_most_ten_candidates():
+    hits = tuple(
+        hit(source_version_id="version-1", chunk_id=f"chunk-{index}", text=f"text-{index}")
+        for index in range(12)
+    )
+    candidates = fuse_question_hits(hits, ())
+    assert len(candidates) == 10
+    assert [candidate.chunk_id for candidate in candidates] == [
+        f"chunk-{index}" for index in range(10)
+    ]
 
 
 def test_fusion_rejects_disagreeing_text_and_applies_the_result_limit():
@@ -157,11 +183,18 @@ def test_retrieval_uses_only_the_recorded_selection_and_returns_settings(store, 
     }
     assert all(candidate.mappings for candidate in result.candidates)
     assert result.settings.manifest_id == expected[0].manifest_id
+    assert result.settings.source_ids == (selected.source_id,)
     assert result.settings.source_version_ids == (selected.source_version_id,)
     assert result.settings.index_version_ids == expected[0].index_version_ids
+    assert result.settings.representation == CANONICAL
+    assert result.settings.search_unicode_version == settings_for(CANONICAL).get(
+        "search_unicode_version"
+    )
+    assert result.settings.search_rule_sha256 == settings_for(CANONICAL).get("search_rule_sha256")
     assert result.settings.keyword_limit == 50
     assert result.settings.meaning_limit == 50
     assert result.settings.rrf_k == 60
+    assert result.settings.keyword_weight == result.settings.meaning_weight == 0.5
     assert result.settings.result_limit == 10
     assert result.settings.policy_version == 1
     assert len(queries.calls) == 1
@@ -228,16 +261,18 @@ def attach_ready_import(store, source_id, source_version_id):
 
 
 @pytest.mark.parametrize(
-    ("text", "query"),
+    ("text", "query", "representation"),
     [
-        ("rainfall evidence", "rainfall"),
-        ("pluie abondante", "pluie"),
-        ("مطر غزير", "مطر"),
+        ("rainfall evidence", "rainfall", CANONICAL),
+        ("pluie abondante", "pluie", CANONICAL),
+        ("مطر غزير", "مطر", ARABIC),
     ],
     ids=["english", "french", "arabic"],
 )
-def test_retrieval_uses_the_saved_language_representation(store, text, query):
-    notebook, source, version, _, _, _ = seed(store, text, [1.0] + [0.0] * 383)
+def test_retrieval_uses_the_saved_language_representation(store, text, query, representation):
+    notebook, source, version, _, _, _ = seed(
+        store, text, [1.0] + [0.0] * 383, representation=representation
+    )
     attach_ready_import(store, source, version)
     questions = ConversationStore(store)
     conversation = questions.create_conversation(notebook, "Language evidence")
@@ -264,7 +299,30 @@ def test_retrieval_uses_the_saved_language_representation(store, text, query):
     result = retrieve(service, notebook, conversation.id, attempt.id, owner, query=query)
 
     assert {candidate.source_id for candidate in result.candidates} == {source}
+    assert result.settings.representation == representation
     assert any(candidate.keyword_rank is not None for candidate in result.candidates)
+
+
+def test_fixed_retrieval_evaluation_cases_reach_the_expected_passage(store, original):
+    _, _, pdf = original
+    expected = store.load_extraction_report(pdf.extraction).passages[0].id
+    questions, conversation, attempt, _, owner = start_question(store, original)
+    service = QuestionRetrieval(questions, FakeQueries(store))
+
+    for query in ("rainfall", "replacement", "evidence"):
+        result = retrieve(
+            service,
+            conversation.notebook_id,
+            conversation.id,
+            attempt.id,
+            owner,
+            query=query,
+        )
+        assert 0 < len(result.candidates) <= 10
+        assert any(
+            expected in {mapping.passage_id for mapping in candidate.mappings}
+            for candidate in result.candidates
+        ), query
 
 
 def test_retrieval_rejects_stopped_and_owner_mismatched_attempts(store, original):
@@ -342,6 +400,39 @@ def test_retrieval_returns_no_candidates_after_a_late_stop(store, original, monk
     assert stopped.value.reason_code == "question_not_running"
 
 
+def test_cancelling_retrieval_does_not_wait_for_blocked_searches(store, original, monkeypatch):
+    questions, conversation, attempt, _, owner = start_question(store, original)
+    service = QuestionRetrieval(questions, FakeQueries(store))
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking_search(*args, **kwargs):
+        started.set()
+        release.wait(timeout=5)
+        return ()
+
+    monkeypatch.setattr(service.storage, "search_frozen_question", blocking_search)
+
+    async def scenario():
+        task = asyncio.create_task(
+            service.retrieve(
+                conversation.notebook_id,
+                conversation.id,
+                attempt.id,
+                owner_instance_id=owner,
+                query="rainfall",
+            )
+        )
+        assert await asyncio.to_thread(started.wait, 2)
+        questions.stop_attempt(conversation.notebook_id, conversation.id, attempt.id)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 1)
+        release.set()
+
+    asyncio.run(scenario())
+
+
 def test_word_and_meaning_search_start_concurrently(store, original, monkeypatch):
     questions, conversation, attempt, _, owner = start_question(store, original)
     service = QuestionRetrieval(questions, FakeQueries(store))
@@ -376,7 +467,30 @@ def test_one_search_failure_fails_the_whole_retrieval(store, original, monkeypat
     assert failure.value.code == "controlled_search_failure"
 
 
+def test_retrieval_uses_the_saved_generation_after_a_model_switch(store, original):
+    questions, conversation, attempt, selected, owner = start_question(store, original)
+    with store._transaction() as connection:
+        connection.execute(
+            "UPDATE notebook_profiles SET active_manifest_id=? WHERE notebook_id=?",
+            (profiles()["bge-small-en"].identity, conversation.notebook_id),
+        )
+    assert questions.begin_generation(
+        conversation.notebook_id,
+        conversation.id,
+        attempt.id,
+        owner_instance_id=owner,
+        passages=(),
+    )
+    service = QuestionRetrieval(questions, FakeQueries(store))
+
+    result = retrieve(service, conversation.notebook_id, conversation.id, attempt.id, owner)
+
+    assert result.candidates
+    assert result.settings.manifest_id == selected.manifest_id
+
+
 def test_settings_payload_is_stable_and_complete():
+    rules = settings_for(CANONICAL)
     settings = RetrievalSettings(
         policy_version=1,
         keyword_limit=50,
@@ -386,6 +500,8 @@ def test_settings_payload_is_stable_and_complete():
         meaning_weight=0.5,
         result_limit=10,
         representation=CANONICAL,
+        search_unicode_version=rules.get("search_unicode_version"),
+        search_rule_sha256=rules.get("search_rule_sha256"),
         manifest_id="manifest-1",
         source_ids=("source-1",),
         source_version_ids=("version-1",),
@@ -404,6 +520,8 @@ def test_settings_payload_is_stable_and_complete():
         "meaning_weight",
         "result_limit",
         "representation",
+        "search_unicode_version",
+        "search_rule_sha256",
         "manifest_id",
         "source_ids",
         "source_version_ids",
@@ -457,6 +575,40 @@ def test_saved_generation_encoder_uses_recorded_runtime_settings(store):
     assert calls[-1] == "closed"
     assert calls[0][0] == ["rainfall"]
     assert calls[0][1] == {"query": True, "timeout": 120}
+
+
+def test_saved_generation_encoder_reports_embedding_failure(store):
+    seed(store, "rainfall", [1.0] + [0.0] * 383)
+    profile = profiles()["bge-small-en"]
+    with store._transaction() as connection:
+        connection.execute(
+            "INSERT INTO model_installations(manifest_id,profile_id,state,updated_at)"
+            " VALUES(?,?,'installed',?)",
+            (profile.identity, profile.id, utc_timestamp()),
+        )
+
+    class Session:
+        def __init__(self, *args, **kwargs):
+            self.profile = profile
+
+        def __enter__(self):
+            return self
+
+        def embed(self, texts, **options):
+            raise EmbeddingFailure("embedding_worker_failed")
+
+        def __exit__(self, *_):
+            return None
+
+    service = QueryService(store, store.database.config.data_dir, session_factory=Session)
+    with pytest.raises(SearchFailure) as failure:
+        service.encode_query_for_generation(
+            manifest_id=profile.identity,
+            representation=CANONICAL,
+            query="rainfall",
+            settings={},
+        )
+    assert failure.value.code == "embedding_worker_failed"
 
 
 def test_saved_generation_encoder_requires_an_installed_model(store):
