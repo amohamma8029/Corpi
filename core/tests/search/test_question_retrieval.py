@@ -303,6 +303,21 @@ def test_retrieval_uses_the_saved_language_representation(store, text, query, re
     assert any(candidate.keyword_rank is not None for candidate in result.candidates)
 
 
+def test_retrieval_keeps_the_ready_import_while_a_replacement_is_pending(store, original):
+    notebook, client, pdf = original
+    questions, conversation, attempt, selected, owner = start_question(store, original)
+    replacement = native_text_pdf("The pending replacement is not ready yet.")
+    upload(client, notebook, replacement, pdf.item.source_id)
+    service = QuestionRetrieval(questions, FakeQueries(store))
+
+    result = retrieve(service, notebook, conversation.id, attempt.id, owner)
+
+    assert result.candidates
+    assert {candidate.source_version_id for candidate in result.candidates} == {
+        selected.source_version_id
+    }
+
+
 def test_fixed_retrieval_evaluation_cases_reach_the_expected_passage(store, original):
     _, _, pdf = original
     expected = store.load_extraction_report(pdf.extraction).passages[0].id
