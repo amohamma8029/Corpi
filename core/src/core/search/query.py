@@ -99,9 +99,7 @@ class QueryService:
                     ),
                     **options,
                 ) as session:
-                    return encode_query(
-                        session, query, representation, timeout=timeout_seconds
-                    )
+                    return encode_query(session, query, representation, timeout=timeout_seconds)
         except EmbeddingFailure as error:
             if error.code in {"model_input_too_long", "invalid_embedding_input"}:
                 raise ValueError("invalid_search_query") from None

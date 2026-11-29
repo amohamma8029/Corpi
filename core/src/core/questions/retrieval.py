@@ -141,12 +141,8 @@ class QuestionRetrieval:
             attempt_id,
             owner_instance_id=owner_instance_id,
         )
-        manifest_id, representation, generation_settings = self._generation_metadata(
-            selection
-        )
-        index_ids = tuple(
-            index_id for pdf in selection for index_id in pdf.index_version_ids
-        )
+        manifest_id, representation, generation_settings = self._generation_metadata(selection)
+        index_ids = tuple(index_id for pdf in selection for index_id in pdf.index_version_ids)
         keyword_hits, meaning_hits = await self._search_both(
             notebook_id=notebook_id,
             attempt_id=attempt.id,
@@ -184,9 +180,7 @@ class QuestionRetrieval:
         manifests = {pdf.manifest_id for pdf in selection}
         if len(manifests) != 1:
             raise QuestionNotRetrievable("mixed_search_generation")
-        index_ids = tuple(
-            index_id for pdf in selection for index_id in pdf.index_version_ids
-        )
+        index_ids = tuple(index_id for pdf in selection for index_id in pdf.index_version_ids)
         unique_ids = tuple(dict.fromkeys(index_ids))
         with self.queries.store._transaction(write=False) as connection:
             rows = connection.execute(
