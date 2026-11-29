@@ -1,0 +1,477 @@
+"""Request-scoped question retrieval over recorded search generations."""
+
+import asyncio
+import json
+import threading
+from dataclasses import dataclass, field
+from typing import Any
+
+import pytest
+from pdf_fixtures import native_text_pdf
+from test_import_expiry import VECTOR, publish_import
+from test_question_conversations import new_conversation_with_selection
+from test_replacement_safety import original as original
+from test_replacement_safety import upload
+from test_storage import seed
+
+from core.persistence.database import Database, DatabaseConfig
+from core.persistence.errors import ConflictingWriteError
+from core.persistence.models import new_id, utc_timestamp
+from core.persistence.store import PersistenceStore
+from core.questions.conversations import ConversationStore, QuestionNotRetrievable
+from core.questions.retrieval import (
+    QuestionRetrieval,
+    RetrievalSettings,
+    fuse_question_hits,
+)
+from core.questions.selection import SelectedPdf
+from core.search.profiles import profiles
+from core.search.query import QueryService, SearchFailure
+from core.search.representation import CANONICAL, EncodedQuery, settings_for
+from core.search.runtime import vector_bytes
+from core.search.storage import SearchHit
+
+
+@pytest.fixture
+def store(tmp_path):
+    database = Database(DatabaseConfig(tmp_path / "retrieval-library"))
+    database.initialize()
+    return PersistenceStore(database)
+
+
+@dataclass
+class FakeQueries:
+    store: PersistenceStore
+    calls: list[tuple[str, str, str, dict[str, Any]]] = field(default_factory=list)
+
+    def encode_query_for_generation(
+        self,
+        *,
+        manifest_id: str,
+        representation: str,
+        query: str,
+        settings: dict[str, Any],
+        timeout_seconds: float = 120,
+    ) -> EncodedQuery:
+        self.calls.append((manifest_id, representation, query, settings))
+        return EncodedQuery(
+            VECTOR,
+            manifest_id,
+            representation,
+            settings_for(representation).get("search_rule_sha256"),
+        )
+
+
+def start_question(store, original):
+    notebook, _, pdf = original
+    questions = ConversationStore(store)
+    conversation, selected = new_conversation_with_selection(
+        questions, notebook, pdf.item, "Retrieval conversation"
+    )
+    owner = f"core-{new_id()}"
+    attempt = questions.submit_question(
+        notebook,
+        conversation.id,
+        submission_id=new_id(),
+        owner_instance_id=owner,
+        text="What does the rainfall evidence say?",
+        picker_revision=conversation.picker_revision,
+        selected=(selected,),
+    ).attempt
+    assert questions.begin_attempt(
+        notebook, conversation.id, attempt.id, owner_instance_id=owner
+    )
+    saved = questions.load_attempt(notebook, conversation.id, attempt.id)[1][0]
+    return questions, conversation, attempt, saved, owner
+
+
+def retrieve(service, notebook, conversation_id, attempt_id, owner, query="rainfall"):
+    return asyncio.run(
+        service.retrieve(
+            notebook,
+            conversation_id,
+            attempt_id,
+            owner_instance_id=owner,
+            query=query,
+        )
+    )
+
+
+def hit(
+    *,
+    source_version_id: str,
+    chunk_id: str,
+    text: str,
+    index_version_id: str = "index-1",
+    mappings: tuple = (),
+) -> SearchHit:
+    return SearchHit(
+        "source-1",
+        source_version_id,
+        index_version_id,
+        chunk_id,
+        "manifest-1",
+        text,
+        1.0,
+        mappings,
+    )
+
+
+def test_fusion_uses_equal_weight_rrf_and_merges_by_source_version_and_chunk():
+    first = hit(source_version_id="version-1", chunk_id="chunk-a", text="alpha")
+    shared = hit(source_version_id="version-1", chunk_id="chunk-b", text="beta")
+    meaning_only = hit(source_version_id="version-1", chunk_id="chunk-c", text="gamma")
+    candidates = fuse_question_hits(
+        (first, shared, shared),
+        (shared, meaning_only),
+        result_limit=3,
+    )
+    by_chunk = {candidate.chunk_id: candidate for candidate in candidates}
+    assert [candidate.chunk_id for candidate in candidates] == ["chunk-b", "chunk-a", "chunk-c"]
+    assert by_chunk["chunk-a"].keyword_rank == 1
+    assert by_chunk["chunk-a"].meaning_rank is None
+    assert by_chunk["chunk-b"].keyword_rank == 2
+    assert by_chunk["chunk-b"].meaning_rank == 1
+    assert by_chunk["chunk-b"].score == pytest.approx(0.5 / 62 + 0.5 / 61)
+    assert by_chunk["chunk-c"].keyword_rank is None
+    assert by_chunk["chunk-c"].meaning_rank == 2
+
+
+def test_fusion_rejects_disagreeing_text_and_applies_the_result_limit():
+    keyword = hit(source_version_id="version-1", chunk_id="chunk-a", text="alpha")
+    meaning = hit(source_version_id="version-1", chunk_id="chunk-a", text="different")
+    with pytest.raises(ConflictingWriteError):
+        fuse_question_hits((keyword,), (meaning,))
+    assert len(fuse_question_hits((keyword,), (), result_limit=1)) == 1
+
+
+def test_retrieval_uses_only_the_recorded_selection_and_returns_settings(
+    store, original
+):
+    questions, conversation, attempt, selected, owner = start_question(store, original)
+    queries = FakeQueries(store)
+    service = QuestionRetrieval(questions, queries)
+
+    result = retrieve(service, conversation.notebook_id, conversation.id, attempt.id, owner)
+
+    expected = questions.load_attempt(conversation.notebook_id, conversation.id, attempt.id)[1]
+    assert result.candidates
+    assert {candidate.source_version_id for candidate in result.candidates} == {
+        selected.source_version_id
+    }
+    assert result.settings.manifest_id == expected[0].manifest_id
+    assert result.settings.source_version_ids == (selected.source_version_id,)
+    assert result.settings.index_version_ids == expected[0].index_version_ids
+    assert result.settings.keyword_limit == 50
+    assert result.settings.meaning_limit == 50
+    assert result.settings.rrf_k == 60
+    assert result.settings.result_limit == 10
+    assert result.settings.policy_version == 1
+    assert len(queries.calls) == 1
+
+
+def test_retrieval_excludes_unselected_trashed_and_other_notebook_decoys(store, original):
+    notebook, client, pdf = original
+    questions = ConversationStore(store)
+    decoy_content = native_text_pdf("rainfall unselected decoy")
+    decoy = publish_import(store, upload(client, notebook, decoy_content), decoy_content)
+    trashed_content = native_text_pdf("rainfall trashed decoy")
+    trashed = publish_import(store, upload(client, notebook, trashed_content), trashed_content)
+    store.trash_source(trashed.item.source_id, "2099-01-01T00:00:00.000000Z")
+
+    other_notebook = store.create_notebook(new_id(), "Other notebook")
+    with store._transaction() as connection:
+        connection.execute(
+            "INSERT INTO notebook_profiles(notebook_id,active_manifest_id,updated_at)"
+            " VALUES(?,?,?)",
+            (other_notebook.id, profiles()["minilm-en"].identity, utc_timestamp()),
+        )
+    other_content = native_text_pdf("rainfall other notebook decoy")
+    other = publish_import(
+        store, upload(client, other_notebook.id, other_content), other_content
+    )
+
+    conversation, selected = new_conversation_with_selection(
+        questions, notebook, pdf.item, "Decoy-safe retrieval"
+    )
+    owner = f"core-{new_id()}"
+    attempt = questions.submit_question(
+        notebook,
+        conversation.id,
+        submission_id=new_id(),
+        owner_instance_id=owner,
+        text="rainfall",
+        picker_revision=conversation.picker_revision,
+        selected=(selected,),
+    ).attempt
+    assert questions.begin_attempt(
+        notebook, conversation.id, attempt.id, owner_instance_id=owner
+    )
+    service = QuestionRetrieval(questions, FakeQueries(store))
+
+    result = retrieve(service, notebook, conversation.id, attempt.id, owner)
+
+    assert result.candidates
+    assert {candidate.source_id for candidate in result.candidates} == {pdf.item.source_id}
+    assert decoy.item.source_id not in {candidate.source_id for candidate in result.candidates}
+    assert trashed.item.source_id not in {candidate.source_id for candidate in result.candidates}
+    assert other.item.source_id not in {candidate.source_id for candidate in result.candidates}
+
+
+def attach_ready_import(store, source_id, source_version_id):
+    import_id = new_id()
+    now = utc_timestamp()
+    with store._transaction() as connection:
+        connection.execute(
+            "INSERT INTO pdf_imports(id,source_id,source_version_id,display_filename,"
+            "state,created_at,updated_at) VALUES(?,?,?,?, 'ready',?,?)",
+            (import_id, source_id, source_version_id, "language.pdf", now, now),
+        )
+        connection.execute(
+            "INSERT INTO source_pdf_state(source_id,current_import_id,pending_import_id,"
+            "revision,updated_at) VALUES(?,?,NULL,1,?)",
+            (source_id, import_id, now),
+        )
+
+
+@pytest.mark.parametrize(
+    ("text", "query"),
+    [
+        ("rainfall evidence", "rainfall"),
+        ("pluie abondante", "pluie"),
+        ("مطر غزير", "مطر"),
+    ],
+    ids=["english", "french", "arabic"],
+)
+def test_retrieval_uses_the_saved_language_representation(store, text, query):
+    notebook, source, version, _, _, _ = seed(store, text, [1.0] + [0.0] * 383)
+    attach_ready_import(store, source, version)
+    questions = ConversationStore(store)
+    conversation = questions.create_conversation(notebook, "Language evidence")
+    selected = SelectedPdf(source, version)
+    updated = questions.update_picker(
+        notebook,
+        conversation.id,
+        expected_revision=conversation.picker_revision,
+        source_ids=[source],
+    )
+    owner = f"core-{new_id()}"
+    attempt = questions.submit_question(
+        notebook,
+        conversation.id,
+        submission_id=new_id(),
+        owner_instance_id=owner,
+        text=query,
+        picker_revision=updated.picker_revision,
+        selected=(selected,),
+    ).attempt
+    assert questions.begin_attempt(
+        notebook, conversation.id, attempt.id, owner_instance_id=owner
+    )
+    service = QuestionRetrieval(questions, FakeQueries(store))
+
+    result = retrieve(service, notebook, conversation.id, attempt.id, owner, query=query)
+
+    assert {candidate.source_id for candidate in result.candidates} == {source}
+    assert any(candidate.keyword_rank is not None for candidate in result.candidates)
+
+
+def test_retrieval_rejects_stopped_and_owner_mismatched_attempts(store, original):
+    questions, conversation, attempt, _, owner = start_question(store, original)
+    service = QuestionRetrieval(questions, FakeQueries(store))
+    notebook = conversation.notebook_id
+
+    assert questions.stop_attempt(notebook, conversation.id, attempt.id).status == "stopped"
+    with pytest.raises(QuestionNotRetrievable) as stopped:
+        retrieve(service, notebook, conversation.id, attempt.id, owner)
+    assert stopped.value.reason_code == "question_not_running"
+
+    questions_again, conversation_again, attempt_again, _, owner_again = start_question(
+        store, original
+    )
+    service_again = QuestionRetrieval(questions_again, FakeQueries(store))
+    with pytest.raises(QuestionNotRetrievable) as owner_error:
+        retrieve(
+            service_again,
+            conversation_again.notebook_id,
+            conversation_again.id,
+            attempt_again.id,
+            "core-not-the-owner",
+        )
+    assert owner_error.value.reason_code == "owner_mismatch"
+    assert owner_again
+
+
+def test_retrieval_reports_source_changed(store, original):
+    questions, conversation, attempt, selected, owner = start_question(store, original)
+    service = QuestionRetrieval(questions, FakeQueries(store))
+    notebook = conversation.notebook_id
+
+    with store._transaction() as connection:
+        connection.execute(
+            "DELETE FROM source_pdf_state WHERE source_id=?", (selected.source_id,)
+        )
+    with pytest.raises(QuestionNotRetrievable) as source_changed:
+        retrieve(service, notebook, conversation.id, attempt.id, owner)
+    assert source_changed.value.reason_code == "source_changed"
+
+
+def test_retrieval_reports_saved_index_unavailable(store, original):
+    questions, conversation, attempt, selected, owner = start_question(store, original)
+    service = QuestionRetrieval(questions, FakeQueries(store))
+    notebook = conversation.notebook_id
+
+    with store._transaction() as connection:
+        rows = connection.execute(
+            """SELECT row_id FROM search_rows
+               WHERE index_version_id IN (SELECT value FROM json_each(?))""",
+            (json.dumps(list(selected.index_version_ids)),),
+        ).fetchall()
+        for row in rows:
+            connection.execute("DELETE FROM search_words WHERE rowid=?", (row["row_id"],))
+            connection.execute("DELETE FROM search_vectors WHERE rowid=?", (row["row_id"],))
+        connection.execute(
+            "DELETE FROM search_rows WHERE index_version_id IN "
+            "(SELECT value FROM json_each(?))",
+            (json.dumps(list(selected.index_version_ids)),),
+        )
+    with pytest.raises(QuestionNotRetrievable) as index_missing:
+        retrieve(service, notebook, conversation.id, attempt.id, owner)
+    assert index_missing.value.reason_code == "saved_index_unavailable"
+
+
+def test_retrieval_returns_no_candidates_after_a_late_stop(store, original, monkeypatch):
+    questions, conversation, attempt, _, owner = start_question(store, original)
+    service = QuestionRetrieval(questions, FakeQueries(store))
+    notebook = conversation.notebook_id
+    search = service.storage.search_frozen_question
+
+    def stop_after_search(*args, **kwargs):
+        hits = search(*args, **kwargs)
+        questions.stop_attempt(notebook, conversation.id, attempt.id)
+        return hits
+
+    monkeypatch.setattr(service.storage, "search_frozen_question", stop_after_search)
+    with pytest.raises(QuestionNotRetrievable) as stopped:
+        retrieve(service, notebook, conversation.id, attempt.id, owner)
+    assert stopped.value.reason_code == "question_not_running"
+
+
+def test_word_and_meaning_search_start_concurrently(store, original, monkeypatch):
+    questions, conversation, attempt, _, owner = start_question(store, original)
+    service = QuestionRetrieval(questions, FakeQueries(store))
+    barrier = threading.Barrier(2)
+
+    def both_start(*args, **kwargs):
+        barrier.wait(timeout=5)
+        return ()
+
+    monkeypatch.setattr(service.storage, "search_frozen_question", both_start)
+    result = retrieve(service, conversation.notebook_id, conversation.id, attempt.id, owner)
+    assert result.candidates == ()
+
+
+@pytest.mark.parametrize("failed_method", ["words", "meaning"])
+def test_one_search_failure_fails_the_whole_retrieval(
+    store, original, monkeypatch, failed_method
+):
+    questions, conversation, attempt, _, owner = start_question(store, original)
+    service = QuestionRetrieval(questions, FakeQueries(store))
+    notebook = conversation.notebook_id
+    search = service.storage.search_frozen_question
+
+    def fail_one(*args, **kwargs):
+        query = kwargs["query"]
+        is_words = isinstance(query, str)
+        if (failed_method == "words") == is_words:
+            raise SearchFailure("controlled_search_failure", "controlled", 503)
+        return search(*args, **kwargs)
+
+    monkeypatch.setattr(service.storage, "search_frozen_question", fail_one)
+    with pytest.raises(SearchFailure) as failure:
+        retrieve(service, notebook, conversation.id, attempt.id, owner)
+    assert failure.value.code == "controlled_search_failure"
+
+
+def test_settings_payload_is_stable_and_complete():
+    settings = RetrievalSettings(
+        policy_version=1,
+        keyword_limit=50,
+        meaning_limit=50,
+        rrf_k=60,
+        keyword_weight=0.5,
+        meaning_weight=0.5,
+        result_limit=10,
+        representation=CANONICAL,
+        manifest_id="manifest-1",
+        source_ids=("source-1",),
+        source_version_ids=("version-1",),
+        index_version_ids=("index-1",),
+    )
+    payload = settings.payload()
+    assert payload["keyword_weight"] == payload["meaning_weight"] == 0.5
+    assert payload["source_ids"] == ["source-1"]
+    assert settings.to_json() == settings.to_json()
+    assert '"policy_version":1' in settings.to_json()
+
+
+def test_saved_generation_encoder_uses_recorded_runtime_settings(store):
+    notebook, _, _, _, _, _ = seed(store, "rainfall", [1.0] + [0.0] * 383)
+    profile = profiles()["bge-small-en"]
+    with store._transaction() as connection:
+        connection.execute(
+            "INSERT INTO model_installations(manifest_id,profile_id,state,updated_at)"
+            " VALUES(?,?,'installed',?)",
+            (profile.identity, profile.id, utc_timestamp()),
+        )
+    calls = []
+
+    class Session:
+        def __init__(self, path, selected_profile, **options):
+            assert path.name == profile.identity
+            assert selected_profile.identity == profile.identity
+            assert options["memory_arena"] is True
+            assert options["stop_spinning"] is True
+            assert options["openblas_threads"] == 1
+            self.profile = selected_profile
+
+        def __enter__(self):
+            return self
+
+        def embed(self, texts, **options):
+            calls.append((texts, options))
+            return [vector_bytes([1.0] + [0.0] * 383, profile.dimensions)]
+
+        def __exit__(self, *_):
+            calls.append("closed")
+
+    service = QueryService(store, store.database.config.data_dir, session_factory=Session)
+    encoded = service.encode_query_for_generation(
+        manifest_id=profile.identity,
+        representation=CANONICAL,
+        query="rainfall",
+        settings={
+            "cpu_memory_arena": True,
+            "idle_worker_policy": "stop-spinning-after-run-v1",
+            "openblas_threads": 1,
+        },
+    )
+    assert encoded.manifest_id == profile.identity
+    assert encoded.vector == VECTOR
+    assert calls[-1] == "closed"
+    assert calls[0][0] == ["rainfall"]
+    assert calls[0][1] == {"query": True, "timeout": 120}
+
+
+def test_saved_generation_encoder_requires_an_installed_model(store):
+    seed(store, "rainfall", [1.0] + [0.0] * 383)
+    profile = profiles()["bge-small-en"]
+    service = QueryService(store, store.database.config.data_dir)
+    with pytest.raises(SearchFailure) as failure:
+        service.encode_query_for_generation(
+            manifest_id=profile.identity,
+            representation=CANONICAL,
+            query="rainfall",
+            settings={},
+        )
+    assert failure.value.code == "model_not_installed"
