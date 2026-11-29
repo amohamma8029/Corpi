@@ -61,6 +61,7 @@ class QueryService:
         representation: str,
         query: str,
         settings: dict[str, Any],
+        should_stop: Callable[[], bool] = lambda: False,
         timeout_seconds: float = 120,
     ) -> EncodedQuery:
         """Encode a query with a saved generation's model and runtime settings."""
@@ -91,6 +92,7 @@ class QueryService:
                 with self.session_factory(
                     self.models_directory / profile.identity,
                     profile,
+                    should_stop=should_stop,
                     load_timeout=120,
                     memory_limit=1024**3,
                     memory_arena=bool(settings.get("cpu_memory_arena", False)),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -18,7 +19,7 @@ from core.questions.conversations import (
     QuestionNotRetrievable,
     ReadyQuestionPdf,
 )
-from core.search.representation import EncodedQuery, selected
+from core.search.representation import EncodedQuery, selected, settings_for
 from core.search.storage import SearchHit, SearchStorage
 
 POLICY_VERSION = 1
@@ -37,7 +38,7 @@ async def _run_retrieval[Result](operation: Callable[[], Result]) -> Result:
     if limiter is None:
         limiter = anyio.CapacityLimiter(2)
         _retrieval_limiter.set(limiter)
-    return await anyio.to_thread.run_sync(operation, limiter=limiter)
+    return await anyio.to_thread.run_sync(operation, limiter=limiter, abandon_on_cancel=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +51,8 @@ class RetrievalSettings:
     meaning_weight: float
     result_limit: int
     representation: str
+    search_unicode_version: str | None
+    search_rule_sha256: str | None
     manifest_id: str
     source_ids: tuple[str, ...]
     source_version_ids: tuple[str, ...]
@@ -65,6 +68,8 @@ class RetrievalSettings:
             "meaning_weight": self.meaning_weight,
             "result_limit": self.result_limit,
             "representation": self.representation,
+            "search_unicode_version": self.search_unicode_version,
+            "search_rule_sha256": self.search_rule_sha256,
             "manifest_id": self.manifest_id,
             "source_ids": list(self.source_ids),
             "source_version_ids": list(self.source_version_ids),
@@ -105,6 +110,7 @@ class QueryBackend(Protocol):
         representation: str,
         query: str,
         settings: dict[str, Any],
+        should_stop: Callable[[], bool] = lambda: False,
         timeout_seconds: float = 120,
     ) -> EncodedQuery: ...
 
@@ -143,16 +149,22 @@ class QuestionRetrieval:
         )
         manifest_id, representation, generation_settings = self._generation_metadata(selection)
         index_ids = tuple(index_id for pdf in selection for index_id in pdf.index_version_ids)
-        keyword_hits, meaning_hits = await self._search_both(
-            notebook_id=notebook_id,
-            attempt_id=attempt.id,
-            owner_instance_id=owner_instance_id,
-            index_ids=index_ids,
-            representation=representation,
-            query=query,
-            manifest_id=manifest_id,
-            generation_settings=generation_settings,
-        )
+        stop_event = threading.Event()
+        try:
+            keyword_hits, meaning_hits = await self._search_both(
+                notebook_id=notebook_id,
+                attempt_id=attempt.id,
+                owner_instance_id=owner_instance_id,
+                index_ids=index_ids,
+                representation=representation,
+                query=query,
+                manifest_id=manifest_id,
+                generation_settings=generation_settings,
+                stop_event=stop_event,
+            )
+        except BaseException:
+            stop_event.set()
+            raise
         candidates = fuse_question_hits(keyword_hits, meaning_hits)
         current, current_selection = self.questions.load_retrieval_selection(
             notebook_id,
@@ -223,6 +235,7 @@ class QuestionRetrieval:
         query: str,
         manifest_id: str,
         generation_settings: dict[str, Any],
+        stop_event: threading.Event,
     ) -> tuple[tuple[SearchHit, ...], tuple[SearchHit, ...]]:
         keyword_hits: tuple[SearchHit, ...] = ()
         meaning_hits: tuple[SearchHit, ...] = ()
@@ -245,6 +258,7 @@ class QuestionRetrieval:
                 representation=representation,
                 query=query,
                 settings=generation_settings,
+                should_stop=stop_event.is_set,
             )
             return self.storage.search_frozen_question(
                 notebook_id,
@@ -289,6 +303,7 @@ class QuestionRetrieval:
         manifest_id: str,
         representation: str,
     ) -> RetrievalSettings:
+        rules = settings_for(representation)
         return RetrievalSettings(
             policy_version=POLICY_VERSION,
             keyword_limit=DEFAULT_METHOD_LIMIT,
@@ -298,6 +313,8 @@ class QuestionRetrieval:
             meaning_weight=_RRF_WEIGHT,
             result_limit=DEFAULT_RESULT_LIMIT,
             representation=representation,
+            search_unicode_version=rules.get("search_unicode_version"),
+            search_rule_sha256=rules.get("search_rule_sha256"),
             manifest_id=manifest_id,
             source_ids=tuple(pdf.source_id for pdf in selection),
             source_version_ids=tuple(pdf.source_version_id for pdf in selection),

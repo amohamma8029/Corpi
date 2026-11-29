@@ -84,6 +84,53 @@ def _supports_saved_search_settings(settings_json: str) -> bool:
     return True
 
 
+def saved_question_selection_is_current(
+    connection: sqlite3.Connection,
+    notebook_id: str,
+    selection: Sequence[ReadyQuestionPdf],
+) -> bool:
+    """Check the recorded source/import/review identity without the active model."""
+    for pdf in selection:
+        row = connection.execute(
+            """SELECT 1 FROM sources s
+               JOIN source_pdf_state state
+                 ON state.source_id=s.id AND state.current_import_id=?
+               JOIN pdf_imports pdf
+                 ON pdf.id=state.current_import_id AND pdf.source_id=s.id
+               JOIN source_readiness ready
+                 ON ready.source_id=s.id AND ready.source_version_id=pdf.source_version_id
+               JOIN extraction_outcomes o ON o.extraction_version_id=?
+               LEFT JOIN extraction_reviews r ON r.extraction_version_id=?
+               WHERE s.id=? AND s.notebook_id=? AND pdf.source_version_id=?
+                 AND pdf.state='ready'
+                 AND (o.outcome='complete' OR (o.outcome='partial' AND r.state='confirmed'))
+                 AND ((? IS NULL AND r.generation IS NULL) OR r.generation=?)
+                 AND ?=(SELECT e.id FROM extraction_versions e
+                        WHERE e.source_version_id=pdf.source_version_id
+                        ORDER BY e.created_at DESC,e.rowid DESC LIMIT 1)
+                 AND NOT EXISTS(SELECT 1 FROM source_trash t WHERE t.source_id=s.id)
+                 AND NOT EXISTS(SELECT 1 FROM pdf_import_trash t WHERE t.import_id=pdf.id)
+                 AND NOT EXISTS(SELECT 1 FROM job_status j
+                    WHERE j.job_id=ready.published_by_job_id
+                    AND (j.status IN ('failed','cancelled')
+                         OR j.superseded_by_job_id IS NOT NULL))""",
+            (
+                pdf.import_id,
+                pdf.extraction_version_id,
+                pdf.extraction_version_id,
+                pdf.source_id,
+                notebook_id,
+                pdf.source_version_id,
+                pdf.review_generation,
+                pdf.review_generation,
+                pdf.extraction_version_id,
+            ),
+        ).fetchone()
+        if row is None:
+            return False
+    return True
+
+
 def saved_question_indexes_are_available(
     connection: sqlite3.Connection, selection: Sequence[ReadyQuestionPdf]
 ) -> bool:
