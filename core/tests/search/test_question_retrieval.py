@@ -78,9 +78,7 @@ def start_question(store, original):
         picker_revision=conversation.picker_revision,
         selected=(selected,),
     ).attempt
-    assert questions.begin_attempt(
-        notebook, conversation.id, attempt.id, owner_instance_id=owner
-    )
+    assert questions.begin_attempt(notebook, conversation.id, attempt.id, owner_instance_id=owner)
     saved = questions.load_attempt(notebook, conversation.id, attempt.id)[1][0]
     return questions, conversation, attempt, saved, owner
 
@@ -145,9 +143,7 @@ def test_fusion_rejects_disagreeing_text_and_applies_the_result_limit():
     assert len(fuse_question_hits((keyword,), (), result_limit=1)) == 1
 
 
-def test_retrieval_uses_only_the_recorded_selection_and_returns_settings(
-    store, original
-):
+def test_retrieval_uses_only_the_recorded_selection_and_returns_settings(store, original):
     questions, conversation, attempt, selected, owner = start_question(store, original)
     queries = FakeQueries(store)
     service = QuestionRetrieval(questions, queries)
@@ -188,9 +184,7 @@ def test_retrieval_excludes_unselected_trashed_and_other_notebook_decoys(store, 
             (other_notebook.id, profiles()["minilm-en"].identity, utc_timestamp()),
         )
     other_content = native_text_pdf("rainfall other notebook decoy")
-    other = publish_import(
-        store, upload(client, other_notebook.id, other_content), other_content
-    )
+    other = publish_import(store, upload(client, other_notebook.id, other_content), other_content)
 
     conversation, selected = new_conversation_with_selection(
         questions, notebook, pdf.item, "Decoy-safe retrieval"
@@ -205,9 +199,7 @@ def test_retrieval_excludes_unselected_trashed_and_other_notebook_decoys(store, 
         picker_revision=conversation.picker_revision,
         selected=(selected,),
     ).attempt
-    assert questions.begin_attempt(
-        notebook, conversation.id, attempt.id, owner_instance_id=owner
-    )
+    assert questions.begin_attempt(notebook, conversation.id, attempt.id, owner_instance_id=owner)
     service = QuestionRetrieval(questions, FakeQueries(store))
 
     result = retrieve(service, notebook, conversation.id, attempt.id, owner)
@@ -266,9 +258,7 @@ def test_retrieval_uses_the_saved_language_representation(store, text, query):
         picker_revision=updated.picker_revision,
         selected=(selected,),
     ).attempt
-    assert questions.begin_attempt(
-        notebook, conversation.id, attempt.id, owner_instance_id=owner
-    )
+    assert questions.begin_attempt(notebook, conversation.id, attempt.id, owner_instance_id=owner)
     service = QuestionRetrieval(questions, FakeQueries(store))
 
     result = retrieve(service, notebook, conversation.id, attempt.id, owner, query=query)
@@ -306,9 +296,7 @@ def test_retrieval_reports_source_changed(store, original):
     notebook = conversation.notebook_id
 
     with store._transaction() as connection:
-        connection.execute(
-            "DELETE FROM source_pdf_state WHERE source_id=?", (selected.source_id,)
-        )
+        connection.execute("DELETE FROM source_pdf_state WHERE source_id=?", (selected.source_id,))
     with pytest.raises(QuestionNotRetrievable) as source_changed:
         retrieve(service, notebook, conversation.id, attempt.id, owner)
     assert source_changed.value.reason_code == "source_changed"
@@ -329,8 +317,7 @@ def test_retrieval_reports_saved_index_unavailable(store, original):
             connection.execute("DELETE FROM search_words WHERE rowid=?", (row["row_id"],))
             connection.execute("DELETE FROM search_vectors WHERE rowid=?", (row["row_id"],))
         connection.execute(
-            "DELETE FROM search_rows WHERE index_version_id IN "
-            "(SELECT value FROM json_each(?))",
+            "DELETE FROM search_rows WHERE index_version_id IN (SELECT value FROM json_each(?))",
             (json.dumps(list(selected.index_version_ids)),),
         )
     with pytest.raises(QuestionNotRetrievable) as index_missing:
@@ -370,9 +357,7 @@ def test_word_and_meaning_search_start_concurrently(store, original, monkeypatch
 
 
 @pytest.mark.parametrize("failed_method", ["words", "meaning"])
-def test_one_search_failure_fails_the_whole_retrieval(
-    store, original, monkeypatch, failed_method
-):
+def test_one_search_failure_fails_the_whole_retrieval(store, original, monkeypatch, failed_method):
     questions, conversation, attempt, _, owner = start_question(store, original)
     service = QuestionRetrieval(questions, FakeQueries(store))
     notebook = conversation.notebook_id
