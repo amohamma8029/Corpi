@@ -47,6 +47,12 @@ class ConversationUnavailable(LookupError):
         super().__init__("The conversation or question is unavailable in this notebook.")
 
 
+class QuestionNotRetrievable(LookupError):
+    def __init__(self, reason_code: str) -> None:
+        super().__init__("The question is not available for retrieval.")
+        self.reason_code = reason_code
+
+
 @dataclass(frozen=True, slots=True)
 class Conversation:
     id: str
@@ -335,6 +341,33 @@ class ConversationStore:
         with self._persistence._transaction(write=False) as connection:
             row = _require_attempt(connection, notebook_id, conversation_id, attempt_id)
             return _attempt(connection, row), _attempt_sources(connection, attempt_id)
+
+    def load_retrieval_selection(
+        self,
+        notebook_id: str,
+        conversation_id: str,
+        attempt_id: str,
+        *,
+        owner_instance_id: str,
+    ) -> tuple[QuestionAttempt, tuple[ReadyQuestionPdf, ...]]:
+        """Return the running attempt's immutable selection after current eligibility checks."""
+        _validate_conversation_ids(notebook_id, conversation_id)
+        validate_id(attempt_id)
+        _validate_attempt_owner(owner_instance_id)
+        with self._persistence._transaction(write=False) as connection:
+            row = _require_attempt(connection, notebook_id, conversation_id, attempt_id)
+            if row["status"] != "running":
+                raise QuestionNotRetrievable("question_not_running")
+            if row["owner_instance_id"] != owner_instance_id:
+                raise QuestionNotRetrievable("owner_mismatch")
+            selection = _attempt_sources(connection, attempt_id)
+            if not _versions_are_current(connection, row, selection):
+                raise QuestionNotRetrievable("source_changed")
+            if not saved_question_indexes_are_available(connection, selection):
+                raise QuestionNotRetrievable("saved_index_unavailable")
+            if not saved_question_indexes_have_search_rows(connection, selection):
+                raise QuestionNotRetrievable("saved_index_unavailable")
+            return _attempt(connection, row), selection
 
     def load_question_history(
         self, notebook_id: str, conversation_id: str, attempt_id: str
