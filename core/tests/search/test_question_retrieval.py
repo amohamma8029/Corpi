@@ -3,7 +3,7 @@
 import asyncio
 import json
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
 import pytest
@@ -14,6 +14,8 @@ from test_replacement_safety import original as original
 from test_replacement_safety import upload
 from test_storage import seed
 
+from core.jobs.runner import JobRunner
+from core.jobs.steps import build_pdf_extract_steps
 from core.persistence.database import Database, DatabaseConfig
 from core.persistence.errors import ConflictingWriteError
 from core.persistence.models import new_id, utc_timestamp
@@ -437,6 +439,105 @@ def test_retrieval_returns_no_candidates_after_a_late_stop(store, original, monk
     with pytest.raises(QuestionNotRetrievable) as stopped:
         retrieve(service, notebook, conversation.id, attempt.id, owner)
     assert stopped.value.reason_code == "question_not_running"
+
+
+def test_retrieval_runs_while_pdf_extraction_has_its_worker(store, original):
+    notebook, client, _ = original
+    upload(
+        client,
+        notebook,
+        native_text_pdf("An unrelated import is still being extracted."),
+    )
+    import_running, release_import = threading.Event(), threading.Event()
+    extract, *remaining = build_pdf_extract_steps(store)
+
+    def delayed_extract(context):
+        import_running.set()
+        assert release_import.wait(timeout=15)
+        return extract.run(context)
+
+    questions, conversation, attempt, _, owner = start_question(store, original)
+    service = QuestionRetrieval(questions, FakeQueries(store))
+
+    async def scenario():
+        runner = JobRunner(
+            store, {"pdf-extract": (replace(extract, run=delayed_extract), *remaining)}
+        )
+        await runner.start()
+        try:
+            assert await asyncio.to_thread(import_running.wait, 5)
+            result = await service.retrieve(
+                conversation.notebook_id,
+                conversation.id,
+                attempt.id,
+                owner_instance_id=owner,
+                query="rainfall",
+            )
+            assert result.candidates
+            assert not release_import.is_set()
+        finally:
+            release_import.set()
+            await runner.stop()
+
+    asyncio.run(scenario())
+
+
+def test_cancelling_retrieval_runs_while_pdf_extraction_has_its_worker(
+    store, original, monkeypatch
+):
+    notebook, client, _ = original
+    upload(
+        client,
+        notebook,
+        native_text_pdf("An unrelated import is still being extracted."),
+    )
+    import_running, release_import = threading.Event(), threading.Event()
+    extract, *remaining = build_pdf_extract_steps(store)
+
+    def delayed_extract(context):
+        import_running.set()
+        assert release_import.wait(timeout=15)
+        return extract.run(context)
+
+    questions, conversation, attempt, _, owner = start_question(store, original)
+    service = QuestionRetrieval(questions, FakeQueries(store))
+    search_started, release_search = threading.Event(), threading.Event()
+
+    def blocking_search(*args, **kwargs):
+        search_started.set()
+        release_search.wait(timeout=5)
+        return ()
+
+    monkeypatch.setattr(service.storage, "search_frozen_question", blocking_search)
+
+    async def scenario():
+        runner = JobRunner(
+            store, {"pdf-extract": (replace(extract, run=delayed_extract), *remaining)}
+        )
+        await runner.start()
+        try:
+            assert await asyncio.to_thread(import_running.wait, 5)
+            task = asyncio.create_task(
+                service.retrieve(
+                    conversation.notebook_id,
+                    conversation.id,
+                    attempt.id,
+                    owner_instance_id=owner,
+                    query="rainfall",
+                )
+            )
+            assert await asyncio.to_thread(search_started.wait, 2)
+            questions.stop_attempt(conversation.notebook_id, conversation.id, attempt.id)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 1)
+            assert not release_import.is_set()
+        finally:
+            release_search.set()
+            release_import.set()
+            await runner.stop()
+
+    asyncio.run(scenario())
 
 
 def test_cancelling_retrieval_does_not_wait_for_blocked_searches(store, original, monkeypatch):
