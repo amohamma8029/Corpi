@@ -31,15 +31,36 @@ _RRF_WEIGHT = 0.5
 _retrieval_limiter = RunVar[anyio.CapacityLimiter | None](
     "question_retrieval_limiter", default=None
 )
+_retrieval_slots = RunVar[threading.BoundedSemaphore | None](
+    "question_retrieval_slots", default=None
+)
 
 
 async def _run_retrieval[Result](operation: Callable[[], Result]) -> Result:
     """Use a small limiter separate from ordinary thread-pool work."""
+    slots = _retrieval_slots.get()
+    if slots is None:
+        slots = threading.BoundedSemaphore(2)
+        _retrieval_slots.set(slots)
     limiter = _retrieval_limiter.get()
     if limiter is None:
         limiter = anyio.CapacityLimiter(2)
         _retrieval_limiter.set(limiter)
-    return await anyio.to_thread.run_sync(operation, limiter=limiter, abandon_on_cancel=True)
+
+    def run_limited() -> Result:
+        # Hold the slot in the worker itself. Cancelling the async task must not
+        # release capacity while the abandoned search is still running.
+        with slots:
+            return operation()
+
+    return await anyio.to_thread.run_sync(run_limited, limiter=limiter, abandon_on_cancel=True)
+
+
+@dataclass(frozen=True, slots=True)
+class RetrievalRepresentation:
+    representation: str
+    search_unicode_version: str | None
+    search_rule_sha256: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,9 +72,7 @@ class RetrievalSettings:
     keyword_weight: float
     meaning_weight: float
     result_limit: int
-    representation: str
-    search_unicode_version: str | None
-    search_rule_sha256: str | None
+    representations: tuple[RetrievalRepresentation, ...]
     manifest_id: str
     source_ids: tuple[str, ...]
     source_version_ids: tuple[str, ...]
@@ -68,9 +87,14 @@ class RetrievalSettings:
             "keyword_weight": self.keyword_weight,
             "meaning_weight": self.meaning_weight,
             "result_limit": self.result_limit,
-            "representation": self.representation,
-            "search_unicode_version": self.search_unicode_version,
-            "search_rule_sha256": self.search_rule_sha256,
+            "representations": [
+                {
+                    "representation": item.representation,
+                    "search_unicode_version": item.search_unicode_version,
+                    "search_rule_sha256": item.search_rule_sha256,
+                }
+                for item in self.representations
+            ],
             "manifest_id": self.manifest_id,
             "source_ids": list(self.source_ids),
             "source_version_ids": list(self.source_version_ids),
@@ -156,7 +180,7 @@ class QuestionRetrieval:
             attempt_id,
             owner_instance_id=owner_instance_id,
         )
-        manifest_id, representation, groups = self._generation_metadata(selection)
+        manifest_id, groups = self._generation_metadata(selection)
         stop_event = threading.Event()
         try:
             keyword_hits, meaning_hits = await self._search_both(
@@ -184,14 +208,14 @@ class QuestionRetrieval:
             settings=self._settings(
                 selection,
                 manifest_id=manifest_id,
-                representation=representation,
+                groups=groups,
             ),
             candidates=candidates,
         )
 
     def _generation_metadata(
         self, selection: tuple[ReadyQuestionPdf, ...]
-    ) -> tuple[str, str, tuple[GenerationGroup, ...]]:
+    ) -> tuple[str, tuple[GenerationGroup, ...]]:
         if not selection:
             raise QuestionNotRetrievable("no_sources")
         manifests = {pdf.manifest_id for pdf in selection}
@@ -210,8 +234,10 @@ class QuestionRetrieval:
         if len(rows) != len(unique_ids):
             raise QuestionNotRetrievable("saved_index_unavailable")
         manifest_id = next(iter(manifests))
-        representations: set[str] = set()
-        grouped: dict[tuple[bool, bool, int | None], tuple[dict[str, Any], list[str]]] = {}
+        grouped: dict[
+            tuple[str, bool, bool, int | None],
+            tuple[dict[str, Any], list[str]],
+        ] = {}
         for row in rows:
             if row["manifest_id"] != manifest_id:
                 raise QuestionNotRetrievable("mixed_search_generation")
@@ -220,7 +246,6 @@ class QuestionRetrieval:
                 if not isinstance(parsed, dict):
                     raise ValueError("search settings must be an object")
                 representation = selected(parsed)
-                representations.add(representation)
                 runtime = (
                     bool(parsed.get("cpu_memory_arena", False)),
                     parsed.get("idle_worker_policy") == "stop-spinning-after-run-v1",
@@ -228,23 +253,21 @@ class QuestionRetrieval:
                 )
             except (TypeError, ValueError):
                 raise QuestionNotRetrievable("unsupported_search_settings") from None
-            settings, group_indexes = grouped.setdefault(runtime, (parsed, []))
+            settings, group_indexes = grouped.setdefault((representation, *runtime), (parsed, []))
             group_indexes.append(row["index_version_id"])
-        if len(representations) != 1:
-            raise QuestionNotRetrievable("mixed_search_generation")
-        representation = representations.pop()
         groups = tuple(
-            GenerationGroup(manifest_id, representation, settings, tuple(group_indexes))
-            for _, (settings, group_indexes) in sorted(
+            GenerationGroup(manifest_id, key[0], settings, tuple(group_indexes))
+            for key, (settings, group_indexes) in sorted(
                 grouped.items(),
                 key=lambda item: (
                     item[0][0],
                     item[0][1],
-                    -1 if item[0][2] is None else item[0][2],
+                    item[0][2],
+                    -1 if item[0][3] is None else item[0][3],
                 ),
             )
         )
-        return manifest_id, representation, groups
+        return manifest_id, groups
 
     async def _search_both(
         self,
@@ -303,26 +326,42 @@ class QuestionRetrieval:
                 failures.setdefault("meaning", error)
                 raise
 
+        async def run_meanings() -> None:
+            # The saved-generation encoder shares one meaning slot. Sequential
+            # groups keep a question from rejecting its own second group.
+            for generation in groups:
+                await run_meaning(generation)
+
         try:
             async with anyio.create_task_group() as group:
                 for generation in groups:
                     group.start_soon(run_keyword, generation)
-                    group.start_soon(run_meaning, generation)
+                group.start_soon(run_meanings)
         except ExceptionGroup:
             for name in ("words", "meaning"):
                 if name in failures:
                     raise failures[name] from None
             raise
-        return _order_hits(keyword_hits), _order_hits(meaning_hits)
+        return (
+            _order_hits(keyword_hits)[:DEFAULT_METHOD_LIMIT],
+            _order_hits(meaning_hits)[:DEFAULT_METHOD_LIMIT],
+        )
 
     def _settings(
         self,
         selection: tuple[ReadyQuestionPdf, ...],
         *,
         manifest_id: str,
-        representation: str,
+        groups: tuple[GenerationGroup, ...],
     ) -> RetrievalSettings:
-        rules = settings_for(representation)
+        representations = tuple(
+            RetrievalRepresentation(
+                representation=name,
+                search_unicode_version=settings_for(name).get("search_unicode_version"),
+                search_rule_sha256=settings_for(name).get("search_rule_sha256"),
+            )
+            for name in sorted({group.representation for group in groups})
+        )
         return RetrievalSettings(
             policy_version=POLICY_VERSION,
             keyword_limit=DEFAULT_METHOD_LIMIT,
@@ -331,9 +370,7 @@ class QuestionRetrieval:
             keyword_weight=_RRF_WEIGHT,
             meaning_weight=_RRF_WEIGHT,
             result_limit=DEFAULT_RESULT_LIMIT,
-            representation=representation,
-            search_unicode_version=rules.get("search_unicode_version"),
-            search_rule_sha256=rules.get("search_rule_sha256"),
+            representations=representations,
             manifest_id=manifest_id,
             source_ids=tuple(pdf.source_id for pdf in selection),
             source_version_ids=tuple(pdf.source_version_id for pdf in selection),
@@ -365,6 +402,8 @@ def fuse_question_hits(
     result_limit: int = DEFAULT_RESULT_LIMIT,
 ) -> tuple[RetrievalCandidate, ...]:
     """Fuse two ranked lists with the fixed equal-weight RRF policy."""
+    keyword_hits = keyword_hits[:DEFAULT_METHOD_LIMIT]
+    meaning_hits = meaning_hits[:DEFAULT_METHOD_LIMIT]
     keyword_ranks = _ranked_hits(keyword_hits)
     meaning_ranks = _ranked_hits(meaning_hits)
     fused: dict[tuple[str, str], tuple[SearchHit, int | None, int | None, float]] = {}
