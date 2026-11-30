@@ -1,0 +1,62 @@
+{
+  "multi_answer": [
+    {
+      "id": "a_steps",
+      "source": "attention",
+      "language": "english",
+      "query": "How many training steps were used for the base and big Transformer models?",
+      "quotes": ["100,000 steps", "300,000 steps"]
+    },
+    {
+      "id": "b_objectives",
+      "source": "bert",
+      "language": "english",
+      "query": "What masking percentage and next-sentence rate does BERT use during pre-training?",
+      "quotes": ["15% of all WordPiece", "50% of the time B is the actual next sentence"]
+    },
+    {
+      "id": "h_statuses",
+      "source": "http-semantics",
+      "language": "english",
+      "query": "Which status codes cover a request whose content is too large and a request target that is too long?",
+      "quotes": ["413 (Content Too Large)", "414 (URI Too Long)"]
+    }
+  ],
+  "absent": [
+    {
+      "id": "a_absent",
+      "source": "attention",
+      "language": "english",
+      "query": "What learning rate schedule did the Transformer use for fine-tuning on SQuAD?",
+      "must_not_contain": ["SQuAD"]
+    },
+    {
+      "id": "b_absent",
+      "source": "bert",
+      "language": "english",
+      "query": "How many parameters does GPT-3 have?",
+      "must_not_contain": ["175 billion"]
+    },
+    {
+      "id": "h_absent",
+      "source": "http-semantics",
+      "language": "english",
+      "query": "How many concurrent streams does HTTP/3 allow per connection?",
+      "must_not_contain": ["concurrent streams", "SETTINGS_MAX_CONCURRENT_STREAMS"]
+    },
+    {
+      "id": "f_absent",
+      "source": "udhr-french",
+      "language": "french",
+      "query": "Quel est le taux de TVA applicable aux livres en France ?",
+      "must_not_contain": ["TVA"]
+    },
+    {
+      "id": "r_absent",
+      "source": "udhr-arabic",
+      "language": "arabic",
+      "query": "ما هي أعلى قمة جبلية في العالم؟",
+      "must_not_contain": ["إيفرست"]
+    }
+  ]
+}
