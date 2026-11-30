@@ -32,19 +32,25 @@ from core.questions.history import (
     save_follow_up_context,
 )
 from core.questions.selection import (
-    QuestionSelectionError,
     ReadyQuestionPdf,
     SelectedPdf,
     list_ready_question_pdfs,
     resolve_question_selection,
     saved_question_indexes_are_available,
     saved_question_indexes_have_search_rows,
+    saved_question_selection_is_current,
 )
 
 
 class ConversationUnavailable(LookupError):
     def __init__(self) -> None:
         super().__init__("The conversation or question is unavailable in this notebook.")
+
+
+class QuestionNotRetrievable(LookupError):
+    def __init__(self, reason_code: str) -> None:
+        super().__init__("The question is not available for retrieval.")
+        self.reason_code = reason_code
 
 
 @dataclass(frozen=True, slots=True)
@@ -335,6 +341,33 @@ class ConversationStore:
         with self._persistence._transaction(write=False) as connection:
             row = _require_attempt(connection, notebook_id, conversation_id, attempt_id)
             return _attempt(connection, row), _attempt_sources(connection, attempt_id)
+
+    def load_retrieval_selection(
+        self,
+        notebook_id: str,
+        conversation_id: str,
+        attempt_id: str,
+        *,
+        owner_instance_id: str,
+    ) -> tuple[QuestionAttempt, tuple[ReadyQuestionPdf, ...]]:
+        """Return the running attempt's immutable selection after current eligibility checks."""
+        _validate_conversation_ids(notebook_id, conversation_id)
+        validate_id(attempt_id)
+        _validate_attempt_owner(owner_instance_id)
+        with self._persistence._transaction(write=False) as connection:
+            row = _require_attempt(connection, notebook_id, conversation_id, attempt_id)
+            if row["status"] != "running":
+                raise QuestionNotRetrievable("question_not_running")
+            if row["owner_instance_id"] != owner_instance_id:
+                raise QuestionNotRetrievable("owner_mismatch")
+            selection = _attempt_sources(connection, attempt_id)
+            if not _versions_are_current(connection, row, selection):
+                raise QuestionNotRetrievable("source_changed")
+            if not saved_question_indexes_are_available(connection, selection):
+                raise QuestionNotRetrievable("saved_index_unavailable")
+            if not saved_question_indexes_have_search_rows(connection, selection):
+                raise QuestionNotRetrievable("saved_index_unavailable")
+            return _attempt(connection, row), selection
 
     def load_question_history(
         self, notebook_id: str, conversation_id: str, attempt_id: str
@@ -818,17 +851,9 @@ def _versions_are_current(
 ) -> bool:
     if len(saved) != attempt["selected_source_count"]:
         return False
-    selected = tuple(SelectedPdf(pdf.source_id, pdf.source_version_id) for pdf in saved)
-    try:
-        current = resolve_question_selection(connection, attempt["notebook_id"], selected)
-    except QuestionSelectionError:
-        return False
-    # Publishing a new index for the same PDF doesn't replace its evidence.
-    return all(
-        (old.import_id, old.extraction_version_id, old.review_generation)
-        == (new.import_id, new.extraction_version_id, new.review_generation)
-        for old, new in zip(saved, current, strict=True)
-    )
+    # Publishing a new index for the same PDF or switching the notebook model
+    # does not replace the evidence recorded for this attempt.
+    return saved_question_selection_is_current(connection, attempt["notebook_id"], saved)
 
 
 def _picker_ids(connection: sqlite3.Connection, conversation_id: str) -> tuple[str, ...]:

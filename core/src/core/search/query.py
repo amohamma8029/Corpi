@@ -6,6 +6,7 @@ import hashlib
 import json
 import sqlite3
 import threading
+import time
 from collections import defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
@@ -15,7 +16,7 @@ from typing import Any, Literal
 from core.persistence.errors import ConflictingWriteError
 from core.persistence.store import PersistenceStore
 from core.search.profiles import profiles
-from core.search.representation import encode_query, selected
+from core.search.representation import EncodedQuery, encode_query, selected
 from core.search.storage import SearchHit, SearchStorage
 from core.search.supervisor import EmbeddingFailure, EmbeddingSession, openblas_options
 
@@ -43,16 +44,94 @@ class QueryService:
         self._meaning_query = threading.BoundedSemaphore(1)
 
     @contextmanager
-    def meaning_query_slot(self) -> Iterator[None]:
+    def meaning_query_slot(
+        self,
+        *,
+        wait: bool = False,
+        should_stop: Callable[[], bool] = lambda: False,
+        timeout: float = 120,
+    ) -> Iterator[None]:
         """Share Meaning capacity with a caller that owns its own embedding session."""
-        if not self._meaning_query.acquire(blocking=False):
+        if wait:
+            deadline = time.monotonic() + timeout
+            while not self._meaning_query.acquire(timeout=0.05):
+                if should_stop():
+                    raise SearchFailure("search_busy", "The search was stopped.", 503)
+                if time.monotonic() >= deadline:
+                    raise SearchFailure(
+                        "search_busy",
+                        "Another meaning search is running. Please retry shortly.",
+                        503,
+                    )
+        elif not self._meaning_query.acquire(blocking=False):
             raise SearchFailure(
                 "search_busy", "Another meaning search is running. Please retry shortly.", 503
             )
         try:
+            if should_stop():
+                raise SearchFailure("search_busy", "The search was stopped.", 503)
             yield
         finally:
             self._meaning_query.release()
+
+    def encode_query_for_generation(
+        self,
+        *,
+        manifest_id: str,
+        representation: str,
+        query: str,
+        settings: dict[str, Any],
+        should_stop: Callable[[], bool] = lambda: False,
+        timeout_seconds: float = 120,
+    ) -> EncodedQuery:
+        """Encode a query with a saved generation's model and runtime settings."""
+        if not query.strip() or len(query) > 8192:
+            raise ValueError("invalid_search_query")
+        profile = next((p for p in profiles().values() if p.identity == manifest_id), None)
+        if profile is None:
+            raise SearchFailure("unsupported_model", "The saved question model is unavailable.")
+        with self.store.database.connect() as connection:
+            installed = connection.execute(
+                "SELECT state FROM model_installations WHERE manifest_id=?", (manifest_id,)
+            ).fetchone()
+        if installed is None or installed[0] != "installed":
+            raise SearchFailure(
+                "model_not_installed", "Download the notebook model in Local search first."
+            )
+        options = {}
+        try:
+            threads = openblas_options(settings).get("openblas_threads")
+        except ValueError:
+            raise SearchFailure(
+                "unsupported_search_settings", "The saved search settings are unsupported."
+            ) from None
+        if threads is not None:
+            options["openblas_threads"] = threads
+        try:
+            with self.meaning_query_slot(wait=True, should_stop=should_stop):
+                with self.session_factory(
+                    self.models_directory / profile.identity,
+                    profile,
+                    should_stop=should_stop,
+                    load_timeout=120,
+                    memory_limit=1024**3,
+                    memory_arena=bool(settings.get("cpu_memory_arena", False)),
+                    stop_spinning=(
+                        settings.get("idle_worker_policy") == "stop-spinning-after-run-v1"
+                    ),
+                    **options,
+                ) as session:
+                    return encode_query(session, query, representation, timeout=timeout_seconds)
+        except EmbeddingFailure as error:
+            if error.code in {"model_input_too_long", "invalid_embedding_input"}:
+                raise ValueError("invalid_search_query") from None
+            raise SearchFailure(
+                error.code, "The local search worker could not finish. Please retry.", 503
+            ) from None
+        except TimeoutError:
+            raise SearchFailure(
+                "embedding_timeout", "The local search worker reached its time limit.", 503
+            ) from None
 
     def _scope(
         self, notebook_id: str, connection: sqlite3.Connection | None = None
