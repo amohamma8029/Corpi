@@ -5,6 +5,10 @@ public fixture. This script copies that run's database to a disposable directory
 migrates the copy, and reports word-only, meaning-only, and fused retrieval against
 the fixed questions plus explicit multi-answer and absent-evidence cases. It never
 changes the saved benchmark database or index.
+
+The input run must be inactive: SQLite and its WAL are copied as separate files, so
+copying a database that is still receiving writes can produce an inconsistent
+snapshot.
 """
 
 from __future__ import annotations
@@ -121,7 +125,12 @@ def install_marker(store: PersistenceStore, profile_id: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--run-directory", type=Path, required=True)
+    parser.add_argument(
+        "--run-directory",
+        type=Path,
+        required=True,
+        help="Completed M1.6 run directory; it must be inactive while copied.",
+    )
     parser.add_argument("--models-directory", type=Path, required=True)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
