@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
+import anyio
 import pytest
 from pdf_fixtures import native_text_pdf
 from test_import_expiry import VECTOR, publish_import
@@ -27,7 +28,10 @@ from core.questions.retrieval import (
     QuestionRetrieval,
     RetrievalRepresentation,
     RetrievalSettings,
+    _retrieval_limiter,
     _retrieval_slots,
+    _retrieval_waiters,
+    _run_retrieval,
     fuse_question_hits,
 )
 from core.questions.selection import ReadyQuestionPdf, SelectedPdf
@@ -853,6 +857,234 @@ def test_stopped_waiting_search_never_starts_after_capacity_returns(store, origi
         await asyncio.sleep(0.2)
         with lock:
             assert calls == 1
+
+    asyncio.run(scenario())
+
+
+def test_cancelled_waiting_retry_does_not_start_meaning_session(store, original):
+    questions, conversation, attempt, selected, owner = start_question(store, original)
+    profile = next(p for p in profiles().values() if p.identity == selected.manifest_id)
+    with store._transaction() as connection:
+        connection.execute(
+            "INSERT INTO model_installations(manifest_id,profile_id,state,updated_at)"
+            " VALUES(?,?,'installed',?) ON CONFLICT(manifest_id) DO UPDATE SET state='installed'",
+            (profile.identity, profile.id, utc_timestamp()),
+        )
+    encoder_started = threading.Event()
+    encoder_release = threading.Event()
+    lock = threading.Lock()
+    calls = 0
+
+    class BlockingSession:
+        def __init__(self, path, selected_profile, **options):
+            self.profile = selected_profile
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def embed(self, texts, *, query=False, timeout=120):
+            nonlocal calls
+            with lock:
+                calls += 1
+                call = calls
+            if call == 1:
+                encoder_started.set()
+                assert encoder_release.wait(5)
+            return [VECTOR]
+
+    service = QuestionRetrieval(
+        questions,
+        QueryService(
+            store,
+            store.database.config.data_dir / "unused-models",
+            session_factory=BlockingSession,
+        ),
+    )
+
+    def start_retry_attempt():
+        retry_owner = f"core-{new_id()}"
+        retry = questions.submit_question(
+            conversation.notebook_id,
+            conversation.id,
+            submission_id=new_id(),
+            owner_instance_id=retry_owner,
+            text="Try the question again",
+            picker_revision=conversation.picker_revision,
+            selected=(SelectedPdf(selected.source_id, selected.source_version_id),),
+        ).attempt
+        assert questions.begin_attempt(
+            conversation.notebook_id,
+            conversation.id,
+            retry.id,
+            owner_instance_id=retry_owner,
+        )
+        return retry, retry_owner
+
+    async def scenario():
+        task = asyncio.create_task(
+            service.retrieve(
+                conversation.notebook_id,
+                conversation.id,
+                attempt.id,
+                owner_instance_id=owner,
+                query="rainfall",
+            )
+        )
+        assert await asyncio.to_thread(encoder_started.wait, 2)
+        questions.stop_attempt(conversation.notebook_id, conversation.id, attempt.id)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 1)
+        retry, retry_owner = start_retry_attempt()
+        retry_task = asyncio.create_task(
+            service.retrieve(
+                conversation.notebook_id,
+                conversation.id,
+                retry.id,
+                owner_instance_id=retry_owner,
+                query="rainfall",
+            )
+        )
+        await asyncio.sleep(0.2)
+        questions.stop_attempt(conversation.notebook_id, conversation.id, retry.id)
+        retry_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(retry_task, 1)
+        encoder_release.set()
+        await asyncio.sleep(0.2)
+        with lock:
+            assert calls == 1
+
+    asyncio.run(scenario())
+
+
+def test_repeated_cancellation_bounds_waiting_retrieval_workers():
+    async def scenario():
+        slots = threading.BoundedSemaphore(2)
+        slots.acquire()
+        slots.acquire()
+        _retrieval_slots.set(slots)
+        _retrieval_waiters.set(threading.BoundedSemaphore(4))
+        _retrieval_limiter.set(anyio.CapacityLimiter(8))
+        cancelled = [asyncio.create_task(_run_retrieval(lambda: None)) for _ in range(2)]
+        await asyncio.sleep(0.2)
+        for task in cancelled:
+            task.cancel()
+        rest = [asyncio.create_task(_run_retrieval(lambda: None)) for _ in range(5)]
+        await asyncio.sleep(0.2)
+        busy = []
+        for task in rest:
+            if not task.done():
+                continue
+            error = task.exception()
+            if isinstance(error, SearchFailure) and error.code == "search_busy":
+                busy.append(task)
+        assert len(busy) == 3
+        slots.release()
+        slots.release()
+        results = await asyncio.gather(*cancelled, *rest, return_exceptions=True)
+        assert sum(result is None for result in results) == 2
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("phase", [1, 2])
+def test_stop_is_not_blocked_by_selection_validation(store, original, monkeypatch, phase):
+    questions, conversation, attempt, _, owner = start_question(store, original)
+    service = QuestionRetrieval(questions, FakeQueries(store))
+    original_load = questions.load_retrieval_selection
+    blocked = threading.Event()
+    release = threading.Event()
+    calls = 0
+    lock = threading.Lock()
+
+    def wrapped(*args, **kwargs):
+        nonlocal calls
+        with lock:
+            calls += 1
+            call = calls
+        if call == phase:
+            blocked.set()
+            assert release.wait(5)
+        return original_load(*args, **kwargs)
+
+    monkeypatch.setattr(questions, "load_retrieval_selection", wrapped)
+
+    async def scenario():
+        task = asyncio.create_task(
+            service.retrieve(
+                conversation.notebook_id,
+                conversation.id,
+                attempt.id,
+                owner_instance_id=owner,
+                query="rainfall",
+            )
+        )
+        try:
+            assert await asyncio.to_thread(blocked.wait, 2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 1)
+        finally:
+            release.set()
+
+    asyncio.run(scenario())
+
+
+def test_meaning_starts_before_slow_word_groups(store):
+    words_started = threading.Event()
+    words_release = threading.Event()
+    meaning_started = threading.Event()
+
+    class SlowWords:
+        def search_frozen_question(
+            self,
+            notebook_id,
+            attempt_id,
+            owner_instance_id,
+            index_ids,
+            *,
+            query,
+            representation=None,
+            limit=50,
+        ):
+            if isinstance(query, str):
+                words_started.set()
+                words_release.wait(timeout=5)
+            else:
+                meaning_started.set()
+            return ()
+
+    service = QuestionRetrieval(
+        ConversationStore(store),
+        FakeQueries(store),
+        storage=cast(Any, SlowWords()),
+    )
+    groups = (
+        GenerationGroup("manifest-1", CANONICAL, {}, ("index-1",)),
+        GenerationGroup("manifest-1", CANONICAL, {}, ("index-2",)),
+    )
+
+    async def scenario():
+        task = asyncio.create_task(
+            service._search_both(
+                notebook_id="notebook-1",
+                attempt_id="attempt-1",
+                owner_instance_id="owner-1",
+                groups=groups,
+                query="rainfall",
+                stop_event=threading.Event(),
+            )
+        )
+        try:
+            assert await asyncio.to_thread(words_started.wait, 2)
+            assert await asyncio.to_thread(meaning_started.wait, 1)
+        finally:
+            words_release.set()
+        await asyncio.wait_for(task, 2)
 
     asyncio.run(scenario())
 

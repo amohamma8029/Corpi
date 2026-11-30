@@ -19,6 +19,7 @@ from core.questions.conversations import (
     QuestionNotRetrievable,
     ReadyQuestionPdf,
 )
+from core.search.query import SearchFailure
 from core.search.representation import EncodedQuery, selected, settings_for
 from core.search.storage import SearchHit, SearchStorage
 from core.search.supervisor import openblas_options
@@ -33,6 +34,9 @@ _retrieval_limiter = RunVar[anyio.CapacityLimiter | None](
 )
 _retrieval_slots = RunVar[threading.BoundedSemaphore | None](
     "question_retrieval_slots", default=None
+)
+_retrieval_waiters = RunVar[threading.BoundedSemaphore | None](
+    "question_retrieval_waiters", default=None
 )
 
 
@@ -52,14 +56,30 @@ async def _run_retrieval[Result](
     if limiter is None:
         limiter = anyio.CapacityLimiter(2)
         _retrieval_limiter.set(limiter)
+    waiters = _retrieval_waiters.get()
+    if waiters is None:
+        waiters = threading.BoundedSemaphore(4)
+        _retrieval_waiters.set(waiters)
 
     def run_limited() -> Result:
         # Hold the slot in the worker itself. Cancelling the async task must not
-        # release capacity while the abandoned search is still running.
-        with slots:
-            if should_stop():
-                raise _RetrievalStopped
-            return operation()
+        # release capacity while the abandoned search is still running. Bound the
+        # workers waiting for a slot so repeated Stop/retry cannot accumulate them.
+        if not waiters.acquire(blocking=False):
+            raise SearchFailure(
+                "search_busy", "Too many retrieval searches are queued. Please retry.", 503
+            )
+        waiting = True
+        try:
+            with slots:
+                waiters.release()
+                waiting = False
+                if should_stop():
+                    raise _RetrievalStopped
+                return operation()
+        finally:
+            if waiting:
+                waiters.release()
 
     return await anyio.to_thread.run_sync(run_limited, limiter=limiter, abandon_on_cancel=True)
 
@@ -182,11 +202,14 @@ class QuestionRetrieval:
         """Return fused candidates for one running attempt, or no result if invalidated."""
         if not query.strip() or len(query) > 8192:
             raise ValueError("invalid_search_query")
-        attempt, selection = self.questions.load_retrieval_selection(
-            notebook_id,
-            conversation_id,
-            attempt_id,
-            owner_instance_id=owner_instance_id,
+        attempt, selection = await anyio.to_thread.run_sync(
+            lambda: self.questions.load_retrieval_selection(
+                notebook_id,
+                conversation_id,
+                attempt_id,
+                owner_instance_id=owner_instance_id,
+            ),
+            abandon_on_cancel=True,
         )
         manifest_id, groups = self._generation_metadata(selection)
         stop_event = threading.Event()
@@ -203,11 +226,14 @@ class QuestionRetrieval:
             stop_event.set()
             raise
         candidates = fuse_question_hits(keyword_hits, meaning_hits)
-        current, current_selection = self.questions.load_retrieval_selection(
-            notebook_id,
-            conversation_id,
-            attempt_id,
-            owner_instance_id=owner_instance_id,
+        current, current_selection = await anyio.to_thread.run_sync(
+            lambda: self.questions.load_retrieval_selection(
+                notebook_id,
+                conversation_id,
+                attempt_id,
+                owner_instance_id=owner_instance_id,
+            ),
+            abandon_on_cancel=True,
         )
         same_selection = _selection_identity(current_selection) == _selection_identity(selection)
         if current.id != attempt.id or not same_selection:
@@ -343,9 +369,9 @@ class QuestionRetrieval:
 
         try:
             async with anyio.create_task_group() as group:
+                group.start_soon(run_meanings)
                 for generation in groups:
                     group.start_soon(run_keyword, generation)
-                group.start_soon(run_meanings)
         except ExceptionGroup:
             for name in ("words", "meaning"):
                 if name in failures:
