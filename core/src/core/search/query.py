@@ -6,6 +6,7 @@ import hashlib
 import json
 import sqlite3
 import threading
+import time
 from collections import defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
@@ -43,9 +44,26 @@ class QueryService:
         self._meaning_query = threading.BoundedSemaphore(1)
 
     @contextmanager
-    def meaning_query_slot(self) -> Iterator[None]:
+    def meaning_query_slot(
+        self,
+        *,
+        wait: bool = False,
+        should_stop: Callable[[], bool] = lambda: False,
+        timeout: float = 120,
+    ) -> Iterator[None]:
         """Share Meaning capacity with a caller that owns its own embedding session."""
-        if not self._meaning_query.acquire(blocking=False):
+        if wait:
+            deadline = time.monotonic() + timeout
+            while not self._meaning_query.acquire(timeout=0.05):
+                if should_stop():
+                    raise SearchFailure("search_busy", "The search was stopped.", 503)
+                if time.monotonic() >= deadline:
+                    raise SearchFailure(
+                        "search_busy",
+                        "Another meaning search is running. Please retry shortly.",
+                        503,
+                    )
+        elif not self._meaning_query.acquire(blocking=False):
             raise SearchFailure(
                 "search_busy", "Another meaning search is running. Please retry shortly.", 503
             )
@@ -88,7 +106,7 @@ class QueryService:
         if threads is not None:
             options["openblas_threads"] = threads
         try:
-            with self.meaning_query_slot():
+            with self.meaning_query_slot(wait=True, should_stop=should_stop):
                 with self.session_factory(
                     self.models_directory / profile.identity,
                     profile,

@@ -36,7 +36,13 @@ _retrieval_slots = RunVar[threading.BoundedSemaphore | None](
 )
 
 
-async def _run_retrieval[Result](operation: Callable[[], Result]) -> Result:
+class _RetrievalStopped(Exception):
+    pass
+
+
+async def _run_retrieval[Result](
+    operation: Callable[[], Result], *, should_stop: Callable[[], bool] = lambda: False
+) -> Result:
     """Use a small limiter separate from ordinary thread-pool work."""
     slots = _retrieval_slots.get()
     if slots is None:
@@ -51,6 +57,8 @@ async def _run_retrieval[Result](operation: Callable[[], Result]) -> Result:
         # Hold the slot in the worker itself. Cancelling the async task must not
         # release capacity while the abandoned search is still running.
         with slots:
+            if should_stop():
+                raise _RetrievalStopped
             return operation()
 
     return await anyio.to_thread.run_sync(run_limited, limiter=limiter, abandon_on_cancel=True)
@@ -294,7 +302,8 @@ class QuestionRetrieval:
                         query=query,
                         representation=group.representation,
                         limit=DEFAULT_METHOD_LIMIT,
-                    )
+                    ),
+                    should_stop=stop_event.is_set,
                 )
                 keyword_hits.extend(hits)
             except Exception as error:
@@ -320,7 +329,7 @@ class QuestionRetrieval:
                 )
 
             try:
-                hits = await _run_retrieval(search)
+                hits = await _run_retrieval(search, should_stop=stop_event.is_set)
                 meaning_hits.extend(hits)
             except Exception as error:
                 failures.setdefault("meaning", error)

@@ -720,6 +720,143 @@ def test_cancelled_retrieval_holds_slots_until_workers_exit(store, original, mon
     asyncio.run(scenario())
 
 
+def test_immediate_retry_waits_for_stopped_meaning_worker(store, original):
+    questions, conversation, attempt, selected, owner = start_question(store, original)
+    profile = next(p for p in profiles().values() if p.identity == selected.manifest_id)
+    with store._transaction() as connection:
+        connection.execute(
+            "INSERT INTO model_installations(manifest_id,profile_id,state,updated_at)"
+            " VALUES(?,?,'installed',?) ON CONFLICT(manifest_id) DO UPDATE SET state='installed'",
+            (profile.identity, profile.id, utc_timestamp()),
+        )
+    encoder_started = threading.Event()
+    encoder_release = threading.Event()
+    lock = threading.Lock()
+    calls = 0
+
+    class BlockingSession:
+        def __init__(self, path, selected_profile, **options):
+            self.profile = selected_profile
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def embed(self, texts, *, query=False, timeout=120):
+            nonlocal calls
+            with lock:
+                calls += 1
+                call = calls
+            if call == 1:
+                encoder_started.set()
+                assert encoder_release.wait(5)
+            return [VECTOR]
+
+    service = QuestionRetrieval(
+        questions,
+        QueryService(
+            store,
+            store.database.config.data_dir / "unused-models",
+            session_factory=BlockingSession,
+        ),
+    )
+
+    def start_retry_attempt():
+        retry_owner = f"core-{new_id()}"
+        retry = questions.submit_question(
+            conversation.notebook_id,
+            conversation.id,
+            submission_id=new_id(),
+            owner_instance_id=retry_owner,
+            text="Try the question again",
+            picker_revision=conversation.picker_revision,
+            selected=(SelectedPdf(selected.source_id, selected.source_version_id),),
+        ).attempt
+        assert questions.begin_attempt(
+            conversation.notebook_id,
+            conversation.id,
+            retry.id,
+            owner_instance_id=retry_owner,
+        )
+        return retry, retry_owner
+
+    async def scenario():
+        task = asyncio.create_task(
+            service.retrieve(
+                conversation.notebook_id,
+                conversation.id,
+                attempt.id,
+                owner_instance_id=owner,
+                query="rainfall",
+            )
+        )
+        assert await asyncio.to_thread(encoder_started.wait, 2)
+        questions.stop_attempt(conversation.notebook_id, conversation.id, attempt.id)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 1)
+        retry, retry_owner = start_retry_attempt()
+        retry_task = asyncio.create_task(
+            service.retrieve(
+                conversation.notebook_id,
+                conversation.id,
+                retry.id,
+                owner_instance_id=retry_owner,
+                query="rainfall",
+            )
+        )
+        await asyncio.sleep(0.2)
+        assert not retry_task.done()
+        encoder_release.set()
+        result = await asyncio.wait_for(retry_task, 5)
+        assert result.candidates
+
+    asyncio.run(scenario())
+
+
+def test_stopped_waiting_search_never_starts_after_capacity_returns(store, original, monkeypatch):
+    questions, conversation, attempt, _, owner = start_question(store, original)
+    service = QuestionRetrieval(questions, FakeQueries(store))
+    started = threading.Event()
+    release = threading.Event()
+    lock = threading.Lock()
+    calls = 0
+
+    def blocking_search(*args, **kwargs):
+        nonlocal calls
+        with lock:
+            calls += 1
+        started.set()
+        release.wait(timeout=5)
+        return ()
+
+    monkeypatch.setattr(service.storage, "search_frozen_question", blocking_search)
+
+    async def scenario():
+        _retrieval_slots.set(threading.BoundedSemaphore(1))
+        task = asyncio.create_task(
+            service.retrieve(
+                conversation.notebook_id,
+                conversation.id,
+                attempt.id,
+                owner_instance_id=owner,
+                query="rainfall",
+            )
+        )
+        assert await asyncio.to_thread(started.wait, 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 1)
+        release.set()
+        await asyncio.sleep(0.2)
+        with lock:
+            assert calls == 1
+
+    asyncio.run(scenario())
+
+
 def test_generation_metadata_groups_indexes_with_different_runtime_settings(store):
     _, source_a, version_a, index_a, _, _ = seed(store, "rainfall", [1.0] + [0.0] * 383)
     _, source_b, version_b, index_b, _, _ = seed(
