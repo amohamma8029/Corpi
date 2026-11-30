@@ -384,6 +384,21 @@ def test_retrieval_reports_source_changed(store, original):
     assert source_changed.value.reason_code == "source_changed"
 
 
+def test_retrieval_rejects_removed_readiness(store, original):
+    questions, conversation, attempt, selected, owner = start_question(store, original)
+    service = QuestionRetrieval(questions, FakeQueries(store))
+
+    with store._transaction() as connection:
+        connection.execute(
+            "DELETE FROM source_readiness_indexes WHERE source_id=?",
+            (selected.source_id,),
+        )
+        connection.execute("DELETE FROM source_readiness WHERE source_id=?", (selected.source_id,))
+    with pytest.raises(QuestionNotRetrievable) as source_changed:
+        retrieve(service, conversation.notebook_id, conversation.id, attempt.id, owner)
+    assert source_changed.value.reason_code == "source_changed"
+
+
 def test_retrieval_reports_saved_index_unavailable(store, original):
     questions, conversation, attempt, selected, owner = start_question(store, original)
     service = QuestionRetrieval(questions, FakeQueries(store))
