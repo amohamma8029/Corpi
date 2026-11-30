@@ -89,7 +89,12 @@ def saved_question_selection_is_current(
     notebook_id: str,
     selection: Sequence[ReadyQuestionPdf],
 ) -> bool:
-    """Check the recorded source/import/review identity without the active model."""
+    """Check the saved source/import/review and published readiness without the active model.
+
+    A retry can move the current PDF to pending or failed while its published
+    readiness and index remain valid, so the current PDF state is deliberately
+    not part of this check.
+    """
     for pdf in selection:
         row = connection.execute(
             """SELECT 1 FROM sources s
@@ -102,7 +107,6 @@ def saved_question_selection_is_current(
                JOIN extraction_outcomes o ON o.extraction_version_id=?
                LEFT JOIN extraction_reviews r ON r.extraction_version_id=?
                WHERE s.id=? AND s.notebook_id=? AND pdf.source_version_id=?
-                 AND pdf.state='ready'
                  AND (o.outcome='complete' OR (o.outcome='partial' AND r.state='confirmed'))
                  AND ((? IS NULL AND r.generation IS NULL) OR r.generation=?)
                  AND ?=(SELECT e.id FROM extraction_versions e

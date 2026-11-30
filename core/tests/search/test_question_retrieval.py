@@ -3,6 +3,7 @@
 import asyncio
 import json
 import threading
+import time
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
@@ -24,7 +25,9 @@ from core.questions.conversations import ConversationStore, QuestionNotRetrievab
 from core.questions.retrieval import (
     GenerationGroup,
     QuestionRetrieval,
+    RetrievalRepresentation,
     RetrievalSettings,
+    _retrieval_slots,
     fuse_question_hits,
 )
 from core.questions.selection import ReadyQuestionPdf, SelectedPdf
@@ -86,6 +89,32 @@ def start_question(store, original):
     assert questions.begin_attempt(notebook, conversation.id, attempt.id, owner_instance_id=owner)
     saved = questions.load_attempt(notebook, conversation.id, attempt.id)[1][0]
     return questions, conversation, attempt, saved, owner
+
+
+def start_question_with_sources(store, notebook_id, title="Retrieval conversation"):
+    questions = ConversationStore(store)
+    ready = questions.ready_question_pdfs(notebook_id)
+    conversation = questions.create_conversation(notebook_id, title)
+    conversation = questions.update_picker(
+        notebook_id,
+        conversation.id,
+        expected_revision=conversation.picker_revision,
+        source_ids=[pdf.source_id for pdf in ready],
+    )
+    owner = f"core-{new_id()}"
+    attempt = questions.submit_question(
+        notebook_id,
+        conversation.id,
+        submission_id=new_id(),
+        owner_instance_id=owner,
+        text="Which sources answer the evaluation question?",
+        picker_revision=conversation.picker_revision,
+        selected=ready,
+    ).attempt
+    assert questions.begin_attempt(
+        notebook_id, conversation.id, attempt.id, owner_instance_id=owner
+    )
+    return questions, conversation, attempt, ready, owner
 
 
 def retrieve(service, notebook, conversation_id, attempt_id, owner, query="rainfall"):
@@ -152,6 +181,22 @@ def test_fusion_keeps_the_same_chunk_id_from_different_source_versions():
     }
 
 
+def test_fusion_caps_each_method_at_fifty_before_fusion():
+    shared = hit(source_version_id="version-1", chunk_id="shared", text="shared")
+    keyword = tuple(
+        hit(source_version_id="version-1", chunk_id=f"keyword-{index}", text=f"keyword-{index}")
+        for index in range(50)
+    ) + (shared,)
+    meaning = tuple(
+        hit(source_version_id="version-1", chunk_id=f"meaning-{index}", text=f"meaning-{index}")
+        for index in range(50)
+    ) + (shared,)
+
+    candidates = fuse_question_hits(keyword, meaning)
+
+    assert all(candidate.chunk_id != "shared" for candidate in candidates)
+
+
 def test_fusion_returns_at_most_ten_candidates():
     hits = tuple(
         hit(source_version_id="version-1", chunk_id=f"chunk-{index}", text=f"text-{index}")
@@ -189,11 +234,13 @@ def test_retrieval_uses_only_the_recorded_selection_and_returns_settings(store, 
     assert result.settings.source_ids == (selected.source_id,)
     assert result.settings.source_version_ids == (selected.source_version_id,)
     assert result.settings.index_version_ids == expected[0].index_version_ids
-    assert result.settings.representation == CANONICAL
-    assert result.settings.search_unicode_version == settings_for(CANONICAL).get(
+    assert len(result.settings.representations) == 1
+    representation = result.settings.representations[0]
+    assert representation.representation == CANONICAL
+    assert representation.search_unicode_version == settings_for(CANONICAL).get(
         "search_unicode_version"
     )
-    assert result.settings.search_rule_sha256 == settings_for(CANONICAL).get("search_rule_sha256")
+    assert representation.search_rule_sha256 == settings_for(CANONICAL).get("search_rule_sha256")
     assert result.settings.keyword_limit == 50
     assert result.settings.meaning_limit == 50
     assert result.settings.rrf_k == 60
@@ -201,6 +248,39 @@ def test_retrieval_uses_only_the_recorded_selection_and_returns_settings(store, 
     assert result.settings.result_limit == 10
     assert result.settings.policy_version == 1
     assert len(queries.calls) == 1
+
+
+def test_retrieval_returns_both_sides_of_conflicting_sources(store):
+    notebook, source_a, version_a, _, _, _ = seed(
+        store, "The maximum payload is ten megabytes.", [1.0] + [0.0] * 383
+    )
+    _, source_b, version_b, _, _, _ = seed(
+        store,
+        "The maximum payload is twenty megabytes.",
+        [0.0, 1.0] + [0.0] * 382,
+        notebook_id=notebook,
+    )
+    attach_ready_import(store, source_a, version_a)
+    attach_ready_import(store, source_b, version_b)
+    questions, conversation, attempt, ready, owner = start_question_with_sources(
+        store, notebook, "Conflicting evidence"
+    )
+
+    assert {pdf.source_id for pdf in ready} == {source_a, source_b}
+    service = QuestionRetrieval(questions, FakeQueries(store))
+    result = retrieve(
+        service,
+        notebook,
+        conversation.id,
+        attempt.id,
+        owner,
+        query="maximum payload",
+    )
+
+    by_source = {candidate.source_version_id: candidate.text for candidate in result.candidates}
+    assert version_a in by_source and version_b in by_source
+    assert "ten" in by_source[version_a]
+    assert "twenty" in by_source[version_b]
 
 
 def test_retrieval_excludes_unselected_trashed_and_other_notebook_decoys(store, original):
@@ -306,7 +386,7 @@ def test_retrieval_uses_the_saved_language_representation(store, text, query, re
     result = retrieve(service, notebook, conversation.id, attempt.id, owner, query=query)
 
     assert {candidate.source_id for candidate in result.candidates} == {source}
-    assert result.settings.representation == representation
+    assert result.settings.representations[0].representation == representation
     assert any(candidate.keyword_rank is not None for candidate in result.candidates)
     assert any(
         expected_passage in {mapping.passage_id for mapping in candidate.mappings}
@@ -399,6 +479,21 @@ def test_retrieval_rejects_removed_readiness(store, original):
     with pytest.raises(QuestionNotRetrievable) as source_changed:
         retrieve(service, conversation.notebook_id, conversation.id, attempt.id, owner)
     assert source_changed.value.reason_code == "source_changed"
+
+
+@pytest.mark.parametrize("outcome", ["pending", "failed"])
+def test_retrieval_keeps_published_index_when_current_pdf_is_retried(store, original, outcome):
+    questions, conversation, attempt, _, owner = start_question(store, original)
+    pdf = original[2]
+    retry = store.retry_pdf_import_processing(pdf.item.id)
+    if outcome == "failed":
+        store.finish_job(retry, "failed", "controlled failure before extraction")
+    assert store.load_pdf_import(pdf.item.id).state == outcome
+    service = QuestionRetrieval(questions, FakeQueries(store))
+
+    result = retrieve(service, conversation.notebook_id, conversation.id, attempt.id, owner)
+
+    assert result.candidates
 
 
 def test_retrieval_reports_saved_index_unavailable(store, original):
@@ -573,6 +668,58 @@ def test_cancelling_retrieval_does_not_wait_for_blocked_searches(store, original
     asyncio.run(scenario())
 
 
+def test_cancelled_retrieval_holds_slots_until_workers_exit(store, original, monkeypatch):
+    questions, conversation, attempt, _, owner = start_question(store, original)
+    service = QuestionRetrieval(questions, FakeQueries(store))
+    started = threading.Event()
+    release = threading.Event()
+    lock = threading.Lock()
+    calls = 0
+
+    def blocking_search(*args, **kwargs):
+        nonlocal calls
+        with lock:
+            calls += 1
+        started.set()
+        release.wait(timeout=5)
+        return ()
+
+    monkeypatch.setattr(service.storage, "search_frozen_question", blocking_search)
+
+    async def scenario():
+        _retrieval_slots.set(threading.BoundedSemaphore(1))
+        task = asyncio.create_task(
+            service.retrieve(
+                conversation.notebook_id,
+                conversation.id,
+                attempt.id,
+                owner_instance_id=owner,
+                query="rainfall",
+            )
+        )
+        assert await asyncio.to_thread(started.wait, 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 1)
+        retry = asyncio.create_task(
+            service.retrieve(
+                conversation.notebook_id,
+                conversation.id,
+                attempt.id,
+                owner_instance_id=owner,
+                query="rainfall",
+            )
+        )
+        await asyncio.sleep(0.2)
+        with lock:
+            assert calls == 1
+        release.set()
+        result = await asyncio.wait_for(retry, 2)
+        assert result.candidates == ()
+
+    asyncio.run(scenario())
+
+
 def test_generation_metadata_groups_indexes_with_different_runtime_settings(store):
     _, source_a, version_a, index_a, _, _ = seed(store, "rainfall", [1.0] + [0.0] * 383)
     _, source_b, version_b, index_b, _, _ = seed(
@@ -588,15 +735,38 @@ def test_generation_metadata_groups_indexes_with_different_runtime_settings(stor
     )
     service = QuestionRetrieval(ConversationStore(store), FakeQueries(store))
 
-    returned_manifest, representation, groups = service._generation_metadata(selection)
+    returned_manifest, groups = service._generation_metadata(selection)
 
     assert returned_manifest == manifest
-    assert representation == CANONICAL
+    assert all(group.representation == CANONICAL for group in groups)
     assert len(groups) == 2
     assert {group.index_ids for group in groups} == {(index_a,), (index_b,)}
 
 
-def test_search_groups_saved_indexes_by_runtime_settings(store):
+def test_generation_metadata_allows_mixed_saved_representations(store):
+    notebook, source_a, version_a, index_a, _, _ = seed(store, "rainfall", [1.0] + [0.0] * 383)
+    _, source_b, version_b, index_b, _, _ = seed(
+        store,
+        "rainfall",
+        [1.0] + [0.0] * 383,
+        notebook_id=notebook,
+        representation=ARABIC,
+    )
+    manifest = profiles()["bge-small-en"].identity
+    selection = (
+        ReadyQuestionPdf(source_a, version_a, "import-a", "extract-a", None, manifest, (index_a,)),
+        ReadyQuestionPdf(source_b, version_b, "import-b", "extract-b", None, manifest, (index_b,)),
+    )
+    service = QuestionRetrieval(ConversationStore(store), FakeQueries(store))
+
+    returned_manifest, groups = service._generation_metadata(selection)
+
+    assert returned_manifest == manifest
+    assert {group.representation for group in groups} == {CANONICAL, ARABIC}
+    assert {group.index_ids for group in groups} == {(index_a,), (index_b,)}
+
+
+def test_search_groups_saved_indexes_by_runtime_and_representation(store):
     class RecordingStorage:
         def __init__(self):
             self.calls = []
@@ -615,12 +785,44 @@ def test_search_groups_saved_indexes_by_runtime_settings(store):
             self.calls.append((index_ids, representation, query))
             return ()
 
-    queries = FakeQueries(store)
+    class SerialQueries:
+        def __init__(self):
+            self.calls = []
+            self.active = 0
+            self.max_active = 0
+
+        def encode_query_for_generation(
+            self,
+            *,
+            manifest_id,
+            representation,
+            query,
+            settings,
+            should_stop=lambda: False,
+            timeout_seconds=120,
+        ):
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+            try:
+                time.sleep(0.02)
+                self.calls.append((manifest_id, representation, settings))
+                return EncodedQuery(
+                    VECTOR,
+                    manifest_id,
+                    representation,
+                    settings_for(representation).get("search_rule_sha256"),
+                )
+            finally:
+                self.active -= 1
+
+    queries = SerialQueries()
     storage = RecordingStorage()
-    service = QuestionRetrieval(ConversationStore(store), queries, storage=cast(Any, storage))
+    service = QuestionRetrieval(
+        ConversationStore(store), cast(Any, queries), storage=cast(Any, storage)
+    )
     groups = (
         GenerationGroup("manifest-1", CANONICAL, {"cpu_memory_arena": False}, ("index-1",)),
-        GenerationGroup("manifest-1", CANONICAL, {"cpu_memory_arena": True}, ("index-2",)),
+        GenerationGroup("manifest-1", ARABIC, {"cpu_memory_arena": True}, ("index-2",)),
     )
     asyncio.run(
         service._search_both(
@@ -636,7 +838,8 @@ def test_search_groups_saved_indexes_by_runtime_settings(store):
     assert len(storage.calls) == 4
     assert {call[0] for call in storage.calls} == {("index-1",), ("index-2",)}
     assert len(queries.calls) == 2
-    assert {call[3]["cpu_memory_arena"] for call in queries.calls} == {False, True}
+    assert {call[1] for call in queries.calls} == {CANONICAL, ARABIC}
+    assert queries.max_active == 1
 
 
 def test_word_and_meaning_search_start_concurrently(store, original, monkeypatch):
@@ -697,6 +900,11 @@ def test_retrieval_uses_the_saved_generation_after_a_model_switch(store, origina
 
 def test_settings_payload_is_stable_and_complete():
     rules = settings_for(CANONICAL)
+    representation = RetrievalRepresentation(
+        CANONICAL,
+        rules.get("search_unicode_version"),
+        rules.get("search_rule_sha256"),
+    )
     settings = RetrievalSettings(
         policy_version=1,
         keyword_limit=50,
@@ -705,9 +913,7 @@ def test_settings_payload_is_stable_and_complete():
         keyword_weight=0.5,
         meaning_weight=0.5,
         result_limit=10,
-        representation=CANONICAL,
-        search_unicode_version=rules.get("search_unicode_version"),
-        search_rule_sha256=rules.get("search_rule_sha256"),
+        representations=(representation,),
         manifest_id="manifest-1",
         source_ids=("source-1",),
         source_version_ids=("version-1",),
@@ -716,6 +922,13 @@ def test_settings_payload_is_stable_and_complete():
     payload = settings.payload()
     assert payload["keyword_weight"] == payload["meaning_weight"] == 0.5
     assert payload["source_ids"] == ["source-1"]
+    assert payload["representations"] == [
+        {
+            "representation": CANONICAL,
+            "search_unicode_version": rules.get("search_unicode_version"),
+            "search_rule_sha256": rules.get("search_rule_sha256"),
+        }
+    ]
     assert json.loads(settings.to_json()) == payload
     assert set(payload) == {
         "policy_version",
@@ -725,9 +938,7 @@ def test_settings_payload_is_stable_and_complete():
         "keyword_weight",
         "meaning_weight",
         "result_limit",
-        "representation",
-        "search_unicode_version",
-        "search_rule_sha256",
+        "representations",
         "manifest_id",
         "source_ids",
         "source_version_ids",
