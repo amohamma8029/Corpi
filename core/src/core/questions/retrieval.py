@@ -21,6 +21,7 @@ from core.questions.conversations import (
 )
 from core.search.representation import EncodedQuery, selected, settings_for
 from core.search.storage import SearchHit, SearchStorage
+from core.search.supervisor import openblas_options
 
 POLICY_VERSION = 1
 DEFAULT_METHOD_LIMIT = 50
@@ -100,6 +101,14 @@ class RetrievalResult:
     candidates: tuple[RetrievalCandidate, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class GenerationGroup:
+    manifest_id: str
+    representation: str
+    settings: dict[str, Any]
+    index_ids: tuple[str, ...]
+
+
 class QueryBackend(Protocol):
     store: PersistenceStore
 
@@ -147,19 +156,15 @@ class QuestionRetrieval:
             attempt_id,
             owner_instance_id=owner_instance_id,
         )
-        manifest_id, representation, generation_settings = self._generation_metadata(selection)
-        index_ids = tuple(index_id for pdf in selection for index_id in pdf.index_version_ids)
+        manifest_id, representation, groups = self._generation_metadata(selection)
         stop_event = threading.Event()
         try:
             keyword_hits, meaning_hits = await self._search_both(
                 notebook_id=notebook_id,
                 attempt_id=attempt.id,
                 owner_instance_id=owner_instance_id,
-                index_ids=index_ids,
-                representation=representation,
+                groups=groups,
                 query=query,
-                manifest_id=manifest_id,
-                generation_settings=generation_settings,
                 stop_event=stop_event,
             )
         except BaseException:
@@ -186,7 +191,7 @@ class QuestionRetrieval:
 
     def _generation_metadata(
         self, selection: tuple[ReadyQuestionPdf, ...]
-    ) -> tuple[str, str, dict[str, Any]]:
+    ) -> tuple[str, str, tuple[GenerationGroup, ...]]:
         if not selection:
             raise QuestionNotRetrievable("no_sources")
         manifests = {pdf.manifest_id for pdf in selection}
@@ -206,7 +211,7 @@ class QuestionRetrieval:
             raise QuestionNotRetrievable("saved_index_unavailable")
         manifest_id = next(iter(manifests))
         representations: set[str] = set()
-        settings: dict[str, Any] | None = None
+        grouped: dict[tuple[bool, bool, int | None], tuple[dict[str, Any], list[str]]] = {}
         for row in rows:
             if row["manifest_id"] != manifest_id:
                 raise QuestionNotRetrievable("mixed_search_generation")
@@ -214,15 +219,32 @@ class QuestionRetrieval:
                 parsed = json.loads(row["settings_json"])
                 if not isinstance(parsed, dict):
                     raise ValueError("search settings must be an object")
-                representations.add(selected(parsed))
+                representation = selected(parsed)
+                representations.add(representation)
+                runtime = (
+                    bool(parsed.get("cpu_memory_arena", False)),
+                    parsed.get("idle_worker_policy") == "stop-spinning-after-run-v1",
+                    openblas_options(parsed).get("openblas_threads"),
+                )
             except (TypeError, ValueError):
                 raise QuestionNotRetrievable("unsupported_search_settings") from None
-            if settings is None:
-                settings = parsed
+            settings, group_indexes = grouped.setdefault(runtime, (parsed, []))
+            group_indexes.append(row["index_version_id"])
         if len(representations) != 1:
             raise QuestionNotRetrievable("mixed_search_generation")
-        assert settings is not None
-        return manifest_id, representations.pop(), settings
+        representation = representations.pop()
+        groups = tuple(
+            GenerationGroup(manifest_id, representation, settings, tuple(group_indexes))
+            for _, (settings, group_indexes) in sorted(
+                grouped.items(),
+                key=lambda item: (
+                    item[0][0],
+                    item[0][1],
+                    -1 if item[0][2] is None else item[0][2],
+                ),
+            )
+        )
+        return manifest_id, representation, groups
 
     async def _search_both(
         self,
@@ -230,71 +252,68 @@ class QuestionRetrieval:
         notebook_id: str,
         attempt_id: str,
         owner_instance_id: str,
-        index_ids: tuple[str, ...],
-        representation: str,
+        groups: tuple[GenerationGroup, ...],
         query: str,
-        manifest_id: str,
-        generation_settings: dict[str, Any],
         stop_event: threading.Event,
     ) -> tuple[tuple[SearchHit, ...], tuple[SearchHit, ...]]:
-        keyword_hits: tuple[SearchHit, ...] = ()
-        meaning_hits: tuple[SearchHit, ...] = ()
+        keyword_hits: list[SearchHit] = []
+        meaning_hits: list[SearchHit] = []
         failures: dict[str, Exception] = {}
 
-        def keyword_search() -> tuple[SearchHit, ...]:
-            return self.storage.search_frozen_question(
-                notebook_id,
-                attempt_id,
-                owner_instance_id,
-                index_ids,
-                query=query,
-                representation=representation,
-                limit=DEFAULT_METHOD_LIMIT,
-            )
-
-        def meaning_search() -> tuple[SearchHit, ...]:
-            encoded = self.queries.encode_query_for_generation(
-                manifest_id=manifest_id,
-                representation=representation,
-                query=query,
-                settings=generation_settings,
-                should_stop=stop_event.is_set,
-            )
-            return self.storage.search_frozen_question(
-                notebook_id,
-                attempt_id,
-                owner_instance_id,
-                index_ids,
-                query=encoded,
-                limit=DEFAULT_METHOD_LIMIT,
-            )
-
-        async def run_keyword() -> None:
-            nonlocal keyword_hits
+        async def run_keyword(group: GenerationGroup) -> None:
             try:
-                keyword_hits = await _run_retrieval(keyword_search)
+                hits = await _run_retrieval(
+                    lambda: self.storage.search_frozen_question(
+                        notebook_id,
+                        attempt_id,
+                        owner_instance_id,
+                        group.index_ids,
+                        query=query,
+                        representation=group.representation,
+                        limit=DEFAULT_METHOD_LIMIT,
+                    )
+                )
+                keyword_hits.extend(hits)
             except Exception as error:
-                failures["words"] = error
+                failures.setdefault("words", error)
                 raise
 
-        async def run_meaning() -> None:
-            nonlocal meaning_hits
+        async def run_meaning(group: GenerationGroup) -> None:
+            def search() -> tuple[SearchHit, ...]:
+                encoded = self.queries.encode_query_for_generation(
+                    manifest_id=group.manifest_id,
+                    representation=group.representation,
+                    query=query,
+                    settings=group.settings,
+                    should_stop=stop_event.is_set,
+                )
+                return self.storage.search_frozen_question(
+                    notebook_id,
+                    attempt_id,
+                    owner_instance_id,
+                    group.index_ids,
+                    query=encoded,
+                    limit=DEFAULT_METHOD_LIMIT,
+                )
+
             try:
-                meaning_hits = await _run_retrieval(meaning_search)
+                hits = await _run_retrieval(search)
+                meaning_hits.extend(hits)
             except Exception as error:
-                failures["meaning"] = error
+                failures.setdefault("meaning", error)
                 raise
 
         try:
             async with anyio.create_task_group() as group:
-                group.start_soon(run_keyword)
-                group.start_soon(run_meaning)
+                for generation in groups:
+                    group.start_soon(run_keyword, generation)
+                    group.start_soon(run_meaning, generation)
         except ExceptionGroup:
             for name in ("words", "meaning"):
                 if name in failures:
                     raise failures[name] from None
             raise
-        return keyword_hits, meaning_hits
+        return _order_hits(keyword_hits), _order_hits(meaning_hits)
 
     def _settings(
         self,
@@ -322,6 +341,20 @@ class QuestionRetrieval:
                 index_id for pdf in selection for index_id in pdf.index_version_ids
             ),
         )
+
+
+def _order_hits(hits: list[SearchHit]) -> tuple[SearchHit, ...]:
+    return tuple(
+        sorted(
+            hits,
+            key=lambda hit: (
+                hit.score,
+                hit.index_version_id,
+                hit.source_version_id,
+                hit.chunk_id,
+            ),
+        )
+    )
 
 
 def fuse_question_hits(

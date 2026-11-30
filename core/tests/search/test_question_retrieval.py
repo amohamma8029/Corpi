@@ -4,7 +4,7 @@ import asyncio
 import json
 import threading
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from pdf_fixtures import native_text_pdf
@@ -20,11 +20,12 @@ from core.persistence.models import new_id, utc_timestamp
 from core.persistence.store import PersistenceStore
 from core.questions.conversations import ConversationStore, QuestionNotRetrievable
 from core.questions.retrieval import (
+    GenerationGroup,
     QuestionRetrieval,
     RetrievalSettings,
     fuse_question_hits,
 )
-from core.questions.selection import SelectedPdf
+from core.questions.selection import ReadyQuestionPdf, SelectedPdf
 from core.search.profiles import profiles
 from core.search.query import QueryService, SearchFailure
 from core.search.representation import ARABIC, CANONICAL, EncodedQuery, settings_for
@@ -454,6 +455,72 @@ def test_cancelling_retrieval_does_not_wait_for_blocked_searches(store, original
         release.set()
 
     asyncio.run(scenario())
+
+
+def test_generation_metadata_groups_indexes_with_different_runtime_settings(store):
+    _, source_a, version_a, index_a, _, _ = seed(store, "rainfall", [1.0] + [0.0] * 383)
+    _, source_b, version_b, index_b, _, _ = seed(
+        store,
+        "rainfall",
+        [1.0] + [0.0] * 383,
+        runtime_settings={"openblas_threads": 1},
+    )
+    manifest = profiles()["bge-small-en"].identity
+    selection = (
+        ReadyQuestionPdf(source_a, version_a, "import-a", "extract-a", None, manifest, (index_a,)),
+        ReadyQuestionPdf(source_b, version_b, "import-b", "extract-b", None, manifest, (index_b,)),
+    )
+    service = QuestionRetrieval(ConversationStore(store), FakeQueries(store))
+
+    returned_manifest, representation, groups = service._generation_metadata(selection)
+
+    assert returned_manifest == manifest
+    assert representation == CANONICAL
+    assert len(groups) == 2
+    assert {group.index_ids for group in groups} == {(index_a,), (index_b,)}
+
+
+def test_search_groups_saved_indexes_by_runtime_settings(store):
+    class RecordingStorage:
+        def __init__(self):
+            self.calls = []
+
+        def search_frozen_question(
+            self,
+            notebook_id,
+            attempt_id,
+            owner_instance_id,
+            index_ids,
+            *,
+            query,
+            representation=None,
+            limit,
+        ):
+            self.calls.append((index_ids, representation, query))
+            return ()
+
+    queries = FakeQueries(store)
+    storage = RecordingStorage()
+    service = QuestionRetrieval(ConversationStore(store), queries, storage=cast(Any, storage))
+    groups = (
+        GenerationGroup("manifest-1", CANONICAL, {"cpu_memory_arena": False}, ("index-1",)),
+        GenerationGroup("manifest-1", CANONICAL, {"cpu_memory_arena": True}, ("index-2",)),
+    )
+    asyncio.run(
+        service._search_both(
+            notebook_id="notebook-1",
+            attempt_id="attempt-1",
+            owner_instance_id="owner-1",
+            groups=groups,
+            query="rainfall",
+            stop_event=threading.Event(),
+        )
+    )
+
+    assert len(storage.calls) == 4
+    assert {call[0] for call in storage.calls} == {("index-1",), ("index-2",)}
+    assert len(queries.calls) == 2
+    assert {call[3]["cpu_memory_arena"] for call in queries.calls} == {False, True}
 
 
 def test_word_and_meaning_search_start_concurrently(store, original, monkeypatch):
