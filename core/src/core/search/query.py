@@ -68,6 +68,8 @@ class QueryService:
                 "search_busy", "Another meaning search is running. Please retry shortly.", 503
             )
         try:
+            if should_stop():
+                raise SearchFailure("search_busy", "The search was stopped.", 503)
             yield
         finally:
             self._meaning_query.release()
