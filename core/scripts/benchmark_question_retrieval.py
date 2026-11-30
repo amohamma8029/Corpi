@@ -1,16 +1,20 @@
 """Evaluate M2.3 question retrieval over one fixed PDF benchmark run.
 
 The M1.6 benchmark (``benchmark_pdf_search.py``) imports, extracts, and indexes a
-public fixture. This script reuses that run's database and reports word-only,
-meaning-only, and fused retrieval against the fixed questions plus explicit
-multi-answer and absent-evidence cases. It never changes the saved index.
+public fixture. This script copies that run's database to a disposable directory,
+migrates the copy, and reports word-only, meaning-only, and fused retrieval against
+the fixed questions plus explicit multi-answer and absent-evidence cases. It never
+changes the saved benchmark database or index.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import atexit
 import json
+import shutil
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -125,7 +129,17 @@ def main() -> None:
     result = json.loads((args.run_directory / "result.json").read_text("utf-8"))
     profile_id = result["profile"]
     profile = profiles()[profile_id]
-    database = Database(DatabaseConfig(args.run_directory))
+    # Evaluation creates conversations and attempts. Keep that write traffic off
+    # the saved M1.6 run and migrate old runs on the disposable copy.
+    work = tempfile.TemporaryDirectory(prefix="corpi-retrieval-")
+    atexit.register(work.cleanup)
+    work_directory = Path(work.name)
+    for database_file in args.run_directory.glob("corpi.sqlite3*"):
+        shutil.copy2(database_file, work_directory / database_file.name)
+    if not (work_directory / "corpi.sqlite3").is_file():
+        raise SystemExit("benchmark run has no corpi.sqlite3")
+    database = Database(DatabaseConfig(work_directory))
+    database.initialize()
     store = PersistenceStore(database)
     definitions = json.loads(QUESTIONS.read_text("utf-8"))
     extra = json.loads(CASES.read_text("utf-8"))
@@ -324,7 +338,9 @@ def rank_query(
         )
     )
     hybrid_seconds = time.monotonic() - began
-    representation = fused.settings.representation
+    if len(fused.settings.representations) != 1:
+        raise ValueError("benchmark run mixes saved representations")
+    representation = fused.settings.representations[0].representation
     began = time.monotonic()
     word = storage.search_frozen_question(
         notebook_id,
