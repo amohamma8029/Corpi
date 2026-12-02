@@ -46,7 +46,7 @@ export function WorkspacePreview() {
   const needsAttention = sources.filter((source) => source.status === "unavailable");
   const readySources = sources.filter((source) => source.status === "ready");
   const sourceGroups = [
-    { label: "Needs attention", rows: needsAttention },
+    { label: "Needs attention", attention: true, rows: needsAttention },
     { label: "In progress", rows: sources.filter((source) => source.status === "preparing") },
     { label: "Ready", rows: readySources },
   ];
@@ -160,16 +160,18 @@ export function WorkspacePreview() {
           <Notes notes={notebookNotes} focusedNoteId={focusedNoteId} onCitation={openCitation} />
         </> : view === "sources" ? <section className="workspace-page" aria-label="Sources">
           <header className="workspace-view-header">
-            <h1>{sources.length ? `${sources.length} ${sources.length === 1 ? "PDF" : "PDFs"}` : "Sources"}
-              {readySources.length ? <span className="summary-detail"> · {readySources.length} ready to search</span> : null}
-              {needsAttention.length ? <span className="summary-detail"> · {needsAttention.length} need attention</span> : null}
-            </h1>
+            <div><h1>Sources</h1>
+              {sources.length ? <p className="summary-detail">{sources.length} {sources.length === 1 ? "PDF" : "PDFs"}
+                {readySources.length ? ` · ${readySources.length} ready to search` : ""}
+                {needsAttention.length ? ` · ${needsAttention.length} need attention` : ""}</p> : null}
+            </div>
             <Button variant="primary" onClick={() => importPdf(false)} disabled={Boolean(importStatus)}>
               <Icon name="plus" /> Add sample PDF
             </Button>
           </header>
           <div className="workspace-page__body">
-            {sourceGroups.filter(({ rows }) => rows.length).map(({ label, rows }) => <IndexGroup key={label} label={label} count={rows.length}>
+            {sourceGroups.filter(({ rows }) => rows.length).map(({ label, rows, attention }) => <IndexGroup key={label} label={label}
+              attention={attention} count={rows.length}>
               <ul className="ruled-list" aria-label={`${label} sample PDFs`}>
                 {rows.map((source) => <li className="source-row" key={source.id}>
                   <PdfGlyph />
@@ -178,13 +180,12 @@ export function WorkspacePreview() {
                     <p>{source.detail}</p>
                   </div>
                   <div className="source-row__end">
-                    <SourceState tone={source.status === "ready" ? "ready" : source.status === "preparing" ? "working" : "attention"}>
-                      {source.status === "unavailable" ? source.issue : source.status === "ready" ? "Ready" : "Preparing"}
-                    </SourceState>
-                    {source.status === "ready" ? <Button variant="quiet" size="icon" aria-label={`Open ${source.title}`} title="Open PDF"
+                    {source.status === "ready" ? <Button variant="secondary" size="compact" aria-label={`Open ${source.title}`} title="Open PDF"
                       onClick={(event) => setReader({ pdf: source.pdf, page: 1, opener: event.currentTarget })}>
-                      <Icon name="read" />
-                    </Button> : null}
+                      <Icon name="read" /> Open
+                    </Button> : <SourceState tone={source.status === "preparing" ? "working" : "attention"}>
+                      {source.status === "unavailable" ? source.issue : "Preparing"}
+                    </SourceState>}
                   </div>
                 </li>)}
               </ul>

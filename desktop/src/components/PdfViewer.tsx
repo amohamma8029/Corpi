@@ -9,6 +9,7 @@ import PdfJsWorker from "pdfjs-dist/legacy/build/pdf.worker.mjs?worker";
 
 import { pageLayout, visibleTiles, type Tile } from "./pdfTiles";
 import { Button, Icon } from "../workspace/ui";
+import { PdfGlyph } from "../workspace/SourceIndex";
 
 interface PdfViewerProps {
   sourceId: string;
@@ -316,8 +317,11 @@ export function PdfViewer({
     >
       <header className="pdf-viewer__toolbar">
         <div className="pdf-viewer__title">
-          <span className="workspace-eyebrow">Saved original</span>
-          <h2 dir="auto" title={filename}>{filename}</h2>
+          <PdfGlyph />
+          <div>
+            <span className="workspace-eyebrow">Saved original</span>
+            <h2 dir="auto" title={filename}>{filename}</h2>
+          </div>
         </div>
         <div className="pdf-viewer__controls">
           <div className="pdf-viewer__group" role="group" aria-label="Pages">
@@ -349,7 +353,7 @@ export function PdfViewer({
               <Icon name="plus" />
             </Button>
           </div>
-          <Button variant="primary" size="compact" autoFocus onClick={onClose}>Close PDF</Button>
+          <Button size="compact" autoFocus onClick={onClose}><Icon name="close" /> Close PDF</Button>
         </div>
       </header>
       <div className="pdf-viewer__content">

@@ -118,7 +118,7 @@ export const sampleNotebooks: SampleNotebook[] = [
     ],
     notes: [
       { id: initialAnswer.id, title: "North pool cooling", fromConversation: "Afternoon tidepool survey",
-        message: { ...initialAnswer, paragraphs: initialAnswer.paragraphs.slice(0, 1) } },
+        message: initialAnswer },
       { id: "sample-reminder", title: "Before the next survey", message: {
         id: "reminder", role: "answer", paragraphs: [{ text: "Bring the depth marker so measurements are comparable." }],
       } },

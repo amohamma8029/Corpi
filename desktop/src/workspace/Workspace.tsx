@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Button, Icon, NotebookSelect } from "./ui";
+import { Button, CorpiMark, Icon, NotebookSelect } from "./ui";
 
 export type WorkspaceView = "sources" | "find" | "chat" | "notes" | "settings";
 
@@ -62,9 +62,7 @@ export function Workspace({ notebooks, notebookId, onNotebookChange, switchingDi
           <div className="workspace-top__tools">
             {status}
             <div className="workspace-brand">
-              <svg aria-hidden="true" viewBox="0 0 32 32">
-                <path fill="currentColor" d="M3 8 20 2l9 4-17 6v14l-9-4zM15 14l14-5v5l-9 3v6l9-3v5l-14 5z" />
-              </svg>
+              <CorpiMark />
               <span>Corpi</span>
             </div>
             {notebookAction}
