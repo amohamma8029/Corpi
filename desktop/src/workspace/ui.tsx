@@ -58,11 +58,12 @@ export function Button({
     className={cn(buttonVariants({ variant, size }), className)} />;
 }
 
-export function PageTab({ page, cited, className, title, ...props }:
-  Omit<ComponentProps<"button">, "children" | "type"> & { page?: number; cited?: boolean; "aria-label": string }) {
+export function PageTab({ page, cited, reference, className, title, ...props }:
+  Omit<ComponentProps<"button">, "children" | "type"> & { page?: number; cited?: boolean; reference?: string; "aria-label": string }) {
   return <button {...props} type="button" data-ui="page-tab" className={cn("page-tab", className)} title={title ?? props["aria-label"]}
     data-page={page} data-cited={cited || undefined}>
-    {page === undefined ? "Unavailable" : <bdi dir="ltr">p.{page}</bdi>}
+    <span className="page-tab__face">{page === undefined ? "Unavailable" : <bdi dir="ltr">p.{page}</bdi>}</span>
+    {reference ? <bdi className="page-tab__reference">{reference}</bdi> : null}
   </button>;
 }
 const badgeVariants = cva("inline-flex rounded-full border px-2 py-0.5 text-xs font-semibold",
@@ -85,6 +86,12 @@ export function Textarea({ className, ...props }: ComponentProps<"textarea">) {
     "block w-full min-w-0 resize-none rounded-lg border border-transparent bg-sheet px-2 py-2 text-sm text-ink placeholder:text-muted",
     className,
   )} />;
+}
+
+export function CorpiMark() {
+  return <svg aria-hidden="true" viewBox="0 0 32 32">
+    <path fill="currentColor" d="M3 8 20 2l9 4-17 6v14l-9-4zM15 14l14-5v5l-9 3v6l9-3v5l-14 5z" />
+  </svg>;
 }
 
 export function Icon({ name }: { name: keyof typeof iconPaths }) {

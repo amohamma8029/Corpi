@@ -97,6 +97,7 @@ export function Composer({ draft, onDraftChange, attachments, waiting, onSend, o
             aria-haspopup="dialog" aria-expanded={pickerOpen} aria-controls={pickerOpen ? `${id}-picker` : undefined}
             onClick={() => setPickerOpen(!pickerOpen)}><Icon name="paperclip" /></Button>
           {pickerOpen ? <div ref={panel} id={`${id}-picker`} className="composer-picker" role="dialog" aria-label="Notebook PDFs">
+            <div className="composer-picker__heading">Attach from this notebook</div>
             <div className="composer-choices">
               {choices.length ? choices.map((source) => <label key={source.id}>
                 <input type="checkbox" checked={attachments.selected.some((selected) => selected.id === source.id)}

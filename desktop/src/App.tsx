@@ -278,7 +278,7 @@ export function App() {
     return { item, active, stopped: !active && (item.requires_upload || item.state === "failed") };
   });
   const acquisitionGroups = [
-    { title: "Needs attention", rows: acquisitionRows.filter((row) => row.stopped) },
+    { title: "Needs attention", attention: true, rows: acquisitionRows.filter((row) => row.stopped) },
     { title: "Importing", rows: acquisitionRows.filter((row) => !row.stopped) },
   ];
 
@@ -692,53 +692,55 @@ export function App() {
       ) : savedFiles.error ? null : savedFiles.items === null
         ? <p role="status">Loading saved files…</p>
         : <p>No PDFs imported yet.</p>}
-      {extraction && (extraction.outcome || extraction.failure_code || extraction.review || extraction.pages.length) ? (
-        <section className="extraction-report source-details__section" aria-label="Text extraction">
-          <div className="source-details__heading">
-            <h4>Text extraction</h4>
-            {extraction.review?.state === "pending" ? <SourceState tone="attention">Review text</SourceState> : null}
-            {extraction.outcome ? <small>Outcome: {extraction.outcome}</small> : null}
-          </div>
-          {extraction.failure_code ? (
-            <p role="alert">
-              {extraction.failure_code === "no_usable_text"
-                ? "Extraction failed: no usable text could be read from this PDF."
-                : extraction.failure_code === "page_limit_exceeded"
-                  ? "Extraction failed: the document is over the page limit."
-                  : `Extraction failed: ${extraction.failure_code}`}
-            </p>
-          ) : null}
-          {extraction.review && extraction.extraction_id ? (
-            extraction.review.state === "pending" ? <>
-              <p>Confirm to prepare search with the text Corpi could read. You can still open the original PDF.</p>
-              <div className="workspace-actions">
-                <Button size="compact" disabled={reviewBusy || processingBusy} onClick={() => void updateReview("confirmed")}>Confirm</Button>
-                <Button size="compact" variant="quiet" disabled={reviewBusy || processingBusy}
-                  onClick={() => void updateReview("declined")}>Decline</Button>
-              </div>
-            </> : <>
-              <div className="workspace-actions">
-                <small>Review: {extraction.review.state}</small>
-                <Button size="compact" variant="quiet" disabled={reviewBusy || processingBusy}
-                  onClick={() => void updateReview("reopen")}>Review Again</Button>
-              </div>
-            </>
-          ) : null}
-          {extraction.pages.length ? <details className="workspace-disclosure">
-            <summary>Page report <span>({extraction.pages.length})</span></summary>
-            <ul className="page-report" aria-label="Page report">
-              {extraction.pages.map((page) => (
-                <li key={page.page_number}>
-                  Page {page.page_number} — {page.classification} (
-                  {page.extracted_chars} chars
-                  {page.image_area_ratio > 0 ? `, ${Math.round(page.image_area_ratio * 100)}% images` : ""})
-                </li>
-              ))}
-            </ul>
-          </details> : null}
-        </section>
-      ) : null}
-      <SearchProgress connection={connection} sourceId={selectedSource.id} />
+      <div className="source-details__processing">
+        {extraction && (extraction.outcome || extraction.failure_code || extraction.review || extraction.pages.length) ? (
+          <section className="extraction-report source-details__section" aria-label="Text extraction">
+            <div className="source-details__heading">
+              <h4>Text extraction</h4>
+              {extraction.review?.state === "pending" ? <SourceState tone="attention">Review text</SourceState> : null}
+              {extraction.outcome ? <small>Outcome: {extraction.outcome}</small> : null}
+            </div>
+            {extraction.failure_code ? (
+              <p role="alert">
+                {extraction.failure_code === "no_usable_text"
+                  ? "Extraction failed: no usable text could be read from this PDF."
+                  : extraction.failure_code === "page_limit_exceeded"
+                    ? "Extraction failed: the document is over the page limit."
+                    : `Extraction failed: ${extraction.failure_code}`}
+              </p>
+            ) : null}
+            {extraction.review && extraction.extraction_id ? (
+              extraction.review.state === "pending" ? <>
+                <p>Confirm to prepare search with the text Corpi could read. You can still open the original PDF.</p>
+                <div className="workspace-actions">
+                  <Button size="compact" disabled={reviewBusy || processingBusy} onClick={() => void updateReview("confirmed")}>Confirm</Button>
+                  <Button size="compact" variant="quiet" disabled={reviewBusy || processingBusy}
+                    onClick={() => void updateReview("declined")}>Decline</Button>
+                </div>
+              </> : <>
+                <div className="workspace-actions">
+                  <small>Review: {extraction.review.state}</small>
+                  <Button size="compact" variant="quiet" disabled={reviewBusy || processingBusy}
+                    onClick={() => void updateReview("reopen")}>Review Again</Button>
+                </div>
+              </>
+            ) : null}
+            {extraction.pages.length ? <details className="workspace-disclosure">
+              <summary>Page report <span>({extraction.pages.length})</span></summary>
+              <ul className="page-report" aria-label="Page report">
+                {extraction.pages.map((page) => (
+                  <li key={page.page_number}>
+                    Page {page.page_number} — {page.classification} (
+                    {page.extracted_chars} chars
+                    {page.image_area_ratio > 0 ? `, ${Math.round(page.image_area_ratio * 100)}% images` : ""})
+                  </li>
+                ))}
+              </ul>
+            </details> : null}
+          </section>
+        ) : null}
+        <SearchProgress connection={connection} sourceId={selectedSource.id} />
+      </div>
       <div className="workspace-actions source-details__section">
         <Button size="compact" id="replace-pdf" onClick={() => choosePdf("replace", selectedSource.id)}
           disabled={uploading || !selectedSource.current_import_id}>Replace PDF</Button>
@@ -773,7 +775,9 @@ export function App() {
           type="file" tabIndex={-1} accept="application/pdf,.pdf" onChange={acceptPdf} />
         <section className="workspace-page native-sources" aria-label="Notebook source" hidden={view !== "sources"}>
           <header className="workspace-view-header">
-            <h1>{sources.length ? `${sources.length} ${sources.length === 1 ? "PDF" : "PDFs"}` : "Sources"}</h1>
+            <div><h1>Sources</h1>{sources.length ? <p className="summary-detail">
+              {sources.length} {sources.length === 1 ? "PDF" : "PDFs"}
+            </p> : null}</div>
             {connection && selectedNotebookId ? (
               <div className="source-header__tools">
                 <small className="import-hint" id="pdf-upload-limit">Up to {formatBytes(storage?.max_upload_bytes ?? 25_000_000)} per PDF</small>
@@ -783,8 +787,8 @@ export function App() {
             ) : null}
           </header>
           <div className="workspace-page__body">
-            {acquisitionGroups.filter(({ rows }) => rows.length).map(({ title, rows }) =>
-              <IndexGroup key={title} label={title} count={rows.length}>
+            {acquisitionGroups.filter(({ rows }) => rows.length).map(({ title, rows, attention }) =>
+              <IndexGroup key={title} label={title} attention={attention} count={rows.length}>
                 <ul className="ruled-list" aria-label={title}>
                   {rows.map(({ item, active, stopped }) => (
                     <li key={item.id}>

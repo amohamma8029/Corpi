@@ -55,7 +55,8 @@ it("returns from the reader to the draft and stops a scripted reply without a la
   fireEvent.change(draft, { target: { value: "Did the instruments match?" } });
   const citedParagraph = screen.getByText(/The field report records/).closest(".message-paragraph") as HTMLElement;
   const citation = within(citedParagraph).getByRole("button", { name: "Open citation: Tidepool field report.pdf, page 2" });
-  expect(citation.textContent).toBe("p.2");
+  expect(within(citation).getByText("p.2")).toBeTruthy();
+  expect(within(citation).getByText("Tidepool field report.pdf")).toBeTruthy();
   expect(citation.getAttribute("data-cited")).toBe("true");
   fireEvent.click(citation);
   const reader = await screen.findByRole("dialog");
@@ -89,6 +90,13 @@ it("returns from the reader to the draft and stops a scripted reply without a la
 
 it("keeps saved notes in their notebook and clears preview data on reload", () => {
   const view = render(<WorkspacePreview />);
+  const contents = (article: HTMLElement) => Array.from(article.querySelectorAll(".message-paragraph"),
+    (paragraph) => paragraph.textContent);
+  const original = contents(screen.getAllByRole("article", { name: "Corpi reply" })[0]);
+  fireEvent.click(screen.getByRole("button", { name: "View saved note" }));
+  const saved = screen.getByRole("heading", { name: "North pool cooling" });
+  expect(contents(saved.closest("article")!)).toEqual(original);
+  fireEvent.click(screen.getByRole("button", { name: "Chat" }));
   fireEvent.change(screen.getByRole("combobox", { name: "Switch conversation" }), { target: { value: "methods" } });
   expect(screen.getByText(/How did we compare/)).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Save to Notes" }));
