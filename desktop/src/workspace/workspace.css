@@ -44,6 +44,8 @@
   line-height: 1.5;
 }
 
+.corpi-workspace progress { accent-color: var(--color-accent); }
+
 .workspace-header {
   position: relative;
   z-index: 2;
@@ -405,7 +407,7 @@
   background: var(--color-paper);
 }
 .acquisition-status p { margin: 0; }
-.acquisition-status progress { width: 100%; accent-color: var(--color-accent); }
+.acquisition-status progress { width: 100%; }
 
 .empty-state { width: min(100%, 24rem); margin: 1.75rem auto; }
 .empty-state h2 { margin: 0 0 0.4rem; font-size: 1.1rem; }

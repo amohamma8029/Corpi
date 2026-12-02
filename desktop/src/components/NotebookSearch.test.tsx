@@ -166,8 +166,13 @@ it.each(["words", "meaning"] as const)("rechecks %s results before restoring Fin
   const view = render(renderSearch(true));
   submit();
   expect(await screen.findByText(result.text)).toBeTruthy();
+  const resultsView = screen.getByRole("region", { name: "Notebook search" });
+  resultsView.scrollTop = 89;
+  fireEvent.scroll(resultsView);
+  expect(session.scrollTop).toBe(89);
 
   view.rerender(renderSearch(false));
+  resultsView.scrollTop = 0;
   let checkRevision!: (revision: string) => void;
   vi.mocked(getNotebookSearchState).mockImplementationOnce(() => new Promise((resolve) => {
     checkRevision = (revision) => resolve({ notebook_id: "one", revision });
@@ -178,6 +183,7 @@ it.each(["words", "meaning"] as const)("rechecks %s results before restoring Fin
   expect(screen.getByRole("combobox")).toHaveProperty("value", mode);
   await act(async () => checkRevision(response.revision));
   expect(screen.getByText(result.text)).toBeTruthy();
+  expect(resultsView.scrollTop).toBe(89);
 
   view.rerender(renderSearch(false));
   vi.mocked(getNotebookSearchState).mockResolvedValue({ notebook_id: "one", revision: "b".repeat(64) });
