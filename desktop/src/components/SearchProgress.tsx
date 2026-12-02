@@ -81,7 +81,7 @@ export function SearchProgress({ connection, sourceId }: { connection: CoreConne
       : progress.status === "completed" ? "Search data ready"
       : progress.waiting_reason === "model_not_installed" ? "Waiting for model setup. Open Local search settings in Sources to download it."
       : progress.step ? (STEPS[progress.step] ?? progress.step) : progress.status}</p>
-    {progress.total_chunks > 0 ? <>
+    {progress.status !== "completed" && progress.total_chunks > 0 ? <>
       <progress value={progress.completed_chunks} max={progress.total_chunks} aria-label="Text pieces embedded" />
       <p>{progress.completed_chunks} of {progress.total_chunks} text pieces embedded</p>
       {finishing ? <p>All text pieces are embedded. Search is not ready yet: finishing validation and publication.</p> : null}

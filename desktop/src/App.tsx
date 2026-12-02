@@ -102,6 +102,7 @@ export function App() {
   const uploadControllerRef = useRef<AbortController | null>(null);
   const acquisitionIdRef = useRef("");
   const uploadOperation = useRef<object | null>(null);
+  const cancelledAcquisitions = useRef(new Set<string>());
   const loadViewerBytes = useCallback((signal: AbortSignal) => {
     if (!connection || !viewerImport) return Promise.reject(new Error("No saved PDF is open."));
     const sourceId = encodeURIComponent(viewerImport.source_id);
@@ -273,6 +274,9 @@ export function App() {
   ].filter((item) => item.notebook_id === selectedNotebookId && item.state !== "completed" && item.state !== "cancelled");
 
   function rememberAcquisition(item: PdfAcquisition) {
+    // Cancelled attempts are terminal. An older status read can finish after the cancellation.
+    if (item.state === "cancelled") cancelledAcquisitions.current.add(item.id);
+    else if (cancelledAcquisitions.current.has(item.id)) return;
     if (item.notebook_id !== currentNotebook.current.id) return;
     setAcquisition(item);
     setSavedAcquisitions((items) => [
@@ -300,13 +304,10 @@ export function App() {
       setSources(items);
       selectSource(nextSelected);
       if (report) setStorage(report);
-      setSavedAcquisitions(attempts.filter((item) => item.notebook_id === notebookId));
+      setSavedAcquisitions(attempts.filter((item) => item.notebook_id === notebookId && !cancelledAcquisitions.current.has(item.id)));
       setNotebookLoadFailed(false);
       setError(null);
-      if (unchangedSource) {
-        void refreshImportsFor(nextSelected);
-        void refreshExtractionFor(nextSelected);
-      }
+      if (unchangedSource) refreshSelectedSource(nextSelected);
     } catch (cause) {
       if (isCurrent()) {
         if (opening) setNotebookLoadFailed(true);
@@ -371,6 +372,12 @@ export function App() {
       });
   }
 
+  function refreshSelectedSource(sourceId: string) {
+    if (selectionSourceRef.current !== sourceId) return;
+    void refreshImportsFor(sourceId);
+    void refreshExtractionFor(sourceId);
+  }
+
   async function updateReview(decision: "confirmed" | "declined" | "reopen") {
     if (!connection || !extraction?.extraction_id || !extraction.review || reviewAction.current !== null || processingAction.current !== null) return;
     // A review write owns this view until it settles. Older reads and actions
@@ -379,17 +386,23 @@ export function App() {
     reviewAction.current = action;
     setReviewBusy(true);
     setSearchInvalidation(value => value + 1);
+    const notebookId = currentNotebook.current.id;
     const targetId = extraction.extraction_id;
     const sourceId = extraction.source_id;
     try {
       const review: ExtractionReview = decision === "reopen"
         ? await reopenExtractionReview(connection, targetId)
         : await decideExtractionReview(connection, targetId, { decision, generation: extraction.review.generation });
-      if (reviewAction.current !== action || selectionSourceRef.current !== sourceId) return;
+      if (currentNotebook.current.id !== notebookId) return;
+      setSearchInvalidation(value => value + 1);
+      if (reviewAction.current !== action || selectionSourceRef.current !== sourceId) {
+        // A fresh visit could have read the former review before this write committed.
+        if (selectionSourceRef.current === sourceId) void refreshExtractionFor(sourceId);
+        return;
+      }
       setExtraction((current) =>
         current?.extraction_id === targetId ? { ...current, review } : current,
       );
-      setSearchInvalidation(value => value + 1);
       setError(null);
     } catch (cause) {
       if (reviewAction.current === action && selectionSourceRef.current === sourceId) {
@@ -445,9 +458,10 @@ export function App() {
       await refreshNotebook(visit.id, currentNotebook.current === visit ? saved.source_id ?? undefined : undefined);
     } catch (cause) {
       if (currentNotebook.current !== visit || uploadOperation.current !== operation) return;
-      setError(messageFor(cause));
-      if (acquisitionIdRef.current) {
-        void getPdfAcquisition(connection, acquisitionIdRef.current)
+      if (!controller.signal.aborted) setError(messageFor(cause));
+      const id = acquisitionIdRef.current;
+      if (id && !cancelledAcquisitions.current.has(id)) {
+        void getPdfAcquisition(connection, id)
           .then(async (latest) => {
             if (currentNotebook.current !== visit || (uploadOperation.current && uploadOperation.current !== operation)) return;
             rememberAcquisition(latest);
@@ -497,7 +511,7 @@ export function App() {
     if (item.id === acquisitionIdRef.current) uploadControllerRef.current?.abort();
     try {
       const cancelled = await cancelPdfAcquisition(connection, item.id);
-      if (currentNotebook.current === visit) rememberAcquisition(cancelled);
+      rememberAcquisition(cancelled);
       await refreshNotebook(visit.id);
     } catch (cause) {
       if (currentNotebook.current === visit) setError(messageFor(cause));
@@ -508,6 +522,7 @@ export function App() {
     const sourceId = selectedSourceId;
     if (!connection || !sourceId || item.is_current || item.is_pending || item.trashed
       || processingAction.current !== null || reviewAction.current !== null) return;
+    const notebookId = currentNotebook.current.id;
     const action = ++importsRequest.current;
     processingAction.current = action;
     ++extractionRequest.current;
@@ -515,8 +530,12 @@ export function App() {
     setSearchInvalidation(value => value + 1);
     try {
       await trashPdfImport(connection, sourceId, item.id);
-      if (processingAction.current !== action || selectionSourceRef.current !== sourceId) return;
+      if (currentNotebook.current.id !== notebookId) return;
       setSearchInvalidation(value => value + 1);
+      if (processingAction.current !== action || selectionSourceRef.current !== sourceId) {
+        refreshSelectedSource(sourceId);
+        return;
+      }
       const [items, report] = await Promise.all([listPdfImports(connection, sourceId), storageReport(connection)]);
       if (processingAction.current !== action || selectionSourceRef.current !== sourceId) return;
       applyImports(sourceId, items);
@@ -535,6 +554,7 @@ export function App() {
 
   async function updateProcessing(item: PdfImport, kind: "retry" | "cancel") {
     if (!connection || processingAction.current !== null || reviewAction.current !== null) return;
+    const notebookId = currentNotebook.current.id;
     const action = ++importsRequest.current;
     processingAction.current = action;
     ++extractionRequest.current;
@@ -543,8 +563,12 @@ export function App() {
     const sourceId = item.source_id;
     try {
       await (kind === "cancel" ? cancelPdfProcessing : retryPdfProcessing)(connection, sourceId, item.id);
-      if (processingAction.current !== action || selectionSourceRef.current !== sourceId) return;
+      if (currentNotebook.current.id !== notebookId) return;
       if (kind === "cancel") setSearchInvalidation(value => value + 1);
+      if (processingAction.current !== action || selectionSourceRef.current !== sourceId) {
+        refreshSelectedSource(sourceId);
+        return;
+      }
       const items = await listPdfImports(connection, sourceId);
       if (processingAction.current !== action || selectionSourceRef.current !== sourceId) return;
       applyImports(sourceId, items);
@@ -864,11 +888,11 @@ function formatBytes(bytes: number): string {
 function importStateLabel(item: PdfImport, source: NotebookSource): string {
   if (item.trashed) return "In trash; retained for 30 days";
   if (item.is_pending) return "Pending replacement";
-  if (item.is_current && item.state === "ready") return "Current saved PDF · original available";
+  if (item.is_current && item.state === "ready") return "Current saved PDF";
   if (item.is_current && item.state === "failed") {
     return `Current PDF · processing failed${item.failure_code ? ` (${item.failure_code})` : ""}; original is available`;
   }
-  if (item.is_current) return "Current PDF · waiting for text processing";
+  if (item.is_current) return "Current saved PDF · Processing";
   if (source.current_import_id !== item.id) {
     if (item.state === "failed") {
       return `Earlier import · processing failed${item.failure_code ? ` (${item.failure_code})` : ""}`;

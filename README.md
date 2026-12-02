@@ -113,7 +113,7 @@ checks. The Files section keeps the saved original accessible throughout process
 
 ### Local search setup
 
-Open **Local search** in the notebook panel and choose **Download English, French and Arabic
+In **Sources**, open **Local search settings** and choose **Download English, French and Arabic
 search**. New notebooks use the pinned Bekko A8M quint8 AVX2 model (about 140.6 MB).
 Existing notebooks keep their saved model choices. Fast English search, all-MiniLM-L6-v2
 (about 23.7 MB), and multilingual E5 small (about 135.4 MB) remain available.
@@ -124,10 +124,11 @@ Corpi verifies the pinned file sizes and hashes before installing a model. Noteb
 one installed copy per model, and installed-model inference runs locally without a download.
 A missing model leaves search waiting while other PDF extraction can proceed.
 
-Use **Search this notebook** to find passages in its ready documents. **Meaning** finds related
+Use **Find passages** to search the notebook's ready documents. On a smaller window, open it
+from **Menu**. **Meaning** finds related
 wording using the notebook's installed model; **Words** finds word matches without loading a
 model. Submit the search explicitly. Search in the same language as the document; cross-language
-retrieval is not a first-release guarantee. A result's **Open PDF · page …** button opens its
+retrieval is not a first-release guarantee. A result's page tab (such as **p.2**) opens its
 exact saved PDF version and citation page, including when a replacement is still preparing.
 Results show the actual saved filename, current/previous saved version, and indexing model.
 The replacement's filename never substitutes for the original result's file.
