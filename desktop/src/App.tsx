@@ -5,6 +5,7 @@ import { ProviderSettings } from "./components/ProviderSettings";
 import { SearchProgress } from "./components/SearchProgress";
 import { NotebookSearch, type NotebookSearchSession } from "./components/NotebookSearch";
 import { Workspace, type WorkspaceView } from "./workspace/Workspace";
+import { IndexGroup, PdfGlyph, SourceState } from "./workspace/SourceIndex";
 import { Button, Icon } from "./workspace/ui";
 
 import {
@@ -272,6 +273,14 @@ export function App() {
     ...savedAcquisitions.filter((item) => item.id !== acquisition?.id),
     ...(acquisition ? [acquisition] : []),
   ].filter((item) => item.notebook_id === selectedNotebookId && item.state !== "completed" && item.state !== "cancelled");
+  const acquisitionRows = visibleAcquisitions.map((item) => {
+    const active = uploading && item.id === acquisition?.id;
+    return { item, active, stopped: !active && (item.requires_upload || item.state === "failed") };
+  });
+  const acquisitionGroups = [
+    { title: "Needs attention", rows: acquisitionRows.filter((row) => row.stopped) },
+    { title: "Importing", rows: acquisitionRows.filter((row) => !row.stopped) },
+  ];
 
   function rememberAcquisition(item: PdfAcquisition) {
     // Cancelled attempts are terminal. An older status read can finish after the cancellation.
@@ -635,7 +644,7 @@ export function App() {
 
   const sourceDetails = selectedSource && connection ? (
     <section className="source-details" id="source-details" aria-labelledby="source-heading">
-      <h3 ref={savedFilesHeading} tabIndex={-1}>Files</h3>
+      <h4 ref={savedFilesHeading} tabIndex={-1}>Saved files</h4>
       {savedFiles.error ? <div>
         <p role="alert">Couldn’t load saved files. {savedFiles.error}</p>
         <Button size="compact" onClick={() => {
@@ -683,9 +692,13 @@ export function App() {
       ) : savedFiles.error ? null : savedFiles.items === null
         ? <p role="status">Loading saved files…</p>
         : <p>No PDFs imported yet.</p>}
-      {extraction ? (
+      {extraction && (extraction.outcome || extraction.failure_code || extraction.review || extraction.pages.length) ? (
         <section className="extraction-report source-details__section" aria-label="Text extraction">
-          <h3>Text extraction</h3>
+          <div className="source-details__heading">
+            <h4>Text extraction</h4>
+            {extraction.review?.state === "pending" ? <SourceState tone="attention">Review text</SourceState> : null}
+            {extraction.outcome ? <small>Outcome: {extraction.outcome}</small> : null}
+          </div>
           {extraction.failure_code ? (
             <p role="alert">
               {extraction.failure_code === "no_usable_text"
@@ -695,7 +708,6 @@ export function App() {
                   : `Extraction failed: ${extraction.failure_code}`}
             </p>
           ) : null}
-          {extraction.outcome ? <p>Outcome: {extraction.outcome}</p> : null}
           {extraction.review && extraction.extraction_id ? (
             extraction.review.state === "pending" ? <>
               <p>Confirm to prepare search with the text Corpi could read. You can still open the original PDF.</p>
@@ -705,9 +717,11 @@ export function App() {
                   onClick={() => void updateReview("declined")}>Decline</Button>
               </div>
             </> : <>
-              <p>Review: {extraction.review.state}</p>
-              <Button size="compact" variant="quiet" disabled={reviewBusy || processingBusy}
-                onClick={() => void updateReview("reopen")}>Review Again</Button>
+              <div className="workspace-actions">
+                <small>Review: {extraction.review.state}</small>
+                <Button size="compact" variant="quiet" disabled={reviewBusy || processingBusy}
+                  onClick={() => void updateReview("reopen")}>Review Again</Button>
+              </div>
             </>
           ) : null}
           {extraction.pages.length ? <details className="workspace-disclosure">
@@ -737,6 +751,7 @@ export function App() {
     <>
       <Workspace notebooks={notebooks} notebookId={selectedNotebookId} onNotebookChange={switchNotebook}
         switchingDisabled={uploading} view={view} onViewChange={changeView} settingsAvailable={Boolean(connection)}
+        sourceCount={selectedNotebookId && !notebookLoading && !notebookLoadFailed ? sources.length : undefined}
         status={<p id="core-status" className="workspace-status" role="status" data-state={status}>
           <span aria-hidden="true" className="workspace-status__dot" />
           {STATUS_TEXT[status]}{version ? <span> (v{version})</span> : null}
@@ -758,65 +773,84 @@ export function App() {
           type="file" tabIndex={-1} accept="application/pdf,.pdf" onChange={acceptPdf} />
         <section className="workspace-page native-sources" aria-label="Notebook source" hidden={view !== "sources"}>
           <header className="workspace-view-header">
-            <h1>Sources</h1>
+            <h1>{sources.length ? `${sources.length} ${sources.length === 1 ? "PDF" : "PDFs"}` : "Sources"}</h1>
             {connection && selectedNotebookId ? (
-              <Button variant="primary" id="add-pdf" onClick={() => choosePdf("add")} disabled={uploading}
-                aria-describedby="pdf-upload-limit">
-                <Icon name="plus" /> Add PDF
-              </Button>
+              <div className="source-header__tools">
+                <small className="import-hint" id="pdf-upload-limit">Up to {formatBytes(storage?.max_upload_bytes ?? 25_000_000)} per PDF</small>
+                <Button variant="primary" id="add-pdf" onClick={() => choosePdf("add")} disabled={uploading}
+                  aria-describedby="pdf-upload-limit"><Icon name="plus" /> Add PDF</Button>
+              </div>
             ) : null}
           </header>
           <div className="workspace-page__body">
-            {connection && selectedNotebookId ? <small className="import-hint" id="pdf-upload-limit">
-              One PDF at a time · limit {formatBytes(storage?.max_upload_bytes ?? 25_000_000)}
-            </small> : null}
-            {visibleAcquisitions.map((item) => {
-              const activeUpload = uploading && item.id === acquisition?.id;
-              return (
-                <section key={item.id} className="acquisition-status" aria-label={`PDF import status: ${item.filename}`} aria-live="polite">
-                  <h3 dir="auto">{item.filename}</h3>
-                  <p>{acquisitionStatus(item, activeUpload)}</p>
-                  {activeUpload ? (
-                    <progress
-                      max={Math.max(item.expected_size_bytes ?? 1, 1)}
-                      value={item.received_size_bytes}
-                      aria-label="PDF upload progress"
-                    />
-                  ) : null}
-                  <div className="workspace-actions">
-                    {item.can_retry ? (
-                      <Button size="compact" disabled={uploading} onClick={() => void retryImport(item)}>Retry from saved PDF</Button>
-                    ) : null}
-                    {item.requires_upload ? (
-                      <Button size="compact" disabled={uploading}
-                        onClick={() => choosePdf(item.intent === "replace" ? "replace" : "add",
-                          item.target_source_id ?? undefined, item.id)}>Select PDF again</Button>
-                    ) : null}
-                    {item.can_cancel ? (
-                      <Button size="compact" variant="quiet" disabled={uploading && !activeUpload}
-                        onClick={() => void cancelImport(item)}>Cancel import</Button>
-                    ) : null}
-                  </div>
-                </section>
-              );
-            })}
-            {sources.length ? <ul className="source-list ruled-list" aria-label="Notebook PDFs">
-              {sources.map((source) => {
-                const expanded = source.id === selectedSourceId;
-                return <li key={source.id} data-expanded={expanded}>
-                  <h2><button type="button" data-ui="source" id={expanded ? "source-heading" : undefined}
-                    aria-expanded={expanded} aria-controls={expanded ? "source-details" : undefined}
-                    onClick={() => selectSource(expanded ? "" : source.id)}>
-                    <Icon name="note" />
-                    <span><bdi>{source.display_name}</bdi>
-                      {source.pending_import_id ? <small>Replacement pending</small> : null}
-                    </span>
-                    <Icon name="chevron" />
-                  </button></h2>
-                  {expanded ? sourceDetails : null}
-                </li>;
-              })}
-            </ul> : <div className="empty-state">
+            {acquisitionGroups.filter(({ rows }) => rows.length).map(({ title, rows }) =>
+              <IndexGroup key={title} label={title} count={rows.length}>
+                <ul className="ruled-list" aria-label={title}>
+                  {rows.map(({ item, active, stopped }) => (
+                    <li key={item.id}>
+                      <section className="acquisition-status" aria-label={`PDF import status: ${item.filename}`} aria-live="polite">
+                        <div className="source-row">
+                          <PdfGlyph />
+                          <div className="source-row__text">
+                            <h3><bdi>{item.filename}</bdi></h3>
+                            <p>{acquisitionDetail(item, active)}</p>
+                          </div>
+                          <SourceState tone={stopped ? "attention" : "working"}>
+                            {stopped ? "Import stopped" : item.state === "waiting_cleanup" ? "Waiting for cleanup"
+                              : item.state === "staged" || item.state === "finalizing" || active && item.can_retry
+                                ? "Finishing import" : "Saving PDF"}
+                          </SourceState>
+                        </div>
+                        {active && !item.can_retry ? (
+                          <progress max={Math.max(item.expected_size_bytes ?? 1, 1)} value={item.received_size_bytes}
+                            aria-label="PDF upload progress" />
+                        ) : null}
+                        <div className="workspace-actions acquisition-status__actions">
+                          {item.can_retry ? (
+                            <Button size="compact" disabled={uploading} onClick={() => void retryImport(item)}>Retry from saved PDF</Button>
+                          ) : null}
+                          {item.requires_upload ? (
+                            <Button size="compact" disabled={uploading}
+                              onClick={() => choosePdf(item.intent === "replace" ? "replace" : "add",
+                                item.target_source_id ?? undefined, item.id)}>Select PDF again</Button>
+                          ) : null}
+                          {item.can_cancel ? (
+                            <Button size="compact" variant="quiet" disabled={uploading && !active}
+                              onClick={() => void cancelImport(item)}>Cancel import</Button>
+                          ) : null}
+                        </div>
+                      </section>
+                    </li>
+                  ))}
+                </ul>
+              </IndexGroup>
+            )}
+            {sources.length ? <IndexGroup label="Notebook PDFs">
+              <ul className="source-list ruled-list" aria-label="Notebook PDFs">
+                {sources.map((source) => {
+                  const expanded = source.id === selectedSourceId;
+                  const replacementPending = Boolean(source.pending_import_id);
+                  const replacementDescription = `source-state-${source.id}`;
+                  return <li key={source.id}>
+                    <h3><button type="button" data-ui="source" className="source-row" id={expanded ? "source-heading" : undefined}
+                      aria-label={source.display_name} aria-describedby={replacementPending ? replacementDescription : undefined}
+                      aria-expanded={expanded} aria-controls={expanded ? "source-details" : undefined}
+                      onClick={() => selectSource(expanded ? "" : source.id)}>
+                      <PdfGlyph />
+                      <span className="source-row__text">
+                        <bdi>{source.display_name}</bdi>
+                        <small>Added {new Date(source.created_at).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}</small>
+                      </span>
+                      <span className="source-row__end">
+                        {replacementPending ? <SourceState id={replacementDescription} tone="working">Replacement pending</SourceState> : null}
+                        <span className="source-row__chevron"><Icon name="chevron" /></span>
+                      </span>
+                    </button></h3>
+                    {expanded ? sourceDetails : null}
+                  </li>;
+                })}
+              </ul>
+            </IndexGroup> : visibleAcquisitions.length === 0 ? <div className="empty-state">
               {notebookLoading ? <p role="status">Loading notebook sources…</p>
                 : notebookLoadFailed ? <>
                   <h2>Sources couldn’t be loaded</h2>
@@ -829,7 +863,7 @@ export function App() {
                     <h2>Start with a notebook</h2>
                     {notebookForm}
                   </>}
-            </div>}
+            </div> : null}
             {selectedNotebookId && connection ? <details className="source-settings workspace-disclosure" key={selectedNotebookId}>
               <summary id="search-settings-toggle">Local search settings</summary>
               <ModelSettings connection={connection} notebookId={selectedNotebookId} />
@@ -902,18 +936,14 @@ function importStateLabel(item: PdfImport, source: NotebookSource): string {
   return item.state;
 }
 
-function acquisitionStatus(item: PdfAcquisition, uploading: boolean): string {
-  if (uploading) {
+function acquisitionDetail(item: PdfAcquisition, uploading: boolean): string {
+  if ((uploading && !item.can_retry) || item.state === "receiving") {
     return item.expected_size_bytes
-      ? `Saving PDF: ${formatBytes(item.received_size_bytes)} of ${formatBytes(item.expected_size_bytes)}`
-      : `Saving PDF: ${formatBytes(item.received_size_bytes)} received`;
+      ? `${formatBytes(item.received_size_bytes)} of ${formatBytes(item.expected_size_bytes)}`
+      : `${formatBytes(item.received_size_bytes)} received`;
   }
   if (item.state === "waiting_cleanup") return "The previous copy is still being removed. Retry after cleanup finishes.";
-  if (item.state === "staged" || item.state === "finalizing") return "PDF saved; completing the import…";
-  if (item.state === "failed") return `Import stopped${item.failure_code ? ` (${item.failure_code})` : ""}. ${item.requires_upload ? "Select the PDF again; no complete file was saved." : "The original file remains available if it was saved."}`;
-  if (item.state === "cancelled") return "Import cancelled.";
-  if (item.requires_upload) return "Select the PDF again; the interrupted upload did not save a complete file.";
-  if (item.outcome_kind === "duplicate") return "This PDF is already in the notebook. Open the existing source.";
-  if (item.outcome_kind === "unchanged") return "The selected PDF matches the current file; no replacement was needed.";
-  return "PDF saved. Text extraction and search preparation continue in the background.";
+  if (item.requires_upload) return "No complete file was saved. Select the same PDF to continue.";
+  if (item.state === "failed") return item.failure_code ? item.failure_code.replaceAll("_", " ") : "The import could not be completed.";
+  return "The PDF has been saved.";
 }
