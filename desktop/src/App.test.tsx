@@ -285,7 +285,8 @@ it("restores complete and partial attempts with the correct recovery controls", 
   const partial = screen.getByRole("region", { name: "PDF import status: partial.pdf" });
   expect(within(partial).getByRole("button", { name: "Select PDF again" })).toBeTruthy();
   expect(within(partial).queryByRole("button", { name: "Retry from saved PDF" })).toBeNull();
-  expect(partial.textContent).toContain("no complete file was saved");
+  expect(partial.textContent).toMatch(/no complete file was saved/i);
+  expect(within(screen.getByRole("region", { name: "Needs attention" })).getByText("Import stopped")).toBeTruthy();
 
   vi.mocked(cancelPdfAcquisition).mockResolvedValue({ ...savedAttempt, state: "cancelled", can_retry: false, can_cancel: false });
   vi.mocked(listPdfAcquisitions).mockResolvedValue([]);
@@ -471,7 +472,7 @@ it("shows saved files as loading and lets the user retry a failed read", async (
   expect(screen.queryByText("No PDFs imported yet.")).toBeNull();
 
   fireEvent.click(screen.getByRole("button", { name: "Try again" }));
-  expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Files" }));
+  expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Saved files" }));
   expect(await screen.findByText("saved-original.pdf")).toBeTruthy();
   expect(screen.queryByText(/Couldn’t load saved files/)).toBeNull();
   expect(listPdfImports).toHaveBeenCalledTimes(2);
@@ -770,8 +771,9 @@ it("does not stack slow extraction polls or refetch for unchanged import lists",
     vi.mocked(getExtraction).mockResolvedValue(emptyExtraction);
     render(<App />);
     await screen.findByRole("button", { name: "Cancel processing" });
-    await screen.findByRole("region", { name: "Text extraction" });
+    await waitFor(() => expect(getExtraction).toHaveBeenCalledWith(connection, source.id));
     await act(async () => { await Promise.resolve(); });
+    expect(screen.queryByRole("region", { name: "Text extraction" })).toBeNull();
     const before = vi.mocked(getExtraction).mock.calls.length;
     vi.mocked(getExtraction).mockImplementation(() => new Promise((resolve) => { pending.push(resolve); }));
     await act(async () => { await vi.advanceTimersByTimeAsync(6500); });

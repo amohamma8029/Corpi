@@ -231,7 +231,7 @@ async function createNotebook(title: string) {
 async function openNotebookView(name: "Sources" | "Find passages") {
   const menu = $("button=Menu");
   if (await menu.isDisplayed()) await menu.click();
-  await $(`button=${name}`).click();
+  await $(name === "Sources" ? 'button[data-view="sources"]' : `button=${name}`).click();
 }
 
 describe("Corpi native notebook and PDF workflow", () => {

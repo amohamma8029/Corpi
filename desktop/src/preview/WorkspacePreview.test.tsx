@@ -53,7 +53,8 @@ it("returns from the reader to the draft and stops a scripted reply without a la
   render(<WorkspacePreview />);
   const draft = screen.getByRole("textbox", { name: "Message Corpi" });
   fireEvent.change(draft, { target: { value: "Did the instruments match?" } });
-  const citation = screen.getByRole("button", { name: "Open citation: Tidepool field report.pdf, page 2" });
+  const citedParagraph = screen.getByText(/The field report records/).closest(".message-paragraph") as HTMLElement;
+  const citation = within(citedParagraph).getByRole("button", { name: "Open citation: Tidepool field report.pdf, page 2" });
   expect(citation.textContent).toBe("p.2");
   expect(citation.getAttribute("data-cited")).toBe("true");
   fireEvent.click(citation);
@@ -63,7 +64,8 @@ it("returns from the reader to the draft and stops a scripted reply without a la
   fireEvent.click(within(reader).getByRole("button", { name: "Close PDF" }));
   expect(document.activeElement).toBe(citation);
   expect(draft).toHaveProperty("value", "Did the instruments match?");
-  fireEvent.click(screen.getByRole("button", { name: /Archived observation/ }));
+  const missingParagraph = screen.getByText(/notebook entry mentions wind/).closest(".message-paragraph") as HTMLElement;
+  fireEvent.click(within(missingParagraph).getByRole("button", { name: /Archived observation/ }));
   expect(screen.getByText(/sample citation is unavailable/)).toBeTruthy();
   expect(screen.queryByRole("dialog")).toBeNull();
 
@@ -87,22 +89,23 @@ it("returns from the reader to the draft and stops a scripted reply without a la
 
 it("keeps saved notes in their notebook and clears preview data on reload", () => {
   const view = render(<WorkspacePreview />);
-  fireEvent.click(screen.getByRole("button", { name: "Save to Notes" }));
   fireEvent.change(screen.getByRole("combobox", { name: "Switch conversation" }), { target: { value: "methods" } });
   expect(screen.getByText(/How did we compare/)).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "Notes" }));
-  const noteName = "Saved from: What changed at low tide?";
-  fireEvent.click(screen.getByRole("button", { name: noteName }));
-  expect(screen.getByRole("heading", { name: noteName })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Save to Notes" }));
+  fireEvent.click(screen.getByRole("button", { name: "View saved note" }));
+  const noteName = "Survey method";
+  const note = screen.getByRole("heading", { name: noteName });
+  expect(document.activeElement).toBe(note);
+  expect(within(note.closest("article")!).getByText(/same depth on both visits/)).toBeTruthy();
   switchNotebook(/Orchard notes/);
   fireEvent.click(screen.getByRole("button", { name: "Notes" }));
-  expect(screen.queryByRole("button", { name: noteName })).toBeNull();
+  expect(screen.queryByRole("heading", { name: noteName })).toBeNull();
   switchNotebook(/Coastal fieldwork/);
-  expect(screen.getByRole("button", { name: noteName })).toBeTruthy();
+  expect(screen.getByRole("heading", { name: noteName })).toBeTruthy();
   view.unmount();
   render(<WorkspacePreview />);
   fireEvent.click(screen.getByRole("button", { name: "Notes" }));
-  expect(screen.queryByRole("button", { name: noteName })).toBeNull();
+  expect(screen.queryByRole("heading", { name: noteName })).toBeNull();
   expect(fetch).not.toHaveBeenCalled();
 });
 

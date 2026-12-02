@@ -4,7 +4,7 @@ import { Button, Icon, NotebookSelect } from "./ui";
 export type WorkspaceView = "sources" | "find" | "chat" | "notes" | "settings";
 
 export function Workspace({ notebooks, notebookId, onNotebookChange, switchingDisabled, view, onViewChange,
-  chatAvailable = false, settingsAvailable = false, notebookAction, status, children }: {
+  chatAvailable = false, settingsAvailable = false, sourceCount, noteCount, notebookAction, status, children }: {
   notebooks: readonly { id: string; title: string }[];
   notebookId: string;
   onNotebookChange: (id: string) => void;
@@ -13,6 +13,8 @@ export function Workspace({ notebooks, notebookId, onNotebookChange, switchingDi
   onViewChange: (view: WorkspaceView) => void;
   chatAvailable?: boolean;
   settingsAvailable?: boolean;
+  sourceCount?: number;
+  noteCount?: number;
   notebookAction?: ReactNode;
   status?: ReactNode;
   children: ReactNode;
@@ -84,12 +86,16 @@ export function Workspace({ notebooks, notebookId, onNotebookChange, switchingDi
           }}>
           {notebookId && chatAvailable ? <button type="button" data-ui="navigation" aria-current={view === "chat" ? "page" : undefined}
             onClick={() => openView("chat")}><Icon name="chat" /> Chat</button> : null}
-          <button type="button" data-ui="navigation" aria-current={view === "sources" ? "page" : undefined}
-            onClick={() => openView("sources")}><Icon name="note" /> Sources</button>
+          <button type="button" data-ui="navigation" data-view="sources" aria-current={view === "sources" ? "page" : undefined}
+            onClick={() => openView("sources")}><Icon name="note" /> Sources
+            {sourceCount !== undefined ? <span className="workspace-nav__count" aria-hidden="true">{sourceCount}</span> : null}
+          </button>
           {notebookId ? <button type="button" data-ui="navigation" aria-current={view === "find" ? "page" : undefined}
             onClick={() => openView("find")}><Icon name="search" /> Find passages</button> : null}
           {notebookId && chatAvailable ? <button type="button" data-ui="navigation" aria-current={view === "notes" ? "page" : undefined}
-            onClick={() => openView("notes")}><Icon name="bookmark" /> Notes</button> : null}
+            onClick={() => openView("notes")}><Icon name="bookmark" /> Notes
+            {noteCount !== undefined ? <span className="workspace-nav__count" aria-hidden="true">{noteCount}</span> : null}
+          </button> : null}
           {settingsAvailable ? <button type="button" data-ui="navigation" aria-current={view === "settings" ? "page" : undefined}
             onClick={() => openView("settings")}>Settings</button> : null}
         </nav> : null}

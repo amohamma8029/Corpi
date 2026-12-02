@@ -1,4 +1,5 @@
 import type { Citation, Message, Note } from "../workspace/Conversation";
+import type { AttachmentSource } from "../workspace/Composer";
 
 const fieldReportTitle = "Tidepool field report.pdf";
 const observation = "The north pool cooled from 21 to 16 C during the afternoon survey.";
@@ -11,7 +12,14 @@ export interface PreviewPdf {
   loadBytes: (signal: AbortSignal) => Promise<Uint8Array>;
 }
 
-export const fieldReportPdf: PreviewPdf = {
+export type PreviewSource = AttachmentSource & {
+  detail: string;
+} & (
+  | { status: "unavailable"; issue: string }
+  | { status: "preparing" | "ready"; pdf: PreviewPdf }
+);
+
+const fieldReportPdf: PreviewPdf = {
   id: "field-report",
   title: fieldReportTitle,
   loadBytes: async (signal) => samplePdfBytes(signal, "Tidepool field report", "North pool observations", observation, protocol),
@@ -27,13 +35,58 @@ export const importedSamplePdf: PreviewPdf = {
   ),
 };
 
+function samplePdf(id: string, title: string, heading: string, line: string, secondLine: string): PreviewPdf {
+  return { id, title, loadBytes: async (signal) => samplePdfBytes(signal, title.slice(0, -4), heading, line, secondLine) };
+}
+
+const southReading = "16:05 - Water temperature 18 C at the same marker.";
+const southPoolPdf = samplePdf("south-pool", "South pool log.pdf", "South pool readings",
+  "10:55 - Water temperature 20 C at the marker post.", southReading);
+const tidesPdf = samplePdf("tide-tables", "Tide tables, March.pdf", "Afternoon low water",
+  "Low water at 14:52. Predicted height: 0.6 m.", "Record observed tide times alongside the predictions.");
+const methodPdf = samplePdf("method-sheet", "Survey method sheet.pdf", "Sampling method",
+  "Check the probe against the reference bath.", "Use the depth marker on both visits.");
+const weatherPdf = samplePdf("weather", "Weather station export.pdf", "Afternoon observations",
+  "14:00 - Air temperature 17 C. Wind north-west at 12 knots.", "Conditions remained steady through the afternoon check.");
+const southCitation: Citation = { id: "south-pool-2", title: southPoolPdf.title, page: 2 };
+const tidesCitation: Citation = { id: "tide-tables-2", title: tidesPdf.title, page: 2 };
+
+export const citationPdfs: ReadonlyMap<string, PreviewPdf> = new Map([
+  [fieldCitation.id, fieldReportPdf], [southCitation.id, southPoolPdf], [tidesCitation.id, tidesPdf],
+]);
+
+function readySource(pdf: PreviewPdf, description: string): PreviewSource {
+  return { id: pdf.id, title: pdf.title, status: "ready", pdf, detail: `2 pages · ${description}` };
+}
+
+export const coastalSources: readonly PreviewSource[] = [
+  {
+    id: "scanned-appendix", title: "ملحق المسح · Scanned survey appendix.pdf", status: "unavailable",
+    issue: "Original unavailable", detail: "The original copy is missing from this notebook.",
+  },
+  {
+    id: "transect", title: "Estuary transect.pdf", status: "unavailable",
+    issue: "Import stopped", detail: "The upload stopped before a complete PDF was saved.",
+  },
+  readySource(fieldReportPdf, "North pool observations"),
+  readySource(southPoolPdf, "Before and after low water"),
+  readySource(tidesPdf, "March predictions"),
+  readySource(methodPdf, "Probe and depth checks"),
+  readySource(weatherPdf, "Afternoon conditions"),
+];
+
+export const sampleMatches = [
+  { citation: fieldCitation, text: observation },
+  { citation: southCitation, text: southReading },
+];
+
 const initialAnswer: Message = {
   id: "tidepool-answer",
   role: "answer",
   paragraphs: [
-    { text: "The north pool cooled by five degrees between the two measurements. The field report records 21 °C at the first visit and 16 °C in the afternoon.", citations: [fieldCitation] },
-    { text: "The team measured at a consistent depth, which makes the two readings comparable. The report describes the observations for this pool; it does not establish that the nearby pools changed by the same amount." },
-    { text: "An older notebook entry mentions wind, but its original is unavailable. Treat that detail as unverified.", citations: [{ id: "missing", title: "Archived observation" }] },
+    { lead: "The north pool cooled by five degrees.", text: "The field report records 21 °C at the first visit and 16 °C in the afternoon.", citations: [fieldCitation] },
+    { text: "Both readings were taken at the same depth, so they’re comparable." },
+    { text: "An older notebook entry mentions wind. I’d leave that detail out of the field notes.", citations: [{ id: "missing", title: "Archived observation" }] },
   ],
 };
 
@@ -49,18 +102,33 @@ export const sampleNotebooks: SampleNotebook[] = [
     id: "coast",
     title: "Coastal fieldwork",
     conversations: [
-      { id: "tidepool", title: "What changed at low tide?", messages: [
-        { id: "tidepool-question", role: "question", paragraphs: [{ text: "What changed in the north tidepool during the afternoon survey?" }] },
+      { id: "tidepool", title: "Afternoon tidepool survey", messages: [
+        { id: "tidepool-question", role: "question", paragraphs: [{ text: "Summarize the north pool readings for my field notes." }] },
         initialAnswer,
+        { id: "south-follow-up", role: "question", paragraphs: [{ text: "And the south pool? Check the timing before comparing them." }] },
+        { id: "south-answer", role: "answer", paragraphs: [
+          { lead: "The south pool cooled from 20 °C to 18 °C.", text: "Those readings were at 10:55 and 16:05. I’d report the pools separately.", citations: [southCitation] },
+          { text: "The tide tables put low water at 14:52 that day.", citations: [tidesCitation] },
+        ] },
       ] },
       { id: "methods", title: "Survey method", messages: [
         { id: "method-question", role: "question", paragraphs: [{ text: "How did we compare the two readings?" }] },
         { id: "method-answer", role: "answer", paragraphs: [{ text: protocol, citations: [fieldCitation] }] },
       ] },
     ],
-    notes: [{ id: "sample-reminder", title: "Before the next survey", message: {
-      id: "reminder", role: "answer", paragraphs: [{ text: "Bring the depth marker so measurements are comparable." }],
-    } }],
+    notes: [
+      { id: initialAnswer.id, title: "North pool cooling", fromConversation: "Afternoon tidepool survey",
+        message: { ...initialAnswer, paragraphs: initialAnswer.paragraphs.slice(0, 1) } },
+      { id: "sample-reminder", title: "Before the next survey", message: {
+        id: "reminder", role: "answer", paragraphs: [{ text: "Bring the depth marker so measurements are comparable." }],
+      } },
+      { id: "sample-tides", title: "Questions for the tide tables", message: {
+        id: "tide-notes", role: "answer", paragraphs: [{
+          text: "Does low water at 14:52 explain the gap between the two pools? Check whether the south pool readings were later than planned.",
+          citations: [tidesCitation],
+        }],
+      } },
+    ],
   },
   {
     id: "orchard",

@@ -101,6 +101,7 @@ const iconPaths = {
   next: "m10 6 6 6-6 6",
   menu: "M4 7h16M4 12h16M4 17h10",
   book: "M5 4h11a2 2 0 0 1 2 2v14H7a3 3 0 0 1 0-6h11M5 4v11",
+  read: "M12 7c-2-2-5-3-9-2v13c4-1 7 0 9 2 2-2 5-3 9-2V5c-4-1-7 0-9 2zm0 0v13",
   bookmark: "M6 4h12v16l-6-4-6 4z",
   note: "M6 4h9l3 3v13H6zM15 4v3h3M9 11h6M9 15h6",
   chat: "M5 6.5h14v9H10l-4 3v-3H5z",

@@ -76,15 +76,16 @@ With mise activated, `node`, `pnpm`, `just`, `uv`, and `cargo` resolve to the pi
 
 Create or open a notebook, then add one PDF at a time. Corpi copies the bytes into the user's
 app-data directory; moving the selected file later doesn't change the saved original. Replacing a
-PDF keeps the previous current file available until the new version is ready. The Files section
-opens the exact saved import, including older history. Identical current/pending PDFs in one
-notebook reuse their source entry, and healthy physical originals can be shared across notebooks.
+PDF keeps the previous current file available until the new version is ready. Expand a PDF in
+**Sources** and use **Saved files** to open the exact copy, including older versions. Identical
+current/pending PDFs in one notebook reuse their source entry, and healthy physical originals can
+be shared across notebooks.
 
-Unfinished imports reappear when their notebook is reopened. Complete saved input offers Retry;
-an interrupted partial upload asks you to select the PDF again for the same attempt. Cancel
-discards the unfinished attempt. The PDF viewer keeps keyboard focus inside while open and
-returns it to the Open button on close; Escape also closes it. A failed open shows a wrapping error
-message while retaining the original file.
+Unfinished imports reappear when their notebook is reopened. Under **Needs attention**, use
+**Select PDF again** to continue an interrupted upload. When the complete file was saved, use
+**Retry from saved PDF**. **Cancel import** discards the unfinished attempt. The PDF viewer
+keeps keyboard focus inside while open and returns it to **Open** on close; Escape also closes
+it. A failed open shows a wrapping error message while retaining the original file.
 
 The core enforces a configurable **25,000,000-byte** starting upload limit, a **120-second** total
 transfer deadline, and a **30-second** no-bytes deadline. Only one incoming PDF transfer runs per
@@ -109,7 +110,7 @@ Environment overrides are read by the core at startup:
 Original-PDF import, viewing, extraction, and readability review are implemented. Complete
 extraction queues local search automatically; partial PDFs require confirmation of the usable
 pages. A source becomes ready after both word and meaning-search data pass their publication
-checks. The Files section keeps the saved original accessible throughout processing.
+checks. **Saved files** keeps the original accessible throughout processing.
 
 ### Local search setup
 
@@ -139,7 +140,7 @@ Your query text stays in place; submit it again for current results. These check
 inference, download a model, or automatically repeat a search. A pending replacement or model
 choice alone keeps eligible existing search available.
 
-The Files section offers **Cancel search preparation** and, for eligible stopped work,
+Expand a PDF in **Sources** to find **Cancel search preparation** and, for eligible stopped work,
 **Resume search preparation**. Resume keeps already prepared chunks, saved settings, attempt
 limits and time charges. It does not grant a fresh allowance. Exhausted work cannot be resumed.
 Cancellation remains stopped after restarting the app; non-cancelled interrupted work recovers

@@ -11,29 +11,57 @@ export interface Citation {
 export interface Message {
   id: string;
   role: "question" | "answer";
-  paragraphs: readonly { text: string; citations?: readonly Citation[] }[];
+  paragraphs: readonly { text: string; lead?: string; citations?: readonly Citation[] }[];
   attachments?: readonly { id: string; title: string }[];
 }
 
-export function MessageContent({ message, onCitation }: {
+function CitationTab({ citation, onOpen, cited = true }: {
+  citation: Citation;
+  cited?: boolean;
+  onOpen: (citation: Citation, opener: HTMLButtonElement) => void;
+}) {
+  return <PageTab page={citation.page} cited={cited}
+    aria-label={citation.page === undefined ? `Citation unavailable: ${citation.title}`
+      : `Open citation: ${citation.title}, page ${citation.page}`}
+    onClick={(event) => onOpen(citation, event.currentTarget)} />;
+}
+
+function MessageContent({ message, onCitation, cited = true }: {
   message: Message;
   onCitation: (citation: Citation, opener: HTMLButtonElement) => void;
+  cited?: boolean;
 }) {
   return <div className="message-content">
     {message.paragraphs.map((paragraph, index) => <div className="message-paragraph" key={index}>
-      <p dir="auto">{paragraph.text}</p>
+      <p dir="auto">{paragraph.lead ? <><strong>{paragraph.lead}</strong>{" "}</> : null}{paragraph.text}</p>
       {paragraph.citations?.length ? <div className="message-links">
-        {paragraph.citations.map((citation) => <PageTab key={citation.id} page={citation.page} cited
-          aria-label={citation.page === undefined ? `Citation unavailable: ${citation.title}`
-            : `Open citation: ${citation.title}, page ${citation.page}`}
-          onClick={(event) => onCitation(citation, event.currentTarget)} />)}
+        {paragraph.citations.map((citation) => <CitationTab key={citation.id} citation={citation} onOpen={onCitation} cited={cited} />)}
       </div> : null}
     </div>)}
   </div>;
 }
 
+function ReplySources({ message, onCitation }: {
+  message: Message;
+  onCitation: (citation: Citation, opener: HTMLButtonElement) => void;
+}) {
+  const citations = [...new Map(message.paragraphs.flatMap(
+    (paragraph) => (paragraph.citations ?? []).map((citation) => [citation.id, citation] as const),
+  )).values()];
+  if (!citations.length) return null;
+  return <details className="reply-sources workspace-disclosure">
+    <summary>Sources for this reply <span>{citations.length}</span></summary>
+    <ul className="ruled-list" aria-label="Sources for this reply">
+      {citations.map((citation) => <li key={citation.id}>
+        <bdi>{citation.title}</bdi>
+        <CitationTab citation={citation} onOpen={onCitation} />
+      </li>)}
+    </ul>
+  </details>;
+}
+
 export function Conversation({ title, conversations, conversationId, onConversationChange, messages, draft, onDraftChange,
-  status, onSend, onStop, onCitation, onSave, savedIds, attachments, notice }: {
+  status, onSend, onStop, onCitation, onSave, onOpenNote, savedIds, attachments, notice }: {
   title: string;
   conversations: readonly { id: string; title: string }[];
   conversationId: string;
@@ -46,6 +74,7 @@ export function Conversation({ title, conversations, conversationId, onConversat
   onStop: () => void;
   onCitation: (citation: Citation, opener: HTMLButtonElement) => void;
   onSave: (message: Message) => void;
+  onOpenNote: (messageId: string) => void;
   savedIds: ReadonlySet<string>;
   attachments: AttachmentPicker;
   notice?: string;
@@ -82,17 +111,24 @@ export function Conversation({ title, conversations, conversationId, onConversat
       atEnd.current = scrollHeight - scrollTop - clientHeight < 32;
     }}>
       <div className="conversation-measure">
-        {messages.map((message) => <article key={message.id} className={`conversation-message conversation-message--${message.role}`}
-          aria-label={message.role === "question" ? "Your message" : "Corpi reply"}>
-          <div className="message-author">{message.role === "question" ? "You" : "Corpi"}</div>
-          <MessageContent message={message} onCitation={onCitation} />
-          {message.attachments?.length ? <ul className="composer-files" aria-label="Attached PDFs">
-            {message.attachments.map((source) => <li key={source.id}><Icon name="note" /> <bdi>{source.title}</bdi></li>)}
-          </ul> : null}
-          {message.role === "answer" ? <Button variant="quiet" disabled={savedIds.has(message.id)} onClick={() => onSave(message)}>
-            <Icon name={savedIds.has(message.id) ? "check" : "bookmark"} /> {savedIds.has(message.id) ? "Saved to Notes" : "Save to Notes"}
-          </Button> : null}
-        </article>)}
+        {messages.map((message) => {
+          const isSaved = savedIds.has(message.id);
+          return <article key={message.id} className={`conversation-message conversation-message--${message.role}`}
+            aria-label={message.role === "question" ? "Your message" : "Corpi reply"}>
+            <div className="message-author">{message.role === "question" ? "You" : "Corpi"}</div>
+            <MessageContent message={message} onCitation={onCitation} />
+            {message.attachments?.length ? <ul className="composer-files" aria-label="Attached PDFs">
+              {message.attachments.map((source) => <li key={source.id}><Icon name="note" /> <bdi>{source.title}</bdi></li>)}
+            </ul> : null}
+            {message.role === "answer" ? <div className="reply-actions">
+              <ReplySources message={message} onCitation={onCitation} />
+              <Button className="reply-note" size="compact" variant="quiet" data-saved={isSaved}
+                onClick={() => isSaved ? onOpenNote(message.id) : onSave(message)}>
+                <Icon name="bookmark" /> {isSaved ? "View saved note" : "Save to Notes"}
+              </Button>
+            </div> : null}
+          </article>;
+        })}
         {status === "waiting" ? <p className="conversation-status" role="status">Waiting for a reply…</p> : null}
         {status === "stopped" ? <p className="conversation-status" role="status">Reply stopped.</p> : null}
       </div>
@@ -108,30 +144,46 @@ export function Conversation({ title, conversations, conversationId, onConversat
 export interface Note {
   id: string;
   title: string;
+  fromConversation?: string;
   message: Message;
 }
 
-export function Notes({ notes, selectedNote, onNoteChange, onCitation }: {
+export function Notes({ notes, focusedNoteId, onCitation }: {
   notes: readonly Note[];
-  selectedNote?: Note;
-  onNoteChange: (id: string) => void;
+  focusedNoteId?: string;
   onCitation: (citation: Citation, opener: HTMLButtonElement) => void;
 }) {
-  return <section className="workspace-page">
+  const target = useRef<HTMLHeadingElement>(null);
+  useLayoutEffect(() => {
+    if (!target.current) return;
+    target.current.scrollIntoView({ block: "nearest", inline: "nearest" });
+    target.current.focus({ preventScroll: true });
+  }, [focusedNoteId]);
+  const saved = notes.filter((note) => note.fromConversation).length;
+  return <section className="workspace-page notes-view" aria-label="Notes">
     <header className="workspace-view-header">
-      <h1>Notes</h1>
+      <h1>{notes.length ? `${notes.length} ${notes.length === 1 ? "note" : "notes"}` : "Notes"}
+        {saved ? <span className="summary-detail"> · {saved} saved from chat</span> : null}
+      </h1>
     </header>
     <div className="workspace-page__body">
-      {notes.length ? <ul className="notes-list ruled-list" aria-label="Saved notes">
-        {notes.map((note) => <li key={note.id}><button type="button" data-ui="note-row"
-          aria-pressed={selectedNote?.id === note.id} onClick={() => onNoteChange(note.id)}>
-          <Icon name="bookmark" /> <bdi>{note.title}</bdi>
-        </button></li>)}
+      {notes.length ? <ul className="notes-list ruled-list" aria-label="Notebook notes">
+        {notes.map((note) => <li key={note.id}>
+          <article className="notebook-note" data-saved={Boolean(note.fromConversation)}>
+            <div className="notebook-note__kind">
+              <Icon name={note.fromConversation ? "chat" : "bookmark"} />
+              {note.fromConversation ? "From chat" : "Personal note"}
+            </div>
+            <div className="notebook-note__body">
+              <h2 dir="auto" tabIndex={-1} ref={note.id === focusedNoteId ? target : undefined}>{note.title}</h2>
+              <MessageContent message={note.message} onCitation={onCitation} cited={Boolean(note.fromConversation)} />
+              {note.fromConversation && note.title !== note.fromConversation ? (
+                <p className="notebook-note__origin">Saved from “<bdi>{note.fromConversation}</bdi>”</p>
+              ) : null}
+            </div>
+          </article>
+        </li>)}
       </ul> : <p className="workspace-caption">Save an answer from a conversation to keep it here.</p>}
-      {selectedNote ? <article className="saved-note">
-        <h2 dir="auto">{selectedNote.title}</h2>
-        <MessageContent message={selectedNote.message} onCitation={onCitation} />
-      </article> : null}
     </div>
   </section>;
 }
