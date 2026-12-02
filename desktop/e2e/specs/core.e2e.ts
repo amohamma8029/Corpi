@@ -173,10 +173,10 @@ async function importPdf(fixture: PdfFixture) {
 }
 
 async function openPdf(filename: string) {
-  const buttons = await $$(".source-list li button");
+  const buttons = await $$("button[data-ui='source']");
   for (const button of buttons) {
     if ((await button.getText()).includes(filename)) {
-      await button.click();
+      if (await button.getAttribute("aria-expanded") !== "true") await button.click();
       break;
     }
   }
@@ -195,7 +195,7 @@ async function openPdf(filename: string) {
   }), { timeout: 5000, timeoutMsg: "Opening the PDF did not move focus into a modal viewer" });
 }
 
-async function closePdf(viaCancel = false) {
+async function closePdf(viaCancel = false, returnTo = ".import-list button[data-pdf-open]") {
   if (viaCancel && process.env.CORPI_E2E_PROVIDER === "embedded") {
     // This provider dispatches untrusted KeyboardEvents, which cannot trigger
     // native Escape dismissal. Exercise the browser's actual cancel API instead.
@@ -209,19 +209,29 @@ async function closePdf(viaCancel = false) {
     return !snapshot.filename && snapshot.activeWorkers === 0 && snapshot.clearedCanvas;
   }, { timeout: 15000, timeoutMsg: "Closing the PDF did not release its worker and canvas" });
   record("closed", await viewerSnapshot());
-  await browser.waitUntil(() => browser.execute(() => {
-    const focused = document.activeElement;
-    return focused?.closest(".import-list") !== null && focused?.textContent === "Open";
-  }), { timeout: 5000, timeoutMsg: "Closing the viewer did not restore focus to its Open button" });
+  await browser.waitUntil(() => browser.execute((selector) => document.activeElement?.matches(selector) ?? false, returnTo), {
+    timeout: 5000, timeoutMsg: "Closing the viewer did not restore focus to its opener",
+  });
 }
 
 async function selectedNotebookMatches(title: string): Promise<boolean> {
-  // Query the live selection each time: an old option remains in the DOM, so
-  // a cached WebDriver handle to `option:checked` can keep reading old text.
   return browser.execute((expected) => {
-    const select = document.querySelector<HTMLSelectElement>("#notebook-select");
-    return Boolean(select?.value && select.selectedOptions[0]?.textContent === expected);
+    const select = document.querySelector<HTMLElement>("#notebook-select");
+    return Boolean(select?.dataset.notebookId && select.querySelector(".notebook-switcher__text > span")?.textContent === expected);
   }, title);
+}
+
+async function createNotebook(title: string) {
+  const input = $("#new-notebook-title");
+  if (!(await input.isDisplayed())) await $("#new-notebook-toggle").click();
+  await input.setValue(title);
+  await $("#create-notebook").click();
+}
+
+async function openNotebookView(name: "Sources" | "Find passages") {
+  const menu = $("button=Menu");
+  if (await menu.isDisplayed()) await menu.click();
+  await $(`button=${name}`).click();
 }
 
 describe("Corpi native notebook and PDF workflow", () => {
@@ -302,12 +312,11 @@ describe("Corpi native notebook and PDF workflow", () => {
     // for the newly requested notebook, then wait for the exact new selection.
     const previousMatched = await selectedNotebookMatches(notebookTitle);
     await expect(previousMatched).toBe(false);
-    await $("#new-notebook-title").setValue(notebookTitle);
-    await $("#create-notebook").click();
+    await createNotebook(notebookTitle);
     await browser.waitUntil(() => selectedNotebookMatches(notebookTitle), {
       timeout: 10000, timeoutMsg: "The newly created viewer notebook was not selected",
     });
-    await expect($("#notebook-select")).toHaveValue(/.+/);
+    await expect($("#notebook-select")).toHaveAttribute("data-notebook-id", /.+/);
     record("created-notebook-selection", {
       previousMatched, matchedRequested: await selectedNotebookMatches(notebookTitle),
     });
@@ -318,7 +327,7 @@ describe("Corpi native notebook and PDF workflow", () => {
     await openPdf(textPdf.filename);
     const first = await waitForPage(firstPageColor);
     const inertBackground = await browser.execute(() => {
-      document.querySelector<HTMLInputElement>("#new-notebook-title")!.focus();
+      document.querySelector<HTMLButtonElement>("#notebook-select")!.focus();
       return document.querySelector("[data-testid='pdf-viewer']")!.contains(document.activeElement);
     });
     await expect(inertBackground).toBe(true);
@@ -356,13 +365,13 @@ describe("Corpi native notebook and PDF workflow", () => {
     await expect(matchesPage({ ...first, pixels: blank }, firstPageColor)).toBe(false); // allocated canvas control
     record("first-page", first);
     await browser.saveScreenshot(path.join(results, "text-page-one.png"));
-    await $("[data-testid='pdf-viewer']").$("button=Next page").click();
+    await $("[data-testid='pdf-viewer'] [aria-label='Next page']").click();
     record("second-page", await waitForPage(secondPageColor, 2));
     await browser.saveScreenshot(path.join(results, "text-page-two.png"));
-    await $("[data-testid='pdf-viewer']").$("button=Previous page").click();
+    await $("[data-testid='pdf-viewer'] [aria-label='Previous page']").click();
     await waitForPage(firstPageColor);
-    await $("[data-testid='pdf-viewer']").$("button=Zoom in").waitForEnabled();
-    await $("[data-testid='pdf-viewer']").$("button=Zoom in").click();
+    await $("[data-testid='pdf-viewer'] [aria-label='Zoom in']").waitForEnabled();
+    await $("[data-testid='pdf-viewer'] [aria-label='Zoom in']").click();
     await expect($("[data-testid='pdf-viewer'] [aria-live='polite']")).toHaveText("110%");
     await waitForPage(firstPageColor);
     await closePdf();
@@ -374,8 +383,8 @@ describe("Corpi native notebook and PDF workflow", () => {
     await waitForPage(rasterColor);
     for (let step = 0; step < 17; step += 1) {
       const before = (await viewerSnapshot()).zoom;
-      await $("[data-testid='pdf-viewer']").$("button=Zoom in").waitForEnabled();
-      await $("[data-testid='pdf-viewer']").$("button=Zoom in").click();
+      await $("[data-testid='pdf-viewer'] [aria-label='Zoom in']").waitForEnabled();
+      await $("[data-testid='pdf-viewer'] [aria-label='Zoom in']").click();
       await browser.waitUntil(async () => (await viewerSnapshot()).zoom > before,
         { timeout: 5000, timeoutMsg: "PDF viewer zoom did not advance" });
     }
@@ -463,7 +472,7 @@ describe("Corpi native notebook and PDF workflow", () => {
         for (const callback of pending) callback();
       };
     });
-    await $("[data-testid='pdf-viewer']").$("button=Zoom in").click();
+    await $("[data-testid='pdf-viewer'] [aria-label='Zoom in']").click();
     await browser.waitUntil(async () => {
       const held = await browser.execute(() => window.__corpiE2E.renderHeld);
       const snapshot = await viewerSnapshot();
@@ -512,15 +521,15 @@ describe("Corpi native notebook and PDF workflow", () => {
   if (process.env.CORPI_RUN_MODEL_DOWNLOAD === "1" || process.env.CORPI_RUN_INSTALLED_MODEL_E2E === "1") it(
     "prepares the default model, publishes PDF readiness, and switches the notebook model",
     async () => {
-      const previousNotebook = await $("#notebook-select").getValue();
-      await $("#new-notebook-title").setValue(`Native search ${randomUUID()}`);
-      await $("#create-notebook").click();
-      await browser.waitUntil(async () => (await $("#notebook-select").getValue()) !== previousNotebook, {
+      const previousNotebook = await $("#notebook-select").getAttribute("data-notebook-id");
+      await createNotebook(`Native search ${randomUUID()}`);
+      await browser.waitUntil(async () => (await $("#notebook-select").getAttribute("data-notebook-id")) !== previousNotebook, {
         timeout: 10000, timeoutMsg: "The new search notebook was not selected",
       });
       await browser.waitUntil(() => browser.execute(() => document.querySelectorAll(".source-list li").length === 0), {
         timeout: 10000, timeoutMsg: "Previous notebook sources did not clear",
       });
+      await $("#search-settings-toggle").click();
       await $("#search-model").waitForDisplayed();
       const settings = $("[aria-label='Local search models']");
       const installed = (name: string) => browser.execute((expected) => {
@@ -553,6 +562,38 @@ describe("Corpi native notebook and PDF workflow", () => {
       await expect($("[aria-label='Search preparation']")).toHaveText(expect.stringContaining("Search data ready"));
       record("native-search-ready", { importToUiReadyMs: Date.now() - started, fixture: fixture.filename });
       await browser.saveScreenshot(path.join(results, "search-ready.png"));
+
+      await openNotebookView("Find passages");
+      const searchInput = $("#notebook-search-query");
+      const searchMode = $("#notebook-search-mode");
+      const query = "soil moisture";
+      const citation = '[aria-label="Open native-search.pdf, page 2"]';
+      for (const mode of ["words", "meaning"]) {
+        if (process.env.CORPI_E2E_PROVIDER === "embedded") {
+          await browser.execute((value) => {
+            const select = document.querySelector<HTMLSelectElement>("#notebook-search-mode")!;
+            select.value = value;
+            select.dispatchEvent(new Event("change", { bubbles: true }));
+          }, mode);
+        } else {
+          await searchMode.selectByAttribute("value", mode);
+        }
+        await searchInput.setValue(query);
+        await $(".notebook-search").$("button=Search").click();
+        await $(citation).waitForDisplayed({ timeout: 30000 });
+        const scrollBefore = await browser.execute(() => document.querySelector(".notebook-search")!.scrollTop);
+        await $(citation).click();
+        await waitForPage(secondPageColor, 2);
+        await closePdf(true, citation);
+        await expect(searchInput).toHaveValue(query);
+        await expect(searchMode).toHaveValue(mode);
+        await expect($(citation)).toBeDisplayed();
+        const scrollAfter = await browser.execute(() => document.querySelector(".notebook-search")!.scrollTop);
+        await expect(scrollAfter).toBe(scrollBefore);
+        record("native-search-reader", { mode, page: 2, scrollBefore, scrollAfter });
+      }
+      await openNotebookView("Sources");
+      if (!(await $("#search-model").isDisplayed())) await $("#search-settings-toggle").click();
 
       if (process.env.CORPI_E2E_PROVIDER === "embedded") {
         // The embedded provider's option click does not dispatch a native

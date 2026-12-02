@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { getNotebookSearchState, searchNotebook, type NotebookSearchResponse, type NotebookSearchResult } from "../api/client";
-import { NotebookSearch } from "./NotebookSearch";
+import { NotebookSearch, type NotebookSearchSession } from "./NotebookSearch";
 
 vi.mock("../api/client", () => ({ searchNotebook: vi.fn(), getNotebookSearchState: vi.fn() }));
 const connection = { base_url: "http://127.0.0.1:1234", token: "test-only" };
@@ -36,14 +36,15 @@ it("searches only on submit, preserves canonical RTL text and opens the mapped s
   expect(searchNotebook).not.toHaveBeenCalled();
   submit();
   const button = await screen.findByRole("button", { name: "Open original.pdf, page 2" });
+  expect(button.textContent).toBe("p.2");
+  expect(button.hasAttribute("data-cited")).toBe(false);
   expect(screen.getByText(result.text).getAttribute("dir")).toBe("auto");
-  expect(screen.getByText(/Saved PDF: original.pdf/)).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "original.pdf" })).toBeTruthy();
   expect(screen.getByText(/Previous saved version/)).toBeTruthy();
   expect(screen.getByText(/Search model: MiniLM-L6-v2/)).toBeTruthy();
-  expect(screen.getByRole("heading", { name: "original.pdf" })).toBeTruthy();
-  expect(screen.getByText("Notebook source: Arabic rain study")).toBeTruthy();
+  expect(screen.getByText("Arabic rain study").parentElement?.textContent).toBe("Notebook source: Arabic rain study");
   fireEvent.click(button);
-  expect(open).toHaveBeenCalledWith(result, 2);
+  expect(open).toHaveBeenCalledWith(result, 2, button);
   expect(searchNotebook).toHaveBeenCalledWith(connection, "one", "rainfall", "meaning", expect.any(AbortSignal));
 });
 
@@ -70,7 +71,7 @@ it("offers one PDF button per cited page without dropping the original citation 
   submit();
   expect(await screen.findAllByRole("button", { name: "Open original.pdf, page 2" })).toHaveLength(1);
   fireEvent.click(screen.getByRole("button", { name: "Open original.pdf, page 3" }));
-  expect(open).toHaveBeenCalledWith(mapped, 3);
+  expect(open).toHaveBeenCalledWith(mapped, 3, screen.getByRole("button", { name: "Open original.pdf, page 3" }));
   expect(mapped.citations).toHaveLength(3);
 });
 
@@ -154,6 +155,36 @@ it("keeps valid results when the lightweight state is unchanged", async () => {
   await screen.findByText(result.text);
   await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
   expect(screen.getByText(result.text)).toBeTruthy();
+  expect(searchNotebook).toHaveBeenCalledTimes(1);
+});
+
+it.each(["words", "meaning"] as const)("rechecks %s results before restoring Find passages", async (mode) => {
+  const session: NotebookSearchSession = { query: "", mode, result: null, searched: false, scrollTop: 0 };
+  vi.mocked(searchNotebook).mockResolvedValue({ ...response, mode });
+  const renderSearch = (active: boolean) => <NotebookSearch connection={connection} notebookId="one"
+    active={active} session={session} onOpen={() => {}} />;
+  const view = render(renderSearch(true));
+  submit();
+  expect(await screen.findByText(result.text)).toBeTruthy();
+
+  view.rerender(renderSearch(false));
+  let checkRevision!: (revision: string) => void;
+  vi.mocked(getNotebookSearchState).mockImplementationOnce(() => new Promise((resolve) => {
+    checkRevision = (revision) => resolve({ notebook_id: "one", revision });
+  }));
+  view.rerender(renderSearch(true));
+  expect(screen.queryByText(result.text)).toBeNull();
+  expect(screen.getByRole("searchbox")).toHaveProperty("value", "rainfall");
+  expect(screen.getByRole("combobox")).toHaveProperty("value", mode);
+  await act(async () => checkRevision(response.revision));
+  expect(screen.getByText(result.text)).toBeTruthy();
+
+  view.rerender(renderSearch(false));
+  vi.mocked(getNotebookSearchState).mockResolvedValue({ notebook_id: "one", revision: "b".repeat(64) });
+  await act(async () => view.rerender(renderSearch(true)));
+  expect(screen.queryByText(result.text)).toBeNull();
+  expect(screen.getByText(/Search data changed/)).toBeTruthy();
+  expect(screen.getByRole("searchbox")).toHaveProperty("value", "rainfall");
   expect(searchNotebook).toHaveBeenCalledTimes(1);
 });
 

@@ -1,0 +1,158 @@
+/*
+ * Button, Badge, Textarea, and Select adapted from shadcn/ui (c1ead5c).
+ * Copyright (c) 2023 shadcn
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+import type { ComponentProps } from "react";
+import * as Select from "@radix-ui/react-select";
+import { Slot } from "@radix-ui/react-slot";
+import { cva, type VariantProps } from "class-variance-authority";
+import { clsx, type ClassValue } from "clsx";
+import { twMerge } from "tailwind-merge";
+
+function cn(...values: ClassValue[]) {
+  return twMerge(clsx(values));
+}
+
+const buttonVariants = cva(
+  "inline-flex cursor-pointer items-center justify-center gap-2 rounded-lg border text-sm font-semibold transition-colors disabled:cursor-default disabled:opacity-50",
+  {
+    variants: {
+      variant: {
+        primary: "border-accent bg-accent text-white hover:bg-accent-hover",
+        secondary: "border-line bg-sheet text-ink hover:bg-hover",
+        quiet: "border-transparent bg-transparent text-muted hover:bg-hover hover:text-ink",
+      },
+      size: {
+        standard: "min-h-9 px-3 py-1.5",
+        compact: "min-h-8 px-2.5 py-1 leading-5",
+        icon: "size-8 shrink-0 p-0",
+      },
+    },
+    defaultVariants: { variant: "secondary", size: "standard" },
+  },
+);
+
+export function Button({
+  variant, size, className, asChild, type = "button", ...props
+}: ComponentProps<"button"> & VariantProps<typeof buttonVariants> & { asChild?: boolean }) {
+  const Component = asChild ? Slot : "button";
+  return <Component {...props} type={asChild ? undefined : type} data-ui="button"
+    className={cn(buttonVariants({ variant, size }), className)} />;
+}
+
+export function PageTab({ page, cited, className, title, ...props }:
+  Omit<ComponentProps<"button">, "children" | "type"> & { page?: number; cited?: boolean; "aria-label": string }) {
+  return <button {...props} type="button" data-ui="page-tab" className={cn("page-tab", className)} title={title ?? props["aria-label"]}
+    data-page={page} data-cited={cited || undefined}>
+    {page === undefined ? "Unavailable" : <bdi dir="ltr">p.{page}</bdi>}
+  </button>;
+}
+const badgeVariants = cva("inline-flex rounded-full border px-2 py-0.5 text-xs font-semibold",
+  {
+    variants: {
+      tone: {
+        neutral: "border-line bg-hover text-muted",
+        warning: "border-warning-bg bg-warning-bg text-warning",
+      },
+    },
+    defaultVariants: { tone: "neutral" },
+  });
+
+export function Badge({ tone, className, ...props }: ComponentProps<"span"> & VariantProps<typeof badgeVariants>) {
+  return <span {...props} className={cn(badgeVariants({ tone }), className)} />;
+}
+
+export function Textarea({ className, ...props }: ComponentProps<"textarea">) {
+  return <textarea {...props} data-ui="textarea" className={cn(
+    "block w-full min-w-0 resize-none rounded-lg border border-transparent bg-sheet px-2 py-2 text-sm text-ink placeholder:text-muted",
+    className,
+  )} />;
+}
+
+export function Icon({ name }: { name: keyof typeof iconPaths }) {
+  return <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none"
+    stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round">
+    <path d={iconPaths[name]} />
+  </svg>;
+}
+
+const iconPaths = {
+  check: "m5 12 4 4L19 6",
+  chevron: "m7 10 5 5 5-5",
+  previous: "m14 6-6 6 6 6",
+  next: "m10 6 6 6-6 6",
+  menu: "M4 7h16M4 12h16M4 17h10",
+  book: "M5 4h11a2 2 0 0 1 2 2v14H7a3 3 0 0 1 0-6h11M5 4v11",
+  bookmark: "M6 4h12v16l-6-4-6 4z",
+  note: "M6 4h9l3 3v13H6zM15 4v3h3M9 11h6M9 15h6",
+  chat: "M5 6.5h14v9H10l-4 3v-3H5z",
+  search: "M16 16l4 4m-2-9a7 7 0 1 1-14 0 7 7 0 0 1 14 0Z",
+  paperclip: "m20 11-8.5 8.5a5 5 0 0 1-7-7L14 3a3.5 3.5 0 0 1 5 5l-9.5 9.5a1.5 1.5 0 0 1-2-2l8-8",
+  close: "m6 6 12 12M18 6 6 18",
+  plus: "M12 5v14M5 12h14",
+  minus: "M5 12h14",
+};
+
+const notebookCovers = [
+  { color: "#244f88", ink: "#89b7d3", drawing: "M-3 37Q18 40 19 18T47 3M-3 42Q22 46 23 22T47 9M-3 48Q27 51 28 27T47 16M-3 54Q30 56 33 33T47 23" },
+  { color: "#96573f", ink: "#eaba99", drawing: "m0 29 10-3 13 4 21-6m-44 14 10-3 13 4 21-6m-44 14 10-3 13 4 21-6" },
+  { color: "#496a58", ink: "#9eb7a2", drawing: "m-3 39 35-35M-3 49 45 1M-3 59 45 11M7 59l38-38m-28 38 28-28" },
+];
+
+function NotebookCover({ id }: { id: string }) {
+  const index = Array.from(id).reduce((sum, letter) => sum + letter.charCodeAt(0), id.length) % notebookCovers.length;
+  const { color, ink, drawing } = notebookCovers[index];
+  return <svg className="notebook-cover" viewBox="0 0 44 58" aria-hidden="true">
+    <rect width="44" height="58" fill={color} />
+    <path d={drawing} fill="none" stroke={ink} strokeWidth="1.6" />
+    <path d="M6 9h17M6 12h10" stroke="white" strokeWidth="1.5" />
+  </svg>;
+}
+
+export function NotebookSelect({ items, value, onChange, disabled }: {
+  items: readonly { id: string; title: string }[];
+  value: string;
+  onChange: (id: string) => void;
+  disabled?: boolean;
+}) {
+  return <Select.Root value={value} onValueChange={onChange} disabled={disabled || items.length === 0}>
+    <Select.Trigger id="notebook-select" data-ui="select" data-notebook-id={value} aria-label="Open notebook"
+      title={items.find((item) => item.id === value)?.title} className="notebook-switcher">
+      {value ? <NotebookCover id={value} /> : <span className="notebook-switcher__mark"><Icon name="book" /></span>}
+      <span className="notebook-switcher__text">
+        <small>Notebook</small>
+        <span dir="auto"><Select.Value placeholder={items.length ? "Choose a notebook" : "Notebooks"} /></span>
+      </span>
+      <Select.Icon asChild><span><Icon name="chevron" /></span></Select.Icon>
+    </Select.Trigger>
+    <Select.Portal>
+      <Select.Content position="popper" sideOffset={6} className="notebook-options">
+        <Select.Viewport>
+          {items.map((item) => <Select.Item key={item.id} value={item.id} className="notebook-option">
+            <NotebookCover id={item.id} />
+            <Select.ItemText><span dir="auto">{item.title}</span></Select.ItemText>
+            <Select.ItemIndicator asChild><span><Icon name="check" /></span></Select.ItemIndicator>
+          </Select.Item>)}
+        </Select.Viewport>
+      </Select.Content>
+    </Select.Portal>
+  </Select.Root>;
+}
