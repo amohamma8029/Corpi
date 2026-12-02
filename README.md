@@ -573,6 +573,15 @@ Run from the repository root:
 
 Core setup is `uv sync` inside `core/`; desktop setup is `pnpm install` inside `desktop/`. On macOS, set `UV_PYTHON` as shown above before syncing or launching the core.
 
+### Preview the notebook workspace
+
+Run `pnpm --dir desktop dev --host 127.0.0.1 --port 1421`, then open
+<http://127.0.0.1:1421/workspace-preview.html>. The preview uses the shared workspace
+and PDF reader with fictional notebooks. To try importing without leaving a draft,
+choose **Import sample PDF** from the paperclip. It adds a fictional PDF to Sources.
+The preview does not start the core or use a provider. Refreshing resets conversations,
+drafts, notes, and imported samples. The preview is not included in the desktop build.
+
 ### Verify local changes
 
 After setup, run `just test` for the core tests/static checks, tooling security-patch

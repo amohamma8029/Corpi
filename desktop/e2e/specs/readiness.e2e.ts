@@ -58,14 +58,16 @@ if (selected) {
 
   async function freshNotebook() {
     const title = `Readiness ${choice.profile} ${randomUUID()}`;
+    if (!(await $("#new-notebook-title").isDisplayed())) await $("#new-notebook-toggle").click();
     await $("#new-notebook-title").setValue(title);
     await $("#create-notebook").click();
     await browser.waitUntil(() => browser.execute((expected) => {
-      const select = document.querySelector<HTMLSelectElement>("#notebook-select");
-      return Boolean(select?.value && select.selectedOptions[0]?.textContent === expected
+      const select = document.querySelector<HTMLElement>("#notebook-select");
+      return Boolean(select?.dataset.notebookId && select.querySelector(".notebook-switcher__text > span")?.textContent === expected
         && document.querySelectorAll(".source-list li,.import-list li").length === 0);
     }, title), { timeout: 15000, timeoutMsg: "Fresh benchmark notebook was not selected" });
     const settings = $("[aria-label='Local search models']");
+    if (!(await $("#search-model").isDisplayed())) await $("#search-settings-toggle").click();
     await $("#search-model").waitForDisplayed();
     const modelName = await browser.execute((profile) => {
       const option = document.querySelector<HTMLOptionElement>(`#search-model option[value="${profile}"]`);
@@ -90,7 +92,7 @@ if (selected) {
       && (await settings.getAttribute("data-active-profile")) === choice.profile, {
       timeout: 15000, timeoutMsg: "Requested installed model did not become active on empty notebook",
     });
-    return String(await $("#notebook-select").getValue());
+    return String(await $("#notebook-select").getAttribute("data-notebook-id"));
   }
 
   async function installMeter(filename: string) {
