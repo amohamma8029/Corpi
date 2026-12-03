@@ -236,19 +236,32 @@ async function openNotebookView(name: "Sources" | "Find passages") {
 }
 
 async function resizeNativeViewport(width: number, height: number) {
-  const viewport = () => browser.execute(() => ({ width: innerWidth, height: innerHeight }));
+  const viewport = () => browser.execute(() => ({
+    width: innerWidth, height: innerHeight, displayWidth: screen.width, displayHeight: screen.height,
+  }));
   let actual = await viewport();
   if (actual.width === width && actual.height === height) return;
-  const frame = await browser.getWindowRect();
-  // Window rect includes native decorations; the layout uses the webview's size.
-  await browser.setWindowRect(null, null, frame.width + width - actual.width, frame.height + height - actual.height);
+  // macOS can clamp a decorated window to the usable screen area. For a display-sized
+  // target, use native fullscreen and still require the exact webview dimensions.
+  const fullscreen = process.platform === "darwin" && actual.displayWidth === width && actual.displayHeight === height;
+  record("native-viewport-request", { width, height, fullscreen, before: actual });
+  if (fullscreen) {
+    await browser.fullscreenWindow();
+  } else {
+    const frame = await browser.getWindowRect();
+    // Resize by the viewport delta so native decorations do not count toward the target.
+    await browser.setWindowRect(null, null, frame.width + width - actual.width, frame.height + height - actual.height);
+  }
   try {
     await browser.waitUntil(async () => {
       actual = await viewport();
       return actual.width === width && actual.height === height;
     }, { timeout: 5000 });
   } catch (cause) {
-    throw new Error(`Expected a ${width} × ${height} webview, measured ${actual.width} × ${actual.height}`, { cause });
+    throw new Error(
+      `Expected a ${width} × ${height} webview, measured ${actual.width} × ${actual.height} on a ${actual.displayWidth} × ${actual.displayHeight} display`,
+      { cause },
+    );
   }
 }
 
@@ -669,10 +682,7 @@ describe("Corpi native notebook and PDF workflow", () => {
       const menuSelector = ".workspace-menu-toggle";
       const menu = $(menuSelector);
       const navigation = $("#workspace-navigation");
-      for (const { width, height, compact } of [
-        { width: 1024, height: 768, compact: false },
-        { width: 680, height: 600, compact: true },
-      ]) {
+      async function checkLayout(width: number, height: number, compact: boolean) {
         await resizeNativeViewport(width, height);
         const layout = await browser.execute(() => {
           const page = document.querySelector(".workspace-page:not([hidden])")!;
@@ -684,6 +694,7 @@ describe("Corpi native notebook and PDF workflow", () => {
         record("native-workspace-viewport", layout);
         await expect(layout).toEqual({ width, height, noHorizontalOverflow: true });
         if (compact) {
+          await expect(menu).toBeDisplayed();
           await expect(menu).toHaveText("Menu");
           await expect(navigation).not.toBeDisplayed();
         } else {
@@ -693,6 +704,7 @@ describe("Corpi native notebook and PDF workflow", () => {
         await browser.saveScreenshot(path.join(results, `workspace-${width}x${height}.png`));
       }
 
+      await checkLayout(680, 600, true);
       const embedded = process.env.CORPI_E2E_PROVIDER === "embedded";
       const waitForFocus = (selector: string, label: string | null = null) => browser.waitUntil(
         () => browser.execute((target, text, checkOutline) => {
@@ -723,6 +735,7 @@ describe("Corpi native notebook and PDF workflow", () => {
       record("native-compact-menu", {
         keyboardCoverage: embedded ? "embedded click and synthetic Escape" : "native Enter, Tab and Escape with visible focus",
       });
+      await checkLayout(1024, 768, false);
     },
   );
 });
