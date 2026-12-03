@@ -39,6 +39,7 @@ declare global {
       fetchAborted: boolean;
       renderHeld: boolean;
       releaseWork?: () => void;
+      searchScrollAtClick?: number;
     };
   }
 }
@@ -232,6 +233,23 @@ async function openNotebookView(name: "Sources" | "Find passages") {
   const menu = $("button=Menu");
   if (await menu.isDisplayed()) await menu.click();
   await $(name === "Sources" ? 'button[data-view="sources"]' : `button=${name}`).click();
+}
+
+async function resizeNativeViewport(width: number, height: number) {
+  const viewport = () => browser.execute(() => ({ width: innerWidth, height: innerHeight }));
+  let actual = await viewport();
+  if (actual.width === width && actual.height === height) return;
+  const frame = await browser.getWindowRect();
+  // Window rect includes native decorations; the layout uses the webview's size.
+  await browser.setWindowRect(null, null, frame.width + width - actual.width, frame.height + height - actual.height);
+  try {
+    await browser.waitUntil(async () => {
+      actual = await viewport();
+      return actual.width === width && actual.height === height;
+    }, { timeout: 5000 });
+  } catch (cause) {
+    throw new Error(`Expected a ${width} × ${height} webview, measured ${actual.width} × ${actual.height}`, { cause });
+  }
 }
 
 describe("Corpi native notebook and PDF workflow", () => {
@@ -581,16 +599,30 @@ describe("Corpi native notebook and PDF workflow", () => {
         await searchInput.setValue(query);
         await $(".notebook-search").$("button=Search").click();
         await $(citation).waitForDisplayed({ timeout: 30000 });
-        const scrollBefore = await browser.execute(() => document.querySelector(".notebook-search")!.scrollTop);
+        const scrollBeforeClick = await browser.execute((selector) => {
+          const search = document.querySelector(".notebook-search")!;
+          const observation = window.__corpiE2E;
+          observation.searchScrollAtClick = undefined;
+          // WebDriver can scroll before dispatching the click. Capture the position
+          // at activation, before Corpi moves focus or opens the reader.
+          search.querySelector(selector)!.addEventListener("click", () => {
+            observation.searchScrollAtClick = search.scrollTop;
+          }, { capture: true, once: true });
+          return search.scrollTop;
+        }, citation);
         await $(citation).click();
-        await waitForPage(secondPageColor, 2);
+        await expect((await waitForPage(secondPageColor, 2)).filename).toBe(fixture.filename);
         await closePdf(true, citation);
         await expect(searchInput).toHaveValue(query);
         await expect(searchMode).toHaveValue(mode);
         await expect($(citation)).toBeDisplayed();
-        const scrollAfter = await browser.execute(() => document.querySelector(".notebook-search")!.scrollTop);
-        await expect(scrollAfter).toBe(scrollBefore);
-        record("native-search-reader", { mode, page: 2, scrollBefore, scrollAfter });
+        const scroll = await browser.execute(() => ({
+          atClick: window.__corpiE2E.searchScrollAtClick ?? null,
+          afterClose: document.querySelector(".notebook-search")!.scrollTop,
+        }));
+        record("native-search-reader", { mode, page: 2, scrollBeforeClick, scroll });
+        await expect(scroll.atClick).not.toBeNull();
+        await expect(scroll.afterClose).toBe(scroll.atClick);
       }
       await openNotebookView("Sources");
       if (!(await $("#search-model").isDisplayed())) await $("#search-settings-toggle").click();
@@ -627,6 +659,66 @@ describe("Corpi native notebook and PDF workflow", () => {
       await openPdf(fixture.filename);
       await waitForPage(firstPageColor);
       await closePdf();
+    },
+  );
+
+  // The external Windows attachment has a separate native-window size check.
+  if (process.platform !== "win32" || process.env.CORPI_E2E_PROVIDER === "embedded") it(
+    "fits the wide and compact native workspace and returns focus from Menu",
+    async () => {
+      const menuSelector = ".workspace-menu-toggle";
+      const menu = $(menuSelector);
+      const navigation = $("#workspace-navigation");
+      for (const { width, height, compact } of [
+        { width: 1024, height: 768, compact: false },
+        { width: 680, height: 600, compact: true },
+      ]) {
+        await resizeNativeViewport(width, height);
+        const layout = await browser.execute(() => {
+          const page = document.querySelector(".workspace-page:not([hidden])")!;
+          return {
+            width: innerWidth, height: innerHeight,
+            noHorizontalOverflow: document.documentElement.scrollWidth <= innerWidth && page.scrollWidth <= page.clientWidth,
+          };
+        });
+        record("native-workspace-viewport", layout);
+        await expect(layout).toEqual({ width, height, noHorizontalOverflow: true });
+        if (compact) {
+          await expect(menu).toHaveText("Menu");
+          await expect(navigation).not.toBeDisplayed();
+        } else {
+          await expect(menu).not.toBeDisplayed();
+          await expect(navigation).toBeDisplayed();
+        }
+        await browser.saveScreenshot(path.join(results, `workspace-${width}x${height}.png`));
+      }
+
+      const embedded = process.env.CORPI_E2E_PROVIDER === "embedded";
+      const waitForFocus = (selector: string) => browser.waitUntil(() => browser.execute((target, checkOutline) => {
+        const active = document.activeElement;
+        return Boolean(active?.matches(target) && (!checkOutline || (
+          getComputedStyle(active).outlineStyle !== "none" && parseFloat(getComputedStyle(active).outlineWidth) > 0
+        )));
+      }, selector, !embedded), { timeout: 5000, timeoutMsg: `Menu focus did not move to ${selector}` });
+      if (embedded) await menu.click();
+      else {
+        await browser.execute((selector) => document.querySelector<HTMLButtonElement>(selector)!.focus(), menuSelector);
+        await browser.keys("Enter");
+      }
+      await expect(menu).toHaveAttribute("aria-expanded", "true");
+      await waitForFocus('#workspace-navigation [data-view="sources"]');
+      if (!embedded) {
+        await browser.keys("Tab");
+        await waitForFocus('#workspace-navigation [data-view="find"]');
+      }
+      await browser.saveScreenshot(path.join(results, "workspace-compact-menu.png"));
+      await browser.keys("Escape");
+      await expect(menu).toHaveAttribute("aria-expanded", "false");
+      await waitForFocus(menuSelector);
+      await expect(navigation).not.toBeDisplayed();
+      record("native-compact-menu", {
+        keyboardCoverage: embedded ? "embedded click and synthetic Escape" : "native Enter, Tab and Escape with visible focus",
+      });
     },
   );
 });
