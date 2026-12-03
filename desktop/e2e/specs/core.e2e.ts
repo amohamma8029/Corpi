@@ -694,12 +694,16 @@ describe("Corpi native notebook and PDF workflow", () => {
       }
 
       const embedded = process.env.CORPI_E2E_PROVIDER === "embedded";
-      const waitForFocus = (selector: string) => browser.waitUntil(() => browser.execute((target, checkOutline) => {
-        const active = document.activeElement;
-        return Boolean(active?.matches(target) && (!checkOutline || (
-          getComputedStyle(active).outlineStyle !== "none" && parseFloat(getComputedStyle(active).outlineWidth) > 0
-        )));
-      }, selector, !embedded), { timeout: 5000, timeoutMsg: `Menu focus did not move to ${selector}` });
+      const waitForFocus = (selector: string, label: string | null = null) => browser.waitUntil(
+        () => browser.execute((target, text, checkOutline) => {
+          const active = document.activeElement;
+          if (!active?.matches(target) || (text !== null && active.textContent?.trim() !== text)) return false;
+          if (!checkOutline) return true;
+          const outline = getComputedStyle(active);
+          return outline.outlineStyle !== "none" && parseFloat(outline.outlineWidth) > 0;
+        }, selector, label, !embedded),
+        { timeout: 5000, timeoutMsg: `Menu focus did not move to ${label ?? selector}` },
+      );
       if (embedded) await menu.click();
       else {
         await browser.execute((selector) => document.querySelector<HTMLButtonElement>(selector)!.focus(), menuSelector);
@@ -709,7 +713,7 @@ describe("Corpi native notebook and PDF workflow", () => {
       await waitForFocus('#workspace-navigation [data-view="sources"]');
       if (!embedded) {
         await browser.keys("Tab");
-        await waitForFocus('#workspace-navigation [data-view="find"]');
+        await waitForFocus("#workspace-navigation button", "Find passages");
       }
       await browser.saveScreenshot(path.join(results, "workspace-compact-menu.png"));
       await browser.keys("Escape");
