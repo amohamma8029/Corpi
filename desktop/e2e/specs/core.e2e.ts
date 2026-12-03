@@ -39,6 +39,7 @@ declare global {
       fetchAborted: boolean;
       renderHeld: boolean;
       releaseWork?: () => void;
+      searchScrollAtClick?: number;
     };
   }
 }
@@ -173,10 +174,10 @@ async function importPdf(fixture: PdfFixture) {
 }
 
 async function openPdf(filename: string) {
-  const buttons = await $$(".source-list li button");
+  const buttons = await $$("button[data-ui='source']");
   for (const button of buttons) {
     if ((await button.getText()).includes(filename)) {
-      await button.click();
+      if (await button.getAttribute("aria-expanded") !== "true") await button.click();
       break;
     }
   }
@@ -195,7 +196,7 @@ async function openPdf(filename: string) {
   }), { timeout: 5000, timeoutMsg: "Opening the PDF did not move focus into a modal viewer" });
 }
 
-async function closePdf(viaCancel = false) {
+async function closePdf(viaCancel = false, returnTo = ".import-list button[data-pdf-open]") {
   if (viaCancel && process.env.CORPI_E2E_PROVIDER === "embedded") {
     // This provider dispatches untrusted KeyboardEvents, which cannot trigger
     // native Escape dismissal. Exercise the browser's actual cancel API instead.
@@ -209,19 +210,59 @@ async function closePdf(viaCancel = false) {
     return !snapshot.filename && snapshot.activeWorkers === 0 && snapshot.clearedCanvas;
   }, { timeout: 15000, timeoutMsg: "Closing the PDF did not release its worker and canvas" });
   record("closed", await viewerSnapshot());
-  await browser.waitUntil(() => browser.execute(() => {
-    const focused = document.activeElement;
-    return focused?.closest(".import-list") !== null && focused?.textContent === "Open";
-  }), { timeout: 5000, timeoutMsg: "Closing the viewer did not restore focus to its Open button" });
+  await browser.waitUntil(() => browser.execute((selector) => document.activeElement?.matches(selector) ?? false, returnTo), {
+    timeout: 5000, timeoutMsg: "Closing the viewer did not restore focus to its opener",
+  });
 }
 
 async function selectedNotebookMatches(title: string): Promise<boolean> {
-  // Query the live selection each time: an old option remains in the DOM, so
-  // a cached WebDriver handle to `option:checked` can keep reading old text.
   return browser.execute((expected) => {
-    const select = document.querySelector<HTMLSelectElement>("#notebook-select");
-    return Boolean(select?.value && select.selectedOptions[0]?.textContent === expected);
+    const select = document.querySelector<HTMLElement>("#notebook-select");
+    return Boolean(select?.dataset.notebookId && select.querySelector(".notebook-switcher__text > span")?.textContent === expected);
   }, title);
+}
+
+async function createNotebook(title: string) {
+  const input = $("#new-notebook-title");
+  if (!(await input.isDisplayed())) await $("#new-notebook-toggle").click();
+  await input.setValue(title);
+  await $("#create-notebook").click();
+}
+
+async function openNotebookView(name: "Sources" | "Find passages") {
+  const menu = $("button=Menu");
+  if (await menu.isDisplayed()) await menu.click();
+  await $(name === "Sources" ? 'button[data-view="sources"]' : `button=${name}`).click();
+}
+
+async function resizeNativeViewport(width: number, height: number) {
+  const viewport = () => browser.execute(() => ({
+    width: innerWidth, height: innerHeight, displayWidth: screen.width, displayHeight: screen.height,
+  }));
+  let actual = await viewport();
+  if (actual.width === width && actual.height === height) return;
+  // macOS can clamp a decorated window to the usable screen area. For a display-sized
+  // target, use native fullscreen and still require the exact webview dimensions.
+  const fullscreen = process.platform === "darwin" && actual.displayWidth === width && actual.displayHeight === height;
+  record("native-viewport-request", { width, height, fullscreen, before: actual });
+  if (fullscreen) {
+    await browser.fullscreenWindow();
+  } else {
+    const frame = await browser.getWindowRect();
+    // Resize by the viewport delta so native decorations do not count toward the target.
+    await browser.setWindowRect(null, null, frame.width + width - actual.width, frame.height + height - actual.height);
+  }
+  try {
+    await browser.waitUntil(async () => {
+      actual = await viewport();
+      return actual.width === width && actual.height === height;
+    }, { timeout: 5000 });
+  } catch (cause) {
+    throw new Error(
+      `Expected a ${width} × ${height} webview, measured ${actual.width} × ${actual.height} on a ${actual.displayWidth} × ${actual.displayHeight} display`,
+      { cause },
+    );
+  }
 }
 
 describe("Corpi native notebook and PDF workflow", () => {
@@ -302,12 +343,11 @@ describe("Corpi native notebook and PDF workflow", () => {
     // for the newly requested notebook, then wait for the exact new selection.
     const previousMatched = await selectedNotebookMatches(notebookTitle);
     await expect(previousMatched).toBe(false);
-    await $("#new-notebook-title").setValue(notebookTitle);
-    await $("#create-notebook").click();
+    await createNotebook(notebookTitle);
     await browser.waitUntil(() => selectedNotebookMatches(notebookTitle), {
       timeout: 10000, timeoutMsg: "The newly created viewer notebook was not selected",
     });
-    await expect($("#notebook-select")).toHaveValue(/.+/);
+    await expect($("#notebook-select")).toHaveAttribute("data-notebook-id", /.+/);
     record("created-notebook-selection", {
       previousMatched, matchedRequested: await selectedNotebookMatches(notebookTitle),
     });
@@ -318,7 +358,7 @@ describe("Corpi native notebook and PDF workflow", () => {
     await openPdf(textPdf.filename);
     const first = await waitForPage(firstPageColor);
     const inertBackground = await browser.execute(() => {
-      document.querySelector<HTMLInputElement>("#new-notebook-title")!.focus();
+      document.querySelector<HTMLButtonElement>("#notebook-select")!.focus();
       return document.querySelector("[data-testid='pdf-viewer']")!.contains(document.activeElement);
     });
     await expect(inertBackground).toBe(true);
@@ -356,13 +396,13 @@ describe("Corpi native notebook and PDF workflow", () => {
     await expect(matchesPage({ ...first, pixels: blank }, firstPageColor)).toBe(false); // allocated canvas control
     record("first-page", first);
     await browser.saveScreenshot(path.join(results, "text-page-one.png"));
-    await $("[data-testid='pdf-viewer']").$("button=Next page").click();
+    await $("[data-testid='pdf-viewer'] [aria-label='Next page']").click();
     record("second-page", await waitForPage(secondPageColor, 2));
     await browser.saveScreenshot(path.join(results, "text-page-two.png"));
-    await $("[data-testid='pdf-viewer']").$("button=Previous page").click();
+    await $("[data-testid='pdf-viewer'] [aria-label='Previous page']").click();
     await waitForPage(firstPageColor);
-    await $("[data-testid='pdf-viewer']").$("button=Zoom in").waitForEnabled();
-    await $("[data-testid='pdf-viewer']").$("button=Zoom in").click();
+    await $("[data-testid='pdf-viewer'] [aria-label='Zoom in']").waitForEnabled();
+    await $("[data-testid='pdf-viewer'] [aria-label='Zoom in']").click();
     await expect($("[data-testid='pdf-viewer'] [aria-live='polite']")).toHaveText("110%");
     await waitForPage(firstPageColor);
     await closePdf();
@@ -374,8 +414,8 @@ describe("Corpi native notebook and PDF workflow", () => {
     await waitForPage(rasterColor);
     for (let step = 0; step < 17; step += 1) {
       const before = (await viewerSnapshot()).zoom;
-      await $("[data-testid='pdf-viewer']").$("button=Zoom in").waitForEnabled();
-      await $("[data-testid='pdf-viewer']").$("button=Zoom in").click();
+      await $("[data-testid='pdf-viewer'] [aria-label='Zoom in']").waitForEnabled();
+      await $("[data-testid='pdf-viewer'] [aria-label='Zoom in']").click();
       await browser.waitUntil(async () => (await viewerSnapshot()).zoom > before,
         { timeout: 5000, timeoutMsg: "PDF viewer zoom did not advance" });
     }
@@ -463,7 +503,7 @@ describe("Corpi native notebook and PDF workflow", () => {
         for (const callback of pending) callback();
       };
     });
-    await $("[data-testid='pdf-viewer']").$("button=Zoom in").click();
+    await $("[data-testid='pdf-viewer'] [aria-label='Zoom in']").click();
     await browser.waitUntil(async () => {
       const held = await browser.execute(() => window.__corpiE2E.renderHeld);
       const snapshot = await viewerSnapshot();
@@ -512,15 +552,15 @@ describe("Corpi native notebook and PDF workflow", () => {
   if (process.env.CORPI_RUN_MODEL_DOWNLOAD === "1" || process.env.CORPI_RUN_INSTALLED_MODEL_E2E === "1") it(
     "prepares the default model, publishes PDF readiness, and switches the notebook model",
     async () => {
-      const previousNotebook = await $("#notebook-select").getValue();
-      await $("#new-notebook-title").setValue(`Native search ${randomUUID()}`);
-      await $("#create-notebook").click();
-      await browser.waitUntil(async () => (await $("#notebook-select").getValue()) !== previousNotebook, {
+      const previousNotebook = await $("#notebook-select").getAttribute("data-notebook-id");
+      await createNotebook(`Native search ${randomUUID()}`);
+      await browser.waitUntil(async () => (await $("#notebook-select").getAttribute("data-notebook-id")) !== previousNotebook, {
         timeout: 10000, timeoutMsg: "The new search notebook was not selected",
       });
       await browser.waitUntil(() => browser.execute(() => document.querySelectorAll(".source-list li").length === 0), {
         timeout: 10000, timeoutMsg: "Previous notebook sources did not clear",
       });
+      await $("#search-settings-toggle").click();
       await $("#search-model").waitForDisplayed();
       const settings = $("[aria-label='Local search models']");
       const installed = (name: string) => browser.execute((expected) => {
@@ -554,6 +594,52 @@ describe("Corpi native notebook and PDF workflow", () => {
       record("native-search-ready", { importToUiReadyMs: Date.now() - started, fixture: fixture.filename });
       await browser.saveScreenshot(path.join(results, "search-ready.png"));
 
+      await openNotebookView("Find passages");
+      const searchInput = $("#notebook-search-query");
+      const searchMode = $("#notebook-search-mode");
+      const query = "soil moisture";
+      const citation = '[aria-label="Open native-search.pdf, page 2"]';
+      for (const mode of ["words", "meaning"]) {
+        if (process.env.CORPI_E2E_PROVIDER === "embedded") {
+          await browser.execute((value) => {
+            const select = document.querySelector<HTMLSelectElement>("#notebook-search-mode")!;
+            select.value = value;
+            select.dispatchEvent(new Event("change", { bubbles: true }));
+          }, mode);
+        } else {
+          await searchMode.selectByAttribute("value", mode);
+        }
+        await searchInput.setValue(query);
+        await $(".notebook-search").$("button=Search").click();
+        await $(citation).waitForDisplayed({ timeout: 30000 });
+        const scrollBeforeClick = await browser.execute((selector) => {
+          const search = document.querySelector(".notebook-search")!;
+          const observation = window.__corpiE2E;
+          observation.searchScrollAtClick = undefined;
+          // WebDriver can scroll before dispatching the click. Capture the position
+          // at activation, before Corpi moves focus or opens the reader.
+          search.querySelector(selector)!.addEventListener("click", () => {
+            observation.searchScrollAtClick = search.scrollTop;
+          }, { capture: true, once: true });
+          return search.scrollTop;
+        }, citation);
+        await $(citation).click();
+        await expect((await waitForPage(secondPageColor, 2)).filename).toBe(fixture.filename);
+        await closePdf(true, citation);
+        await expect(searchInput).toHaveValue(query);
+        await expect(searchMode).toHaveValue(mode);
+        await expect($(citation)).toBeDisplayed();
+        const scroll = await browser.execute(() => ({
+          atClick: window.__corpiE2E.searchScrollAtClick ?? null,
+          afterClose: document.querySelector(".notebook-search")!.scrollTop,
+        }));
+        record("native-search-reader", { mode, page: 2, scrollBeforeClick, scroll });
+        await expect(scroll.atClick).not.toBeNull();
+        await expect(scroll.afterClose).toBe(scroll.atClick);
+      }
+      await openNotebookView("Sources");
+      if (!(await $("#search-model").isDisplayed())) await $("#search-settings-toggle").click();
+
       if (process.env.CORPI_E2E_PROVIDER === "embedded") {
         // The embedded provider's option click does not dispatch a native
         // select change. Exercise the UI handler with an explicit DOM event.
@@ -586,6 +672,70 @@ describe("Corpi native notebook and PDF workflow", () => {
       await openPdf(fixture.filename);
       await waitForPage(firstPageColor);
       await closePdf();
+    },
+  );
+
+  // The external Windows attachment has a separate native-window size check.
+  if (process.platform !== "win32" || process.env.CORPI_E2E_PROVIDER === "embedded") it(
+    "fits the wide and compact native workspace and returns focus from Menu",
+    async () => {
+      const menuSelector = ".workspace-menu-toggle";
+      const menu = $(menuSelector);
+      const navigation = $("#workspace-navigation");
+      async function checkLayout(width: number, height: number, compact: boolean) {
+        await resizeNativeViewport(width, height);
+        const layout = await browser.execute(() => {
+          const page = document.querySelector(".workspace-page:not([hidden])")!;
+          return {
+            width: innerWidth, height: innerHeight,
+            noHorizontalOverflow: document.documentElement.scrollWidth <= innerWidth && page.scrollWidth <= page.clientWidth,
+          };
+        });
+        record("native-workspace-viewport", layout);
+        await expect(layout).toEqual({ width, height, noHorizontalOverflow: true });
+        if (compact) {
+          await expect(menu).toBeDisplayed();
+          await expect(menu).toHaveText("Menu");
+          await expect(navigation).not.toBeDisplayed();
+        } else {
+          await expect(menu).not.toBeDisplayed();
+          await expect(navigation).toBeDisplayed();
+        }
+        await browser.saveScreenshot(path.join(results, `workspace-${width}x${height}.png`));
+      }
+
+      await checkLayout(680, 600, true);
+      const embedded = process.env.CORPI_E2E_PROVIDER === "embedded";
+      const waitForFocus = (selector: string, label: string | null = null) => browser.waitUntil(
+        () => browser.execute((target, text, checkOutline) => {
+          const active = document.activeElement;
+          if (!active?.matches(target) || (text !== null && active.textContent?.trim() !== text)) return false;
+          if (!checkOutline) return true;
+          const outline = getComputedStyle(active);
+          return outline.outlineStyle !== "none" && parseFloat(outline.outlineWidth) > 0;
+        }, selector, label, !embedded),
+        { timeout: 5000, timeoutMsg: `Menu focus did not move to ${label ?? selector}` },
+      );
+      if (embedded) await menu.click();
+      else {
+        await browser.execute((selector) => document.querySelector<HTMLButtonElement>(selector)!.focus(), menuSelector);
+        await browser.keys("Enter");
+      }
+      await expect(menu).toHaveAttribute("aria-expanded", "true");
+      await waitForFocus('#workspace-navigation [data-view="sources"]');
+      if (!embedded) {
+        await browser.keys("Tab");
+        await waitForFocus("#workspace-navigation button", "Find passages");
+      }
+      await browser.saveScreenshot(path.join(results, "workspace-compact-menu.png"));
+      await browser.keys("Escape");
+      await expect(menu).toHaveAttribute("aria-expanded", "false");
+      await waitForFocus(menuSelector);
+      await expect(navigation).not.toBeDisplayed();
+      record("native-compact-menu", {
+        keyboardCoverage: embedded ? "embedded click and synthetic Escape" : "native Enter, Tab and Escape with visible focus",
+      });
+      await checkLayout(1024, 768, false);
     },
   );
 });

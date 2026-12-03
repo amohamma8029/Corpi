@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { coreRequest, type CoreConnection, type SourceSearchProgress } from "../api/client";
 import { modelName } from "./modelNames";
+import { SourceState } from "../workspace/SourceIndex";
+import { Button } from "../workspace/ui";
 
 const STEPS: Record<string, string> = {
   "plan-search": "Organizing searchable text",
@@ -69,18 +71,22 @@ export function SearchProgress({ connection, sourceId }: { connection: CoreConne
   }
   if (!progress || progress.status === "waiting_for_extraction") return null;
   const reason = progress.waiting_reason ?? progress.failure_reason;
+  const stopped = progress.status === "cancelled" || progress.status === "failed";
+  const ready = progress.status === "completed";
+  const needsModel = !stopped && !ready && progress.waiting_reason === "model_not_installed";
+  const label = stopped ? `Search preparation ${progress.status}` : ready ? "Search data ready"
+    : needsModel ? "Waiting for model setup" : progress.step ? (STEPS[progress.step] ?? progress.step) : progress.status;
   const finishing = ["queued", "running"].includes(progress.status)
     && progress.total_chunks > 0 && progress.completed_chunks >= progress.total_chunks;
-  return <section aria-label="Search preparation" role="status">
-    <h3>Search preparation</h3>
+  return <section className="source-details__section" aria-label="Search preparation" role="status">
+    <div className="source-details__heading">
+      <h4>Search preparation</h4>
+      <SourceState tone={ready ? "ready" : stopped || needsModel ? "attention" : "working"}>{label}</SourceState>
+    </div>
     {progress.filename ? <p dir="auto">Saved PDF: {progress.filename} · {progress.pdf_role === "pending" ? "Pending replacement" : progress.pdf_role === "current" ? "Current saved version" : "Previous saved version"}</p> : null}
     {progress.profile_id ? <small>Search model: {modelName(progress.profile_id)}</small> : null}
-    <p>{progress.status === "cancelled" ? "Search preparation cancelled"
-      : progress.status === "failed" ? "Search preparation failed"
-      : progress.status === "completed" ? "Search data ready"
-      : progress.waiting_reason === "model_not_installed" ? "Waiting for model setup. Use Local search in the notebook panel to download it."
-      : progress.step ? (STEPS[progress.step] ?? progress.step) : progress.status}</p>
-    {progress.total_chunks > 0 ? <>
+    {needsModel ? <p>Open Local search settings in Sources to download the model.</p> : null}
+    {!ready && progress.total_chunks > 0 ? <>
       <progress value={progress.completed_chunks} max={progress.total_chunks} aria-label="Text pieces embedded" />
       <p>{progress.completed_chunks} of {progress.total_chunks} text pieces embedded</p>
       {finishing ? <p>All text pieces are embedded. Search is not ready yet: finishing validation and publication.</p> : null}
@@ -88,7 +94,11 @@ export function SearchProgress({ connection, sourceId }: { connection: CoreConne
     {reason && reason !== "model_not_installed" ? <p>{REASONS[reason] ?? reason.replaceAll("_", " ")}</p> : null}
     {progress.failure_code ? <p>{progress.failure_code.replaceAll("_", " ")}</p> : null}
     {error ? <p role="alert">{error}</p> : null}
-    {progress.can_cancel ? <button type="button" disabled={busy} onClick={() => void action("cancel")}>Cancel search preparation</button> : null}
-    {progress.can_resume ? <button type="button" disabled={busy} onClick={() => void action("resume")}>Resume search preparation</button> : null}
+    {progress.can_cancel || progress.can_resume ? <div className="workspace-actions">
+      {progress.can_cancel ? <Button size="compact" variant="quiet" disabled={busy}
+        onClick={() => void action("cancel")}>Cancel search preparation</Button> : null}
+      {progress.can_resume ? <Button size="compact" disabled={busy}
+        onClick={() => void action("resume")}>Resume search preparation</Button> : null}
+    </div> : null}
   </section>;
 }

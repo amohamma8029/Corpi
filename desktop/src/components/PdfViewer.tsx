@@ -7,26 +7,31 @@ import {
 } from "pdfjs-dist/legacy/build/pdf.mjs";
 import PdfJsWorker from "pdfjs-dist/legacy/build/pdf.worker.mjs?worker";
 
-import { CoreConnection, coreBinary } from "../api/client";
 import { pageLayout, visibleTiles, type Tile } from "./pdfTiles";
+import { Button, Icon } from "../workspace/ui";
+import { PdfGlyph } from "../workspace/SourceIndex";
 
 interface PdfViewerProps {
-  connection: CoreConnection;
   sourceId: string;
   importId: string;
+  loadBytes: (signal: AbortSignal) => Promise<Uint8Array>;
   filename: string;
   renderedPagePixelLimit: number;
   initialPage?: number;
+  opener?: HTMLElement | null;
+  fallbackFocus?: () => HTMLElement | null;
   onClose: () => void;
 }
 
 export function PdfViewer({
-  connection,
   sourceId,
   importId,
+  loadBytes,
   filename,
   renderedPagePixelLimit,
   initialPage = 1,
+  opener,
+  fallbackFocus,
   onClose,
 }: PdfViewerProps) {
   const [document, setDocument] = useState<PDFDocumentProxy | null>(null);
@@ -47,14 +52,22 @@ export function PdfViewer({
   const renderQueue = useRef<Promise<void>>(Promise.resolve());
   const workerRelease = useRef<Promise<void>>(Promise.resolve());
   const documentOwner = useRef<PDFDocumentProxy | null>(null);
+  const returnFocus = useRef({ opener, fallbackFocus });
+  returnFocus.current = { opener, fallbackFocus };
 
   useEffect(() => {
     const dialog = dialogRef.current;
-    const opener = window.document.activeElement;
+    const previous = window.document.activeElement;
     dialog?.showModal();
     return () => {
       dialog?.close();
-      if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
+      const trigger = returnFocus.current.opener ?? previous;
+      if (trigger instanceof HTMLElement && trigger.isConnected && !trigger.closest("[hidden]")) {
+        trigger.focus({ preventScroll: true });
+      }
+      if (window.document.activeElement !== trigger) {
+        returnFocus.current.fallbackFocus?.()?.focus({ preventScroll: true });
+      }
     };
   }, []);
 
@@ -87,8 +100,7 @@ export function PdfViewer({
 
     async function loadPdf() {
       try {
-        const path = `/sources/${encodeURIComponent(sourceId)}/imports/${encodeURIComponent(importId)}/pdf`;
-        const bytes = await coreBinary(connection, path, controller.signal);
+        const bytes = await loadBytes(controller.signal);
         // The same mounted dialog can receive a new saved import/citation.
         // Finish the previous document's worker release before creating its successor.
         await workerRelease.current;
@@ -96,7 +108,7 @@ export function PdfViewer({
 
         nativeWorker = new PdfJsWorker();
         pdfWorker = PDFWorker.create({ port: nativeWorker });
-        const publicAssets = new URL("pdfjs/", window.location.href).toString();
+        const publicAssets = new URL(`${import.meta.env.BASE_URL}pdfjs/`, window.location.href).toString();
         loadingTask = getDocument({
           data: bytes,
           worker: pdfWorker,
@@ -135,7 +147,7 @@ export function PdfViewer({
       renderRef.current?.cancel();
       workerRelease.current = releaseDocument();
     };
-  }, [connection, filename, importId, initialPage, sourceId]);
+  }, [filename, importId, initialPage, loadBytes, sourceId]);
 
   useEffect(() => {
     if (!document || documentOwner.current !== document) return;
@@ -304,41 +316,44 @@ export function PdfViewer({
       }}
     >
       <header className="pdf-viewer__toolbar">
-        <div>
-          <h2>{filename}</h2>
-          <p>{loading ? "Opening saved PDF…" : pageCount ? `${pageCount} pages` : ""}</p>
+        <div className="pdf-viewer__title">
+          <PdfGlyph />
+          <div>
+            <span className="workspace-eyebrow">Saved original</span>
+            <h2 dir="auto" title={filename}>{filename}</h2>
+          </div>
         </div>
         <div className="pdf-viewer__controls">
-          <button type="button" onClick={() => setPageNumber((page) => Math.max(1, page - 1))} disabled={!document || pageNumber <= 1}>
-            Previous page
-          </button>
-          <label>
-            Page
-            <input
-              aria-label="Page number"
-              type="number"
-              min={1}
-              max={Math.max(1, pageCount)}
-              value={pageNumber}
-              onChange={(event) => {
-                const value = Number(event.currentTarget.value);
-                if (Number.isInteger(value) && value >= 1 && value <= pageCount) setPageNumber(value);
-              }}
-              disabled={!document}
-            />
-            of {pageCount || "…"}
-          </label>
-          <button type="button" onClick={() => setPageNumber((page) => Math.min(pageCount, page + 1))} disabled={!document || pageNumber >= pageCount}>
-            Next page
-          </button>
-          <button type="button" onClick={() => setZoom((value) => Math.max(0.5, value - 0.1))} disabled={!document || zoom <= 0.5}>
-            Zoom out
-          </button>
-          <span aria-live="polite">{Math.round(zoom * 100)}%</span>
-          <button type="button" onClick={() => setZoom((value) => Math.min(3, value + 0.1))} disabled={!document || zoom >= 3}>
-            Zoom in
-          </button>
-          <button type="button" autoFocus onClick={onClose}>Close PDF</button>
+          <div className="pdf-viewer__group" role="group" aria-label="Pages">
+            <Button size="icon" variant="quiet" aria-label="Previous page" title="Previous page"
+              onClick={() => setPageNumber((page) => Math.max(1, page - 1))} disabled={!document || pageNumber <= 1}>
+              <Icon name="previous" />
+            </Button>
+            <label>
+              <input aria-label="Page number" type="number" min={1} max={Math.max(1, pageCount)} value={pageNumber}
+                onChange={(event) => {
+                  const value = Number(event.currentTarget.value);
+                  if (Number.isInteger(value) && value >= 1 && value <= pageCount) setPageNumber(value);
+                }} disabled={!document} />
+              <span>of {pageCount || "…"}</span>
+            </label>
+            <Button size="icon" variant="quiet" aria-label="Next page" title="Next page"
+              onClick={() => setPageNumber((page) => Math.min(pageCount, page + 1))} disabled={!document || pageNumber >= pageCount}>
+              <Icon name="next" />
+            </Button>
+          </div>
+          <div className="pdf-viewer__group" role="group" aria-label="Zoom">
+            <Button size="icon" variant="quiet" aria-label="Zoom out" title="Zoom out"
+              onClick={() => setZoom((value) => Math.max(0.5, value - 0.1))} disabled={!document || zoom <= 0.5}>
+              <Icon name="minus" />
+            </Button>
+            <span className="pdf-viewer__zoom" aria-live="polite">{Math.round(zoom * 100)}%</span>
+            <Button size="icon" variant="quiet" aria-label="Zoom in" title="Zoom in"
+              onClick={() => setZoom((value) => Math.min(3, value + 0.1))} disabled={!document || zoom >= 3}>
+              <Icon name="plus" />
+            </Button>
+          </div>
+          <Button size="compact" autoFocus onClick={onClose}><Icon name="close" /> Close PDF</Button>
         </div>
       </header>
       <div className="pdf-viewer__content">
@@ -346,7 +361,7 @@ export function PdfViewer({
           <div className="pdf-viewer__message">
             <h3>The saved PDF could not be opened</h3>
             <p role="alert">{loadError}</p>
-            <p>The saved original is retained. Close the viewer to return to Files.</p>
+            <p>Close the reader to return to your workspace.</p>
           </div>
         ) : null}
         {loading ? <p className="pdf-viewer__message" role="status">Verifying and opening the saved copy…</p> : null}

@@ -2,7 +2,6 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { PdfViewer } from "./PdfViewer";
-import { coreBinary } from "../api/client";
 
 const control = vi.hoisted(() => ({
   active: 0, maximum: 0, workers: 0, maximumWorkers: 0, started: 0, failPage: 0, holdNext: false,
@@ -10,7 +9,6 @@ const control = vi.hoisted(() => ({
   pending: [] as { finish: () => void; cancel: ReturnType<typeof vi.fn> }[],
   events: [] as string[], observers: [] as (() => void)[],
 }));
-vi.mock("../api/client", () => ({ coreBinary: vi.fn(async () => new Uint8Array([37, 80, 68, 70])) }));
 vi.mock("pdfjs-dist/legacy/build/pdf.worker.mjs?worker", () => ({
   default: class {
     constructor() { control.workers++; control.started++; control.maximumWorkers = Math.max(control.maximumWorkers, control.workers); }
@@ -39,8 +37,8 @@ vi.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
   }),
 }));
 
-const connection = { base_url: "http://127.0.0.1:9", token: "test-token" };
-const props = { connection, sourceId: "saved-source", importId: "original-import", filename: "original.pdf",
+const loadBytes = vi.fn<(signal: AbortSignal) => Promise<Uint8Array>>();
+const props = { loadBytes, sourceId: "saved-source", importId: "original-import", filename: "original.pdf",
   renderedPagePixelLimit: 20_000_000, onClose() {} };
 const modalDescriptors = ["showModal", "close"].map((name) => Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, name));
 const surface = () => screen.getByTestId("pdf-tile-surface");
@@ -54,7 +52,7 @@ async function ready() {
 beforeEach(() => {
   Object.assign(control, { active: 0, maximum: 0, workers: 0, maximumWorkers: 0, started: 0, failPage: 0, holdNext: false,
     calls: [], pending: [], events: [], observers: [] });
-  vi.mocked(coreBinary).mockReset().mockResolvedValue(new Uint8Array([37, 80, 68, 70]));
+  loadBytes.mockReset().mockResolvedValue(new Uint8Array([37, 80, 68, 70]));
   Object.defineProperties(HTMLDialogElement.prototype, {
     showModal: { configurable: true, value: function (this: HTMLDialogElement) { this.open = true; } },
     close: { configurable: true, value: function (this: HTMLDialogElement) { this.open = false; } },
@@ -99,6 +97,30 @@ it("paints only bounded visible tiles, in global coordinates, through one serial
   expect(control.calls.every(({ canvas }) => canvas.width <= 512 && canvas.height <= 512)).toBe(true);
   expect(control.calls.some(({ transform }) => transform.join() === "1,0,0,1,-512,0")).toBe(true);
   expect(control.calls.every(({ viewport }) => viewport.width === 1700 * window.devicePixelRatio)).toBe(true);
+});
+
+it("returns focus to the fallback if the citation disappeared without reopening the reader", async () => {
+  const opener = document.createElement("button");
+  opener.textContent = "Open cited page";
+  document.body.append(opener);
+  opener.focus();
+  try {
+    const view = render(<>
+      <input aria-label="Find a passage" />
+      <PdfViewer {...props} opener={opener} fallbackFocus={() => screen.getByRole("textbox")} />
+    </>);
+    await ready();
+    opener.remove();
+    view.rerender(<>
+      <input aria-label="Find a passage" />
+      <PdfViewer {...props} opener={opener} fallbackFocus={() => screen.getByLabelText("Find a passage")} />
+    </>);
+    expect(loadBytes).toHaveBeenCalledTimes(1);
+    view.rerender(<><input aria-label="Find a passage" /></>);
+    expect(document.activeElement).toBe(screen.getByLabelText("Find a passage"));
+  } finally {
+    opener.remove();
+  }
 });
 
 it("evicts and zeros off-screen backing while retaining still-visible canvas identities", async () => {
@@ -151,7 +173,7 @@ it("opens the exact saved citation page and rejects an out-of-range citation", a
   const view = render(<PdfViewer {...props} initialPage={2} />);
   await ready();
   expect(control.calls.every(({ page }) => page === 2)).toBe(true);
-  expect(coreBinary).toHaveBeenCalledWith(connection, "/sources/saved-source/imports/original-import/pdf", expect.any(AbortSignal));
+  expect(loadBytes).toHaveBeenCalledWith(expect.any(AbortSignal));
   view.rerender(<PdfViewer {...props} initialPage={4} />);
   expect((await screen.findByRole("alert")).textContent).toContain("outside this PDF");
   expect(surface().querySelector("canvas")).toBeNull();
@@ -173,9 +195,9 @@ it("shows a genuine tile failure and recovers on another page without hiding too
 
 it("aborts a pending file request and never creates a worker for its late bytes", async () => {
   let finish!: (bytes: Uint8Array<ArrayBuffer>) => void;
-  vi.mocked(coreBinary).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+  loadBytes.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
   const view = render(<PdfViewer {...props} />);
-  const signal = vi.mocked(coreBinary).mock.calls[0][2]!;
+  const signal = loadBytes.mock.calls[0][0];
   view.unmount();
   expect(signal.aborted).toBe(true);
   await act(async () => { finish(new Uint8Array([37, 80, 68, 70])); });
@@ -210,7 +232,7 @@ it("waits for the old saved import's worker to stop before creating its successo
   const view = render(<PdfViewer {...props} />);
   await waitFor(() => expect(control.pending).toHaveLength(1));
   view.rerender(<PdfViewer {...props} importId="new-saved-import" />);
-  await waitFor(() => expect(coreBinary).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(loadBytes).toHaveBeenCalledTimes(2));
   expect(control.started).toBe(1);
   await act(async () => { control.pending[0].finish(); });
   await ready();
