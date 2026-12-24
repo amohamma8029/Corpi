@@ -587,6 +587,9 @@ Run `pnpm --dir desktop dev --host 127.0.0.1 --port 1421`, then open
 and PDF reader with fictional notebooks. To try importing without leaving a draft,
 choose **Import sample PDF** from the paperclip. It adds a fictional PDF to Library.
 Open Notes beside Chat to save a response or return to its original conversation.
+Use the paperclip to attach a PDF to your next message. Opening a citation leaves
+the draft unchanged. **Copy answer** writes the answer to your clipboard when
+you click it. If the browser blocks copying, use the shortcut on the selected text.
 The preview does not start the core or use a provider. Refreshing resets notebooks,
 conversations, drafts, notes, and imported samples. The preview is not included in the desktop build.
 

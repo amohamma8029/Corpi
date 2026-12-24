@@ -1,6 +1,7 @@
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { MessageContent, type Message, type OpenCitation } from "./ChatEvidence";
 import { ChatBookAvatar, ChatIcon } from "./ChatIcons";
+import { CopyAnswer } from "./CopyAnswer";
 import { ChatNotes, type Note } from "./ChatNotes";
 import { Composer, type AttachmentPicker } from "./Composer";
 import type { ComposerModels } from "./ComposerModel";
@@ -42,10 +43,6 @@ export function Conversation({ title, conversations, conversationId, onConversat
   const scrollPositions = useRef(new Map<string, number>());
   const answerTarget = useRef<string>(null);
   const [selectedNote, setSelectedNote] = useState<Note>();
-  const [copyMessage, setCopyMessage] = useState<Message>();
-  const copyOpener = useRef<HTMLButtonElement>(null);
-  const copyDialog = useRef<HTMLDialogElement>(null);
-  const copyField = useRef<HTMLTextAreaElement>(null);
   const savedNotes = new Map(notes.map((note) => [note.id, note]));
   const [announcement, setAnnouncement] = useState("");
 
@@ -77,13 +74,6 @@ export function Conversation({ title, conversations, conversationId, onConversat
     }
   }, [notesOpen]);
 
-  useLayoutEffect(() => {
-    if (!copyMessage || !copyDialog.current) return;
-    copyDialog.current.showModal();
-    copyField.current?.focus();
-    copyField.current?.select();
-  }, [copyMessage]);
-
   function closeNotes() {
     setSelectedNote(undefined);
     onNotesOpenChange(false);
@@ -102,12 +92,6 @@ export function Conversation({ title, conversations, conversationId, onConversat
     setSelectedNote(undefined);
     onNotesOpenChange(false);
     if (note.origin.id !== conversationId) switchConversation(note.origin.id);
-  }
-
-  function closeCopyDialog() {
-    copyDialog.current?.close();
-    setCopyMessage(undefined);
-    copyOpener.current?.focus({ preventScroll: true });
   }
 
   return <section className="notebook-chat" aria-label="Conversation" data-notes-open={notesOpen}>
@@ -164,10 +148,7 @@ export function Conversation({ title, conversations, conversationId, onConversat
                 }}>
                 <Icon name="bookmark" />
               </Button>
-              <Button variant="quiet" size="icon" aria-label="Copy answer" title="Copy answer" onClick={(event) => {
-                copyOpener.current = event.currentTarget;
-                setCopyMessage(message);
-              }}><ChatIcon name="copy" /></Button>
+              <CopyAnswer message={message} />
             </div> : null}
           </article>;
         })}
@@ -186,15 +167,5 @@ export function Conversation({ title, conversations, conversationId, onConversat
       search={search}
       onSavedChange={(note, saved) => { setAnnouncement(""); onNoteSavedChange(note, saved); }}
       onReturn={returnToAnswer} onClose={closeNotes} /> : null}
-    {copyMessage ? <dialog ref={copyDialog} className="chat-copy" aria-label="Copy answer" onCancel={(event) => {
-      event.preventDefault();
-      closeCopyDialog();
-    }}>
-      <header><h2>Copy answer</h2><Button variant="quiet" size="icon" aria-label="Close copy answer"
-        onClick={closeCopyDialog}><Icon name="close" /></Button></header>
-      <p>The answer is selected. Use your device’s copy shortcut to copy it.</p>
-      <textarea ref={copyField} aria-label="Answer text" readOnly rows={7} dir="auto"
-        value={copyMessage.paragraphs.map(({ lead, text }) => lead ? `${lead} ${text}` : text).join("\n\n")} />
-    </dialog> : null}
   </section>;
 }
