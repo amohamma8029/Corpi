@@ -58,7 +58,10 @@ if (selected) {
 
   async function freshNotebook() {
     const title = `Readiness ${choice.profile} ${randomUUID()}`;
-    if (!(await $("#new-notebook-title").isDisplayed())) await $("#new-notebook-toggle").click();
+    if (!(await $("#new-notebook-title").isDisplayed())) {
+      await $("#notebook-select").click();
+      await $("#new-notebook-toggle").click();
+    }
     await $("#new-notebook-title").setValue(title);
     await $("#create-notebook").click();
     await browser.waitUntil(() => browser.execute((expected) => {
