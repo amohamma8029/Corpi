@@ -67,7 +67,15 @@
 .file-sort:has(small) { background: #e9f1ed; }
 .file-sort select { position: absolute; inset: 0; opacity: 0; min-height: 0; width: 100%; cursor: pointer; }
 .file-sort:focus-within { outline: 2px solid; }
-.library-files > ul { min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.library-files > ul {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  /* Overlay scrollbars ignore scrollbar-gutter. Use the gap beside Files so
+     the scrollbar clears the action dots without shifting the columns. */
+  margin-inline-end: -14px;
+  padding-inline-end: 14px;
+}
 .library-files > ul, .file-columns { scrollbar-gutter: stable; }
 .file-columns { overflow: hidden; flex: none; }
 .library-files .source-details { overflow-wrap: anywhere; }
