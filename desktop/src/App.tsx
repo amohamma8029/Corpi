@@ -1,7 +1,8 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ModelSettings } from "./components/ModelSettings";
-import { ProviderSettings } from "./components/ProviderSettings";
+import { SettingsPage } from "./components/SettingsPage";
+import { Library, Notifications, type Reading, type FileOrder } from "./workspace/Library";
 import { SearchProgress } from "./components/SearchProgress";
 import { NotebookSearch, type NotebookSearchSession } from "./components/NotebookSearch";
 import { Workspace, type WorkspaceView } from "./workspace/Workspace";
@@ -79,7 +80,9 @@ export function App() {
   const [reviewBusy, setReviewBusy] = useState(false);
   const [processingBusy, setProcessingBusy] = useState(false);
   const [uploading, setUploading] = useState(false);
-  const [viewerImport, setViewerImport] = useState<PdfImport | null>(null);
+  const [viewerImport, setViewerImport] = useState<Pick<PdfImport, "source_id" | "id" | "filename"> | null>(null);
+  const [reading, setReading] = useState<Record<string, Reading[]>>({});
+  const [orders, setOrders] = useState<Record<string, FileOrder>>({});
   const [viewerPage, setViewerPage] = useState(1);
   const [viewerOpener, setViewerOpener] = useState<HTMLElement | null>(null);
   const [searchInvalidation, setSearchInvalidation] = useState(0);
@@ -90,7 +93,7 @@ export function App() {
   const searchSessions = useRef(new Map<string, NotebookSearchSession>());
   const searchOpenerRequest = useRef(0);
   const viewerRequest = useRef(0);
-  const notebookCreation = useRef<HTMLDetailsElement>(null);
+  const [notebookCreation, setNotebookCreation] = useState(false);
   const focusCreatedNotebook = useRef(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const savedFilesHeading = useRef<HTMLHeadingElement>(null);
@@ -104,12 +107,36 @@ export function App() {
   const acquisitionIdRef = useRef("");
   const uploadOperation = useRef<object | null>(null);
   const cancelledAcquisitions = useRef(new Set<string>());
-  const loadViewerBytes = useCallback((signal: AbortSignal) => {
-    if (!connection || !viewerImport) return Promise.reject(new Error("No saved PDF is open."));
-    const sourceId = encodeURIComponent(viewerImport.source_id);
-    const importId = encodeURIComponent(viewerImport.id);
+  const loadPdf = useCallback((source: string, file: string, signal: AbortSignal) => {
+    if (!connection) return Promise.reject(new Error("No notebook connection."));
+    const sourceId = encodeURIComponent(source);
+    const importId = encodeURIComponent(file);
     return coreBinary(connection, `/sources/${sourceId}/imports/${importId}/pdf`, signal);
-  }, [connection, viewerImport]);
+  }, [connection]);
+  const loadViewerBytes = useCallback((signal: AbortSignal) => {
+    if (!viewerImport) return Promise.reject(new Error("No saved PDF is open."));
+    return loadPdf(viewerImport.source_id, viewerImport.id, signal);
+  }, [loadPdf, viewerImport]);
+  const rememberPage = useCallback((page: number, pages: number) => {
+    if (!viewerImport || currentNotebook.current.id !== selectedNotebookId) return;
+    const { source_id: sourceId, id: importId, filename } = viewerImport;
+    setReading(all => {
+      const prior = all[selectedNotebookId] ?? [];
+      const entry = { sourceId, importId, page, pages, filename };
+      const next: Reading[] = [entry, ...prior.filter(item => item.sourceId !== sourceId)];
+      if (next[3]?.thumbnail) next[3] = { ...next[3], thumbnail: undefined };
+      return { ...all, [selectedNotebookId]: next };
+    });
+  }, [selectedNotebookId, viewerImport]);
+  const rememberThumbnail = useCallback((page: number, thumbnail: string) => {
+    if (!viewerImport) return;
+    setReading(all => {
+      const list = all[selectedNotebookId];
+      const first = list?.[0];
+      if (first?.importId !== viewerImport.id || first.page !== page) return all;
+      return { ...all, [selectedNotebookId]: [{ ...first, thumbnail }, ...list.slice(1)] };
+    });
+  }, [selectedNotebookId, viewerImport]);
   const readerFallback = useCallback(() =>
     document.querySelector<HTMLElement>(".workspace-page:not([hidden]) :is(#notebook-search-query, #source-heading)")
       ?? document.querySelector<HTMLElement>(".workspace-page:not([hidden]) #add-pdf")
@@ -154,7 +181,7 @@ export function App() {
 
   function changeView(next: WorkspaceView) {
     if (next !== view) ++searchOpenerRequest.current;
-    if (selectedNotebookId && (next === "sources" || next === "find")) notebookViews.current.set(selectedNotebookId, next);
+    if (selectedNotebookId) notebookViews.current.set(selectedNotebookId, next);
     setView(next);
   }
 
@@ -203,7 +230,7 @@ export function App() {
   useLayoutEffect(() => {
     if (!focusCreatedNotebook.current) return;
     focusCreatedNotebook.current = false;
-    if (notebookCreation.current) notebookCreation.current.open = false;
+    setNotebookCreation(false);
     document.getElementById("notebook-select")?.focus();
   }, [selectedNotebookId]);
 
@@ -269,6 +296,21 @@ export function App() {
     };
   }, [connection, selectedSourceId, processingActive, uploading]);
   const selectedSource = sources.find((source) => source.id === selectedSourceId) ?? null;
+  const publishedId = imports.find(item => item.is_current && item.state === "ready")?.id;
+  const missingCount = selectedSource?.page_count == null;
+  useEffect(() => {
+    if (!connection || !publishedId || !missingCount) return;
+    let cancelled = false;
+    // A newly published replacement may have a different length. Merge only
+    // its count so a delayed response cannot roll back source or import state.
+    void listNotebookSources(connection, selectedNotebookId).then(items => {
+      const updated = items.find(item => item.id === selectedSourceId && item.current_import_id === publishedId);
+      if (cancelled || updated?.page_count == null) return;
+      setSources(current => current.map(item => item.id === selectedSourceId && item.current_import_id === publishedId
+        ? { ...item, page_count: updated.page_count } : item));
+    }).catch(cause => { if (!cancelled) setError(messageFor(cause)); });
+    return () => { cancelled = true; };
+  }, [connection, selectedNotebookId, selectedSourceId, publishedId, missingCount]);
   const visibleAcquisitions = [
     ...savedAcquisitions.filter((item) => item.id !== acquisition?.id),
     ...(acquisition ? [acquisition] : []),
@@ -277,10 +319,8 @@ export function App() {
     const active = uploading && item.id === acquisition?.id;
     return { item, active, stopped: !active && (item.requires_upload || item.state === "failed") };
   });
-  const acquisitionGroups = [
-    { title: "Needs attention", attention: true, rows: acquisitionRows.filter((row) => row.stopped) },
-    { title: "Importing", rows: acquisitionRows.filter((row) => !row.stopped) },
-  ];
+  const issues = acquisitionRows.filter(({ stopped, active, item }) => stopped || (!active && item.can_retry));
+  const importing = acquisitionRows.filter(row => !issues.includes(row));
 
   function rememberAcquisition(item: PdfAcquisition) {
     // Cancelled attempts are terminal. An older status read can finish after the cancellation.
@@ -308,7 +348,7 @@ export function App() {
       if (!isCurrent()) return;
       const items = sourceItems.filter((item) => item.notebook_id === notebookId);
       const remembered = preferredSourceId ?? (selectionSourceRef.current || notebookSources.current.get(notebookId) || "");
-      const nextSelected = items.some((item) => item.id === remembered) ? remembered : items[0]?.id || "";
+      const nextSelected = items.some((item) => item.id === remembered) ? remembered : "";
       const unchangedSource = nextSelected && selectionSourceRef.current === nextSelected;
       setSources(items);
       selectSource(nextSelected);
@@ -351,6 +391,7 @@ export function App() {
     setSavedFiles({ items, error: null });
     setSources(current => current.map(source => source.id === sourceId ? {
       ...source,
+      page_count: items.some(item => item.is_current && item.id === source.current_import_id) ? source.page_count : null,
       current_import_id: items.find(item => item.is_current)?.id ?? null,
       pending_import_id: items.find(item => item.is_pending)?.id ?? null,
     } : source));
@@ -539,6 +580,7 @@ export function App() {
     setSearchInvalidation(value => value + 1);
     try {
       await trashPdfImport(connection, sourceId, item.id);
+      setReading(all => ({ ...all, [notebookId]: (all[notebookId] ?? []).filter(entry => entry.importId !== item.id) }));
       if (currentNotebook.current.id !== notebookId) return;
       setSearchInvalidation(value => value + 1);
       if (processingAction.current !== action || selectionSourceRef.current !== sourceId) {
@@ -600,6 +642,7 @@ export function App() {
     setSearchInvalidation(value => value + 1);
     try {
       await trashSource(connection, sourceId);
+      setReading(all => ({ ...all, [visit.id]: (all[visit.id] ?? []).filter(entry => entry.sourceId !== sourceId) }));
       // A write may finish after visiting another notebook. If the user has
       // already returned to A, read under the new visit rather than replaying
       // the old visit's state. Search and focus in B are independent.
@@ -633,9 +676,19 @@ export function App() {
     } catch (cause) { if (isCurrent()) setError(messageFor(cause)); }
   }
 
+  function openFile(sourceId: string, importId: string, page: number, opener: HTMLElement) {
+    const source = sources.find(item => item.id === sourceId);
+    if (!source) return;
+    const entry = reading[selectedNotebookId]?.find(item => item.importId === importId);
+    ++viewerRequest.current;
+    setViewerOpener(opener);
+    setViewerPage(page);
+    setViewerImport({ source_id: sourceId, id: importId, filename: entry?.filename ?? source.display_name });
+  }
+
   const notebookForm = <form onSubmit={submitNotebook} className="create-notebook">
     <label htmlFor="new-notebook-title">Notebook title</label>
-    <input id="new-notebook-title" value={notebookTitle} dir="auto" required maxLength={200}
+    <input id="new-notebook-title" value={notebookTitle} dir="auto" required maxLength={200} autoFocus={notebookCreation}
       onChange={(event) => setNotebookTitle(event.currentTarget.value)} />
     <Button id="create-notebook" variant="primary" type="submit" disabled={creatingNotebook || uploading}>
       {creatingNotebook ? "Creating…" : "Create notebook"}
@@ -749,148 +802,108 @@ export function App() {
     </section>
   ) : null;
 
+  const library = <div className="library-body">
+    {importing.length ? <IndexGroup label="Importing" count={importing.length}>
+      <ul className="ruled-list" aria-label="Importing">
+        {importing.map(({ item, active }) => <li key={item.id}>
+          <section className="acquisition-status" aria-label={`PDF import status: ${item.filename}`} aria-live="polite">
+            <div className="source-row">
+              <PdfGlyph />
+              <div className="source-row__text"><h3><bdi>{item.filename}</bdi></h3><p>{acquisitionDetail(item, active)}</p></div>
+              <SourceState tone="working">{item.state === "waiting_cleanup" ? "Waiting for cleanup"
+                : item.state === "staged" || item.state === "finalizing" || active && item.can_retry
+                  ? "Finishing import" : "Saving PDF"}</SourceState>
+            </div>
+            {active && !item.can_retry ? <progress max={Math.max(item.expected_size_bytes ?? 1, 1)}
+              value={item.received_size_bytes} aria-label="PDF upload progress" /> : null}
+            {item.can_cancel ? <Button size="compact" variant="quiet" disabled={uploading && !active}
+              onClick={() => void cancelImport(item)}>Cancel import</Button> : null}
+          </section>
+        </li>)}
+      </ul>
+    </IndexGroup> : null}
+    {sources.length && storage ? <Library key={selectedNotebookId} sources={sources} selected={selectedSourceId}
+      details={sourceDetails} onSelect={id => {
+        if (!id) notebookSources.current.delete(selectedNotebookId);
+        selectSource(id);
+      }} onRead={openFile} load={loadPdf} pixelLimit={storage.rendered_page_pixel_limit}
+      history={reading[selectedNotebookId] ?? []} order={orders[selectedNotebookId] ?? { by: "added", descending: true }}
+      onOrder={order => setOrders(all => ({ ...all, [selectedNotebookId]: order }))} />
+      : !importing.length ? <div className="empty-state">
+        {notebookLoading ? <p role="status">Loading notebook sources…</p>
+          : notebookLoadFailed ? <>
+            <h2>Sources couldn’t be loaded</h2>
+            <Button onClick={() => void refreshNotebook(selectedNotebookId, undefined, true)}>Try again</Button>
+          </> : !connection ? <h2>{status === "error" ? "Couldn’t open the local library" : "Opening Corpi"}</h2>
+            : selectedNotebookId ? <>
+              <h2>{issues.length ? "Import needs attention" : "Add your first PDF"}</h2>
+              <p>{issues.length ? "Open the bell beside your notebook to recover the import."
+                : "Saved originals are available while Corpi prepares them for search."}</p>
+            </> : <>
+              <h2>Start with a notebook</h2>
+              {notebookForm}
+            </>}
+      </div> : null}
+  </div>;
+
   return (
     <>
       <Workspace notebooks={notebooks} notebookId={selectedNotebookId} onNotebookChange={switchNotebook}
         switchingDisabled={uploading} view={view} onViewChange={changeView} settingsAvailable={Boolean(connection)}
-        sourceCount={selectedNotebookId && !notebookLoading && !notebookLoadFailed ? sources.length : undefined}
+        notifications={<Notifications key={selectedNotebookId} count={issues.length}>
+          <ul className="ruled-list">
+            {issues.map(({ item }) => <li key={item.id}>
+              <section aria-label={`PDF import status: ${item.filename}`}>
+                <strong>{item.requires_upload ? "No saved copy" : item.state === "waiting_cleanup" ? "Waiting for cleanup" : "Import stopped"}</strong>
+                <bdi>{item.filename}</bdi>
+                <p>{acquisitionDetail(item, false)}</p>
+                <div className="workspace-actions">
+                  {item.can_retry ? <Button size="compact" aria-label="Retry from saved PDF" disabled={uploading}
+                    onClick={() => void retryImport(item)}>Retry</Button> : null}
+                  {item.requires_upload ? <Button size="compact" aria-label="Select PDF again" disabled={uploading}
+                    onClick={() => choosePdf(item.intent === "replace" ? "replace" : "add",
+                      item.target_source_id ?? undefined, item.id)}>Re-import</Button> : null}
+                  {item.can_cancel ? <Button size="compact" variant="quiet" disabled={uploading}
+                    onClick={() => void cancelImport(item)}>Cancel import</Button> : null}
+                </div>
+              </section>
+            </li>)}
+          </ul>
+        </Notifications>}
         status={<p id="core-status" className="workspace-status" role="status" data-state={status}>
           <span aria-hidden="true" className="workspace-status__dot" />
           {STATUS_TEXT[status]}{version ? <span> (v{version})</span> : null}
         </p>}
-        notebookAction={connection && selectedNotebookId ? (
-          <details ref={notebookCreation} className="workspace-create" onKeyDown={(event) => {
-            if (event.key !== "Escape" || !event.currentTarget.open) return;
-            event.currentTarget.open = false;
-            event.currentTarget.querySelector("summary")?.focus();
+        onCreate={connection && selectedNotebookId ? () => setNotebookCreation(true) : undefined}
+        notebookAction={notebookCreation ? (
+          <div className="workspace-create" onKeyDown={(event) => {
+            if (event.key !== "Escape") return;
+            setNotebookCreation(false);
+            document.getElementById("notebook-select")?.focus();
           }} onBlur={(event) => {
-            if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
+            if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setNotebookCreation(false);
           }}>
-            <summary id="new-notebook-toggle"><Icon name="plus" /> New notebook</summary>
             {notebookForm}
-          </details>
+          </div>
         ) : null}>
         {error ? <p id="core-error" className="workspace-error" role="alert">{error}</p> : null}
         <input ref={fileInputRef} className="visually-hidden" data-testid="pdf-file-input"
           type="file" tabIndex={-1} accept="application/pdf,.pdf" onChange={acceptPdf} />
         <section className="workspace-page native-sources" aria-label="Notebook source" hidden={view !== "sources"}>
-          <header className="workspace-view-header">
-            <div><h1>Sources</h1>{sources.length ? <p className="summary-detail">
-              {sources.length} {sources.length === 1 ? "PDF" : "PDFs"}
-            </p> : null}</div>
-            {connection && selectedNotebookId ? (
-              <div className="source-header__tools">
-                <small className="import-hint" id="pdf-upload-limit">Up to {formatBytes(storage?.max_upload_bytes ?? 25_000_000)} per PDF</small>
-                <Button variant="primary" id="add-pdf" onClick={() => choosePdf("add")} disabled={uploading}
-                  aria-describedby="pdf-upload-limit"><Icon name="plus" /> Add PDF</Button>
-              </div>
-            ) : null}
-          </header>
-          <div className="workspace-page__body">
-            {acquisitionGroups.filter(({ rows }) => rows.length).map(({ title, rows, attention }) =>
-              <IndexGroup key={title} label={title} attention={attention} count={rows.length}>
-                <ul className="ruled-list" aria-label={title}>
-                  {rows.map(({ item, active, stopped }) => (
-                    <li key={item.id}>
-                      <section className="acquisition-status" aria-label={`PDF import status: ${item.filename}`} aria-live="polite">
-                        <div className="source-row">
-                          <PdfGlyph />
-                          <div className="source-row__text">
-                            <h3><bdi>{item.filename}</bdi></h3>
-                            <p>{acquisitionDetail(item, active)}</p>
-                          </div>
-                          <SourceState tone={stopped ? "attention" : "working"}>
-                            {stopped ? "Import stopped" : item.state === "waiting_cleanup" ? "Waiting for cleanup"
-                              : item.state === "staged" || item.state === "finalizing" || active && item.can_retry
-                                ? "Finishing import" : "Saving PDF"}
-                          </SourceState>
-                        </div>
-                        {active && !item.can_retry ? (
-                          <progress max={Math.max(item.expected_size_bytes ?? 1, 1)} value={item.received_size_bytes}
-                            aria-label="PDF upload progress" />
-                        ) : null}
-                        <div className="workspace-actions acquisition-status__actions">
-                          {item.can_retry ? (
-                            <Button size="compact" disabled={uploading} onClick={() => void retryImport(item)}>Retry from saved PDF</Button>
-                          ) : null}
-                          {item.requires_upload ? (
-                            <Button size="compact" disabled={uploading}
-                              onClick={() => choosePdf(item.intent === "replace" ? "replace" : "add",
-                                item.target_source_id ?? undefined, item.id)}>Select PDF again</Button>
-                          ) : null}
-                          {item.can_cancel ? (
-                            <Button size="compact" variant="quiet" disabled={uploading && !active}
-                              onClick={() => void cancelImport(item)}>Cancel import</Button>
-                          ) : null}
-                        </div>
-                      </section>
-                    </li>
-                  ))}
-                </ul>
-              </IndexGroup>
-            )}
-            {sources.length ? <IndexGroup label="Notebook PDFs">
-              <ul className="source-list ruled-list" aria-label="Notebook PDFs">
-                {sources.map((source) => {
-                  const expanded = source.id === selectedSourceId;
-                  const replacementPending = Boolean(source.pending_import_id);
-                  const replacementDescription = `source-state-${source.id}`;
-                  return <li key={source.id}>
-                    <h3><button type="button" data-ui="source" className="source-row" id={expanded ? "source-heading" : undefined}
-                      aria-label={source.display_name} aria-describedby={replacementPending ? replacementDescription : undefined}
-                      aria-expanded={expanded} aria-controls={expanded ? "source-details" : undefined}
-                      onClick={() => selectSource(expanded ? "" : source.id)}>
-                      <PdfGlyph />
-                      <span className="source-row__text">
-                        <bdi>{source.display_name}</bdi>
-                        <small>Added {new Date(source.created_at).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}</small>
-                      </span>
-                      <span className="source-row__end">
-                        {replacementPending ? <SourceState id={replacementDescription} tone="working">Replacement pending</SourceState> : null}
-                        <span className="source-row__chevron"><Icon name="chevron" /></span>
-                      </span>
-                    </button></h3>
-                    {expanded ? sourceDetails : null}
-                  </li>;
-                })}
-              </ul>
-            </IndexGroup> : visibleAcquisitions.length === 0 ? <div className="empty-state">
-              {notebookLoading ? <p role="status">Loading notebook sources…</p>
-                : notebookLoadFailed ? <>
-                  <h2>Sources couldn’t be loaded</h2>
-                  <Button onClick={() => void refreshNotebook(selectedNotebookId, undefined, true)}>Try again</Button>
-                </> : !connection ? <h2>{status === "error" ? "Couldn’t open the local library" : "Opening Corpi"}</h2>
-                  : selectedNotebookId ? <>
-                    <h2>Add your first PDF</h2>
-                    <p>Saved originals are available while Corpi prepares them for search.</p>
-                  </> : <>
-                    <h2>Start with a notebook</h2>
-                    {notebookForm}
-                  </>}
-            </div> : null}
-            {selectedNotebookId && connection ? <details className="source-settings workspace-disclosure" key={selectedNotebookId}>
-              <summary id="search-settings-toggle">Local search settings</summary>
-              <ModelSettings connection={connection} notebookId={selectedNotebookId} />
-            </details> : null}
-          </div>
+          <header className="workspace-view-header"><h1>Library</h1></header>
+          {connection && selectedNotebookId ? <NotebookSearch key={selectedNotebookId} connection={connection}
+            notebookId={selectedNotebookId} session={searchSessions.current.get(selectedNotebookId)}
+            active={view === "sources"} uploading={uploading} invalidationKey={searchInvalidation}
+            onResultsInvalidated={() => { ++searchOpenerRequest.current; }}
+            onOpen={(result, page, opener) => void openSearchResult(result, page, opener)}
+            settings={<ModelSettings connection={connection} notebookId={selectedNotebookId} />}
+            tools={<Button variant="primary" id="add-pdf" onClick={() => choosePdf("add")} disabled={uploading}
+              title={`Up to ${formatBytes(storage?.max_upload_bytes ?? 25_000_000)} per PDF`}><Icon name="plus" /> Add PDF</Button>}>
+            {library}
+          </NotebookSearch> : library}
         </section>
-        {connection && selectedNotebookId ? <NotebookSearch key={selectedNotebookId} connection={connection}
-          notebookId={selectedNotebookId} session={searchSessions.current.get(selectedNotebookId)}
-          active={view === "find"} invalidationKey={searchInvalidation}
-          onResultsInvalidated={() => { ++searchOpenerRequest.current; }}
-          onOpen={(result, page, opener) => void openSearchResult(result, page, opener)} /> : null}
         {connection ? <section className="workspace-page" hidden={view !== "settings"}>
-          <header className="workspace-view-header"><h1>Settings</h1></header>
-          <div className="workspace-page__body">
-            <div className="workspace-card"><ProviderSettings connection={connection} /></div>
-            <section className="workspace-card storage-summary" aria-label="Original PDF storage">
-              <h2>{storage ? formatBytes(storage.original_bytes) : "—"} in originals</h2>
-              {storage ? <span>{storage.original_file_count} physical PDF files</span> : null}
-              {storage?.bytes_pending_removal ? <small>{formatBytes(storage.bytes_pending_removal)} waiting for removal</small> : null}
-              {storage?.retained_staging_bytes ? <small>{formatBytes(storage.retained_staging_bytes)} retained staging</small> : null}
-              <small>Shared PDFs count once. Database and search data aren't included.</small>
-            </section>
-          </div>
+          <SettingsPage connection={connection} storage={storage} />
         </section> : null}
       </Workspace>
 
@@ -902,6 +915,8 @@ export function App() {
             importId={viewerImport.id}
             filename={viewerImport.filename}
             initialPage={viewerPage}
+            onPageChange={rememberPage}
+            onThumbnail={rememberThumbnail}
             renderedPagePixelLimit={storage.rendered_page_pixel_limit}
             opener={viewerOpener}
             fallbackFocus={readerFallback}

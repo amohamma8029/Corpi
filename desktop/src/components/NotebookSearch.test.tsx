@@ -23,23 +23,28 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
 function submit(query = "rainfall") {
-  fireEvent.change(screen.getByRole("searchbox", { name: "Find a passage" }), { target: { value: query } });
+  fireEvent.change(screen.getByRole("searchbox", { name: "Find passages in PDFs" }), { target: { value: query } });
   fireEvent.submit(screen.getByRole("button", { name: "Search" }).closest("form")!);
 }
 
-it("searches only on submit, preserves canonical RTL text and opens the mapped saved page", async () => {
+function selectMode(mode: "words" | "meaning") {
+  fireEvent.click(screen.getByRole("button", { name: "Search options" }));
+  fireEvent.click(screen.getByRole("radio", { name: mode === "words" ? "Words" : "Meaning" }));
+  fireEvent.click(screen.getByRole("button", { name: "Close search options" }));
+}
+
+it("searches on submit, preserves canonical RTL text and opens the mapped saved page", async () => {
   const open = vi.fn();
   render(<NotebookSearch connection={connection} notebookId="one" onOpen={open} />);
-  const field = screen.getByRole("searchbox", { name: "Find a passage" });
+  const field = screen.getByRole("searchbox", { name: "Find passages in PDFs" });
   expect(field.getAttribute("autocomplete")).toBe("off");
   fireEvent.change(field, { target: { value: "rainfall" } });
   expect(searchNotebook).not.toHaveBeenCalled();
   submit();
   const button = await screen.findByRole("button", { name: "Open original.pdf, page 2" });
-  expect(button.textContent).toBe("p.2");
+  expect(button.textContent).toBe("p.2original.pdf");
   expect(button.hasAttribute("data-cited")).toBe(false);
   expect(screen.getByText(result.text).getAttribute("dir")).toBe("auto");
-  expect(screen.getByRole("heading", { name: "original.pdf" })).toBeTruthy();
   expect(screen.getByText(/Previous saved version/)).toBeTruthy();
   expect(screen.getByText(/Search model: MiniLM-L6-v2/)).toBeTruthy();
   expect(screen.getByText("Arabic rain study").parentElement?.textContent).toBe("Notebook source: Arabic rain study");
@@ -48,10 +53,77 @@ it("searches only on submit, preserves canonical RTL text and opens the mapped s
   expect(searchNotebook).toHaveBeenCalledWith(connection, "one", "rainfall", "meaning", expect.any(AbortSignal));
 });
 
+it("automatically searches the settled query and only marks visible Words matches", async () => {
+  vi.useFakeTimers();
+  vi.mocked(searchNotebook).mockResolvedValue({ ...response, mode: "words" });
+  render(<NotebookSearch connection={connection} notebookId="one" onOpen={() => {}} />);
+  selectMode("words");
+  const field = screen.getByRole("searchbox");
+  fireEvent.change(field, { target: { value: "مط" } });
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  fireEvent.change(field, { target: { value: "المطر words" } });
+  await act(async () => { await vi.advanceTimersByTimeAsync(349); });
+  expect(searchNotebook).not.toHaveBeenCalled();
+  await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+  expect(searchNotebook).toHaveBeenCalledExactlyOnceWith(connection, "one", "المطر words", "words", expect.any(AbortSignal));
+  expect(screen.getByText("المطر").tagName).toBe("MARK");
+  expect(screen.getByText("المطر").parentElement?.textContent).toBe(result.text);
+});
+
+it("lets users browse the same mounted files and rechecks before returning to passages", async () => {
+  const session: NotebookSearchSession = { query: "", mode: "meaning", result: null, searched: false, scrollTop: 0 };
+  const view = render(<NotebookSearch connection={connection} notebookId="one" session={session} onOpen={() => {}}
+    tools={<button>Add PDF</button>} settings={<button>Download model</button>}>
+    <input aria-label="File detail" defaultValue="initial" />
+  </NotebookSearch>);
+  const file = screen.getByRole("textbox", { name: "File detail" });
+  fireEvent.change(file, { target: { value: "preserve me" } });
+  expect(screen.getByRole("button", { name: "Add PDF" })).toBeTruthy();
+  const options = screen.getByRole("button", { name: "Search options" });
+  fireEvent.click(options);
+  const setup = screen.getByRole("button", { name: "Download model" });
+  setup.focus();
+  fireEvent.keyDown(setup, { key: "Escape" });
+  expect(document.activeElement).toBe(options);
+  expect(screen.queryByRole("button", { name: "Download model" })).toBeNull();
+
+  submit();
+  await screen.findByRole("button", { name: "Open original.pdf, page 2" });
+  expect(screen.queryByRole("textbox", { name: "File detail" })).toBeNull();
+  const scroller = view.container.querySelector<HTMLElement>(".notebook-search__scroller")!;
+  scroller.scrollTop = 67;
+
+  fireEvent.click(screen.getByRole("button", { name: "Browse files" }));
+  expect(screen.getByRole("textbox", { name: "File detail" })).toBe(file);
+  expect(file).toHaveProperty("value", "preserve me");
+  expect(screen.queryByRole("button", { name: "Open original.pdf, page 2" })).toBeNull();
+  expect(screen.getByRole("searchbox")).toHaveProperty("value", "rainfall");
+  let check!: (revision: string) => void;
+  const holdRevision = () => {
+    vi.mocked(getNotebookSearchState).mockImplementationOnce(() => new Promise((resolve) => {
+      check = (revision) => resolve({ notebook_id: "one", revision });
+    }));
+  };
+  holdRevision();
+  fireEvent.click(screen.getByRole("button", { name: "Show passages" }));
+  expect(screen.queryByRole("button", { name: "Open original.pdf, page 2" })).toBeNull();
+  await act(async () => check(response.revision));
+  expect(screen.getByRole("button", { name: "Open original.pdf, page 2" })).toBeTruthy();
+  expect(scroller.scrollTop).toBe(67);
+
+  fireEvent.click(screen.getByRole("button", { name: "Browse files" }));
+  holdRevision();
+  fireEvent.click(screen.getByRole("button", { name: "Show passages" }));
+  await act(async () => check("b".repeat(64)));
+  expect(screen.queryByRole("button", { name: "Open original.pdf, page 2" })).toBeNull();
+  expect(screen.getByText(/Search data changed/)).toBeTruthy();
+  expect(searchNotebook).toHaveBeenCalledTimes(1);
+});
+
 it("uses explicit Words mode and distinguishes no ready sources from no matches", async () => {
   vi.mocked(searchNotebook).mockResolvedValueOnce({ ...response, mode: "words", ready_sources: 0, results: [] });
   render(<NotebookSearch connection={connection} notebookId="one" onOpen={() => {}} />);
-  fireEvent.change(screen.getByRole("combobox", { name: "Search mode" }), { target: { value: "words" } });
+  selectMode("words");
   submit();
   expect(await screen.findByText(/No sources are ready yet/)).toBeTruthy();
   vi.mocked(searchNotebook).mockResolvedValueOnce({ ...response, mode: "words", results: [] });
@@ -90,6 +162,29 @@ it("aborts and rejects a late response across notebook changes, including return
   expect((screen.getByRole("searchbox") as HTMLInputElement).value).toBe("");
 });
 
+it("cancels the previous query and waits for composition before automatically searching again", async () => {
+  vi.useFakeTimers();
+  let finish!: (value: NotebookSearchResponse) => void;
+  vi.mocked(searchNotebook).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  render(<NotebookSearch connection={connection} notebookId="one" onOpen={() => {}} />);
+  submit();
+  const signal = vi.mocked(searchNotebook).mock.calls[0][4]!;
+  const field = screen.getByRole("searchbox");
+  fireEvent.compositionStart(field);
+  fireEvent.change(field, { target: { value: "مط" } });
+  expect(signal.aborted).toBe(true);
+  await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+  expect(searchNotebook).toHaveBeenCalledTimes(1);
+
+  fireEvent.change(field, { target: { value: "المطر" } });
+  fireEvent.compositionEnd(field);
+  await act(async () => { await vi.advanceTimersByTimeAsync(350); });
+  expect(searchNotebook).toHaveBeenLastCalledWith(connection, "one", "المطر", "meaning", expect.any(AbortSignal));
+  await act(async () => finish({ ...response, results: [{ ...result, filename: "older.pdf" }] }));
+  expect(screen.getByRole("button", { name: "Open original.pdf, page 2" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Open older.pdf, page 2" })).toBeNull();
+});
+
 it("shows a local worker error and permits another explicit search", async () => {
   vi.mocked(searchNotebook).mockRejectedValueOnce(new Error("The local search worker could not finish."));
   render(<NotebookSearch connection={connection} notebookId="one" onOpen={() => {}} />);
@@ -100,14 +195,15 @@ it("shows a local worker error and permits another explicit search", async () =>
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
-it("clears displayed results after a local review/trash mutation without losing the query", async () => {
+it("clears displayed results and returns focus after a local review/trash mutation without losing the query", async () => {
   const view = render(<NotebookSearch connection={connection} notebookId="one" invalidationKey={0} onOpen={() => {}} />);
   submit();
-  await screen.findByText(result.text);
+  (await screen.findByRole("button", { name: "Open original.pdf, page 2" })).focus();
   view.rerender(<NotebookSearch connection={connection} notebookId="one" invalidationKey={1} onOpen={() => {}} />);
   expect(screen.queryByText(result.text)).toBeNull();
   expect((screen.getByRole("searchbox") as HTMLInputElement).value).toBe("rainfall");
   expect(screen.getByText(/Search data changed/)).toBeTruthy();
+  expect(document.activeElement).toBe(screen.getByRole("searchbox"));
   expect(searchNotebook).toHaveBeenCalledTimes(1);
 });
 
@@ -128,7 +224,7 @@ it.each(["words", "meaning"] as const)("clears %s results after backend-only exp
   vi.useFakeTimers({ shouldAdvanceTime: true });
   vi.mocked(searchNotebook).mockResolvedValue({ ...response, mode });
   const view = render(<NotebookSearch connection={connection} notebookId="one" onOpen={() => {}} />);
-  fireEvent.change(screen.getByRole("combobox"), { target: { value: mode } });
+  selectMode(mode);
   submit();
   await screen.findByText(result.text);
   vi.mocked(getNotebookSearchState).mockResolvedValue({ notebook_id: "one", revision: "b".repeat(64) });
@@ -158,7 +254,7 @@ it("keeps valid results when the lightweight state is unchanged", async () => {
   expect(searchNotebook).toHaveBeenCalledTimes(1);
 });
 
-it.each(["words", "meaning"] as const)("rechecks %s results before restoring Find passages", async (mode) => {
+it.each(["words", "meaning"] as const)("rechecks %s results before restoring Library passages", async (mode) => {
   const session: NotebookSearchSession = { query: "", mode, result: null, searched: false, scrollTop: 0 };
   vi.mocked(searchNotebook).mockResolvedValue({ ...response, mode });
   const renderSearch = (active: boolean) => <NotebookSearch connection={connection} notebookId="one"
@@ -166,7 +262,7 @@ it.each(["words", "meaning"] as const)("rechecks %s results before restoring Fin
   const view = render(renderSearch(true));
   submit();
   expect(await screen.findByText(result.text)).toBeTruthy();
-  const resultsView = screen.getByRole("region", { name: "Notebook search" });
+  const resultsView = view.container.querySelector<HTMLElement>(".notebook-search__scroller")!;
   resultsView.scrollTop = 89;
   fireEvent.scroll(resultsView);
   expect(session.scrollTop).toBe(89);
@@ -180,7 +276,7 @@ it.each(["words", "meaning"] as const)("rechecks %s results before restoring Fin
   view.rerender(renderSearch(true));
   expect(screen.queryByText(result.text)).toBeNull();
   expect(screen.getByRole("searchbox")).toHaveProperty("value", "rainfall");
-  expect(screen.getByRole("combobox")).toHaveProperty("value", mode);
+  expect(screen.getByRole("region", { name: "Notebook search" }).getAttribute("data-mode")).toBe(mode);
   await act(async () => checkRevision(response.revision));
   expect(screen.getByText(result.text)).toBeTruthy();
   expect(resultsView.scrollTop).toBe(89);
