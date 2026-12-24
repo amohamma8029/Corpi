@@ -55,6 +55,7 @@ export function PdfViewer({
   } | null>(null);
   const [previewSize, setPreviewSize] = useState<PreviewSize | null>(null);
   const [pageNumber, setPageNumber] = useState(1);
+  const [pageDraft, setPageDraft] = useState<string>();
   const [zoom, setZoom] = useState(1);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -129,6 +130,7 @@ export function PdfViewer({
     setDocument(null);
     setRenderedPage(null);
     setPageNumber(1);
+    setPageDraft(undefined);
     setLoading(true);
     setLoadError(null);
     setRenderError(null);
@@ -404,21 +406,28 @@ export function PdfViewer({
   const pages = (
     <div className="pdf-chrome__group" role="group" aria-label="Pages">
       <Button size="icon" variant="quiet" aria-label="Previous page" title="Previous page"
-        onClick={() => setPageNumber((page) => Math.max(1, page - 1))} disabled={!document || pageNumber <= 1}>
+        onClick={() => { setPageDraft(undefined); setPageNumber(pageNumber - 1); }} disabled={!document || pageNumber <= 1}>
         <Icon name="previous" />
       </Button>
       {inline ? <span aria-live="polite">{pageCount ? `${pageNumber} of ${pageCount}` : "…"}</span> : (
-        <label>
-          <input aria-label="Page number" type="number" min={1} max={Math.max(1, pageCount)} value={pageNumber}
-            onChange={(event) => {
-              const value = Number(event.currentTarget.value);
-              if (Number.isInteger(value) && value >= 1 && value <= pageCount) setPageNumber(value);
-            }} disabled={!document} />
-          <span>of {pageCount || "…"}</span>
-        </label>
+        <form onSubmit={event => {
+          event.preventDefault();
+          const page = Number(pageDraft ?? pageNumber);
+          if (!Number.isInteger(page) || page < 1 || page > pageCount) return;
+          setPageNumber(page);
+          setPageDraft(undefined);
+        }}>
+          <label>Page
+            <input aria-label="Page number" type="number" required min={1} max={Math.max(1, pageCount)}
+              value={pageDraft ?? pageNumber} onChange={event => setPageDraft(event.currentTarget.value)}
+              disabled={!document} />
+            <span>of {pageCount || "…"}</span>
+          </label>
+          <Button type="submit" size="compact" disabled={!document}>Go</Button>
+        </form>
       )}
       <Button size="icon" variant="quiet" aria-label="Next page" title="Next page"
-        onClick={() => setPageNumber((page) => Math.min(pageCount, page + 1))} disabled={!document || pageNumber >= pageCount}>
+        onClick={() => { setPageDraft(undefined); setPageNumber(pageNumber + 1); }} disabled={!document || pageNumber >= pageCount}>
         <Icon name="next" />
       </Button>
     </div>
@@ -464,7 +473,7 @@ export function PdfViewer({
             onClick={(event) => {
               if (pageReady && documentOwner.current === document) onOpenReader(pageNumber, event.currentTarget);
             }}>
-            Open reader <Icon name="read" />
+            Open PDF <span aria-hidden="true">→</span>
           </Button>
         ) : null}
       </footer>
@@ -482,7 +491,7 @@ export function PdfViewer({
         // Keep the toolbar cycle consistent when a native webview would focus
         // the dialog/container between the last and first enabled controls.
         const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(
-          "button:not(:disabled), input:not(:disabled)",
+          ":is(button, input):not(:disabled)",
         ));
         if (!controls.length) return;
         const index = controls.findIndex((control) => control === window.document.activeElement);
@@ -494,6 +503,7 @@ export function PdfViewer({
     >
       <header className="pdf-chrome__header">
         <div className="pdf-chrome__title">
+          <Button size="compact" autoFocus onClick={onClose}><Icon name="previous" /> Close PDF</Button>
           <h2 dir="auto" title={filename}>{filename}</h2>
           <span className="pdf-chrome__version">Saved original</span>
         </div>
@@ -511,7 +521,6 @@ export function PdfViewer({
                 <Icon name="plus" />
               </Button>
             </div>
-            <Button size="compact" autoFocus onClick={onClose}><Icon name="close" /> Close PDF</Button>
           </div>
         </div>
       </header>
