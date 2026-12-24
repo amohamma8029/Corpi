@@ -1572,6 +1572,11 @@ export interface components {
             current_import_id: string | null;
             /** Pending Import Id */
             pending_import_id: string | null;
+            /**
+             * Page Count
+             * @description Page total from the latest extraction of the current PDF import, if known.
+             */
+            page_count?: number | null;
         };
         /** SourceSearchProgress */
         SourceSearchProgress: {

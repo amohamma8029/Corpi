@@ -6,6 +6,7 @@ import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from core.persistence.models import (
     AttemptGuard,
     ChunkPassage,
     ExtractionOutcome,
+    ExtractionPage,
     ExtractionVersion,
     IndexVersion,
     ManagedFile,
@@ -155,6 +157,13 @@ def test_unfinished_pdf_attempts_are_authenticated_scoped_and_truthful(app_clien
 
 
 def publish_pdf_import(store: PersistenceStore, source_id: str, import_id: str) -> None:
+    extraction, passage = commit_pdf_extraction(store, source_id, import_id)
+    publish_pdf_extraction(store, extraction, passage)
+
+
+def commit_pdf_extraction(
+    store: PersistenceStore, source_id: str, import_id: str, page_count: int = 1
+) -> tuple[ExtractionVersion, Passage]:
     item = store.load_pdf_import(import_id)
     timestamp = utc_timestamp()
     extraction_id = new_id()
@@ -194,25 +203,51 @@ def publish_pdf_import(store: PersistenceStore, source_id: str, import_id: str) 
         extraction,
         (passage,),
         1,
-        {"pages": 1},
+        {"pages": page_count},
         guard=extract_guard,
+        pages=tuple(
+            ExtractionPage(
+                new_id(),
+                source_id,
+                item.source_version_id,
+                extraction_id,
+                page_number,
+                True,
+                len(passage.text),
+                0.0,
+                0.0,
+                "extracted",
+                timestamp,
+            )
+            for page_number in range(1, page_count + 1)
+        ),
         outcome=ExtractionOutcome(
             extraction_id, source_id, item.source_version_id, "complete", timestamp
         ),
     )
     store.finish_step_attempt(extract_job_id, "extract-text", extract_attempt.attempt_number)
     store.finish_job(extract_job_id, "completed")
+    return extraction, passage
+
+
+def publish_pdf_extraction(
+    store: PersistenceStore, extraction: ExtractionVersion, passage: Passage
+) -> None:
+    source_id = extraction.source_id
+    source_version_id = extraction.source_version_id
+    extraction_id = extraction.id
+    timestamp = utc_timestamp()
 
     index_id = new_id()
     chunk = RetrievalChunk(
-        new_id(), index_id, source_id, item.source_version_id, extraction_id, 0, passage.text
+        new_id(), index_id, source_id, source_version_id, extraction_id, 0, passage.text
     )
     mapping = ChunkPassage(
         chunk.id,
         passage.id,
         index_id,
         source_id,
-        item.source_version_id,
+        source_version_id,
         extraction_id,
         0,
         0,
@@ -221,7 +256,7 @@ def publish_pdf_import(store: PersistenceStore, source_id: str, import_id: str) 
     index = IndexVersion(
         index_id,
         source_id,
-        item.source_version_id,
+        source_version_id,
         extraction_id,
         "keyword",
         "test-v1",
@@ -232,10 +267,10 @@ def publish_pdf_import(store: PersistenceStore, source_id: str, import_id: str) 
         timestamp,
     )
     index_job = store.create_job(
-        f"test-index:{item.source_version_id}",
+        f"test-index:{source_version_id}",
         "test-index",
         source_id,
-        source_version_id=item.source_version_id,
+        source_version_id=source_version_id,
         extraction_version_id=extraction_id,
     )
     store.create_job_status(index_job.id)
@@ -257,7 +292,7 @@ def publish_pdf_import(store: PersistenceStore, source_id: str, import_id: str) 
     store.publish_readiness(
         index_job.id,
         source_id,
-        item.source_version_id,
+        source_version_id,
         [index_id],
         guard=AttemptGuard("core-test", "publish-source", publish_attempt.attempt_number),
     )
@@ -804,8 +839,11 @@ def test_legacy_registration_tries_older_files_until_one_verifies(app_client) ->
 
 
 def test_changed_replace_stays_pending_until_processing_publication(app_client) -> None:
+    from pdf_fixtures import PageSpec, build_pdf, native_text_stream
+
     client, store, _ = app_client
     notebook = client.post("/notebooks", headers=auth_headers(), json={"title": "Versions"}).json()
+    sources_url = f"/notebooks/{notebook['id']}/sources"
     first = acquire(client, notebook["id"], "version-one", minimal_pdf("first"))
     publish_pdf_import(store, first["source_id"], first["import_id"])
     original_readiness = store.load_readiness(first["source_id"])
@@ -823,7 +861,7 @@ def test_changed_replace_stays_pending_until_processing_publication(app_client) 
     second = client.put(
         f"/pdf-acquisitions/{replacement['id']}/content",
         headers={**auth_headers(), "Content-Type": "application/pdf"},
-        content=minimal_pdf("second"),
+        content=build_pdf([PageSpec(native_text_stream("second"), helvetica=True)] * 2),
     )
 
     assert second.status_code == 200, second.text
@@ -838,7 +876,16 @@ def test_changed_replace_stays_pending_until_processing_publication(app_client) 
     )
     assert opened.content == minimal_pdf("first")
 
-    publish_pdf_import(store, first["source_id"], second.json()["import_id"])
+    extraction, passage = commit_pdf_extraction(
+        store, first["source_id"], second.json()["import_id"], page_count=2
+    )
+    sources = client.get(sources_url, headers=auth_headers()).json()
+    assert len(sources) == 1
+    assert sources[0]["current_import_id"] == first["import_id"]
+    assert sources[0]["pending_import_id"] == second.json()["import_id"]
+    assert sources[0]["page_count"] == 1
+
+    publish_pdf_extraction(store, extraction, passage)
     state = store.load_source_pdf_state(first["source_id"])
     assert state is not None
     assert state.current_import_id == second.json()["import_id"]
@@ -849,6 +896,13 @@ def test_changed_replace_stays_pending_until_processing_publication(app_client) 
         new_readiness.source_version_id
         == store.load_pdf_import(second.json()["import_id"]).source_version_id
     )
+    assert client.get(sources_url, headers=auth_headers()).json()[0]["page_count"] == 2
+
+    # Legacy extraction records can lack page evidence. A newer record with the
+    # same timestamp wins by insertion order and cannot borrow an older count.
+    legacy = replace(extraction, id=new_id())
+    store.save_extraction(legacy, (replace(passage, id=new_id(), extraction_version_id=legacy.id),))
+    assert client.get(sources_url, headers=auth_headers()).json()[0]["page_count"] is None
 
 
 def test_add_reports_earlier_history_and_explicit_replace_reuses_that_import(app_client) -> None:
