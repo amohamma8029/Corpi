@@ -312,6 +312,9 @@ it("offers the imported sample as an existing PDF and keeps it in Library after 
 
   fireEvent.click(screen.getByRole("button", { name: "Library" }));
   expect(screen.getByRole("button", { name: sample })).toBeTruthy();
+  const actions = screen.getByRole("button", { name: `File actions for ${sample}` });
+  fireEvent.click(actions);
+  expect(document.getElementById(actions.getAttribute("aria-controls")!)?.textContent).toContain("Sample import");
   switchNotebook(/Orchard notes/);
   fireEvent.click(screen.getByRole("button", { name: "Library" }));
   expect(screen.queryByRole("button", { name: sample })).toBeNull();
