@@ -91,7 +91,7 @@ export function PreviewLibrary({ notebookId, sources, selected, onSelect, search
           const pdf = localPdf(sourceId, importId);
           if (pdf) onOpen(pdf, page, opener);
         }}
-        details={details ? <div className="source-details"><p>{details.detail}</p>
+        details={details ? <div id="source-details" className="source-details"><p>{details.detail}</p>
           {details.status === "unavailable" ? <small>{details.issue}</small> : null}
         </div> : null}
       /> : <p className="workspace-caption">{query ? "No sample file names match this search." : "No sample PDFs yet."}</p>}
