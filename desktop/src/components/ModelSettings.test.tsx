@@ -24,10 +24,28 @@ afterEach(() => { cleanup(); vi.useRealTimers(); });
 
 it("shows missing-model setup but never downloads implicitly", async () => {
   render(<ModelSettings connection={connection} notebookId="one" />);
-  expect(await screen.findByRole("button", { name: "Download Fast English search" })).toBeTruthy();
+  const download = await screen.findByRole("button", { name: "Download Fast English search" });
+  const select = screen.getByRole<HTMLSelectElement>("combobox", { name: "Local model" });
+  expect(select.closest(".notebook-search__model-row")).toBe(download.closest(".notebook-search__model-row"));
+  expect(select.selectedOptions[0].label).toBe("MiniLM-L6-v2 · English · 24.0 MB");
+  expect(select.selectedOptions[0].textContent).toBe("Fast English search");
   expect(setupModel).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole("button", { name: "Download Fast English search" }));
+  fireEvent.click(download);
   await waitFor(() => expect(setupModel).toHaveBeenCalledWith(connection, model));
+});
+
+it("keeps another model's independent download available without switching the notebook", async () => {
+  const alternative = { ...model, profile_id: "multilingual-e5", language_scope: "Multilingual" };
+  vi.mocked(listModels).mockResolvedValue([model, alternative]);
+  render(<ModelSettings connection={connection} notebookId="one" />);
+  const disclosure = await screen.findByText("Other model downloads");
+  expect(disclosure.closest("details")).toHaveProperty("open", false);
+
+  fireEvent.click(disclosure);
+  expect(disclosure.closest("details")).toHaveProperty("open", true);
+  fireEvent.click(screen.getByRole("button", { name: "Download Multilingual search" }));
+  await waitFor(() => expect(setupModel).toHaveBeenCalledWith(connection, alternative));
+  expect(screen.getByRole("combobox", { name: "Local model" })).toHaveProperty("value", model.profile_id);
 });
 
 it("shows progress and sends cancellation for the exact installation generation", async () => {

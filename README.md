@@ -88,7 +88,8 @@ Unfinished imports reappear when their notebook is reopened. Open the **Needs at
 beside the notebook title. Use **Re-import** to select an interrupted upload again or **Retry**
 when the complete file was saved. **Cancel import** discards the unfinished attempt. The PDF reader
 keeps keyboard focus inside while open and returns it to the opening control on close; Escape also closes
-it. A failed open shows a wrapping error message while retaining the original file.
+it. To jump to a page, enter its number and press Enter or choose **Go**.
+A failed open shows an error message while retaining the original file.
 
 The core enforces a configurable **25,000,000-byte** starting upload limit, a **120-second** total
 transfer deadline, and a **30-second** no-bytes deadline. Only one incoming PDF transfer runs per
@@ -117,8 +118,9 @@ checks. **Saved files** keeps the original accessible throughout processing.
 
 ### Local search setup
 
-In **Library**, open **Search options** in the search bar and choose **Download English, French and Arabic
-search**. New notebooks use the pinned Bekko A8M quint8 AVX2 model (about 140.6 MB).
+In **Library**, open **Search options** in the search bar and choose **Download** beside
+**Local model**. New notebooks use the pinned Bekko A8M quint8 AVX2 model (about 140.6 MB).
+To download a different model without changing the notebook, open **Other model downloads**.
 Existing notebooks keep their saved model choices. Fast English search, all-MiniLM-L6-v2
 (about 23.7 MB), and multilingual E5 small (about 135.4 MB) remain available.
 
@@ -585,8 +587,8 @@ Run `pnpm --dir desktop dev --host 127.0.0.1 --port 1421`, then open
 and PDF reader with fictional notebooks. To try importing without leaving a draft,
 choose **Import sample PDF** from the paperclip. It adds a fictional PDF to Library.
 Open Notes beside Chat to save a response or return to its original conversation.
-The preview does not start the core or use a provider. Refreshing resets conversations,
-drafts, notes, and imported samples. The preview is not included in the desktop build.
+The preview does not start the core or use a provider. Refreshing resets notebooks,
+conversations, drafts, notes, and imported samples. The preview is not included in the desktop build.
 
 ### Verify local changes
 

@@ -81,11 +81,14 @@ it("lets users browse the same mounted files and rechecks before returning to pa
   expect(screen.getByRole("button", { name: "Add PDF" })).toBeTruthy();
   const options = screen.getByRole("button", { name: "Search options" });
   fireEvent.click(options);
+  expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Search options" }));
+  expect(screen.getByText(/Words matches any of the words you enter/)).toBeTruthy();
   const setup = screen.getByRole("button", { name: "Download model" });
   setup.focus();
   fireEvent.keyDown(setup, { key: "Escape" });
   expect(document.activeElement).toBe(options);
   expect(screen.queryByRole("button", { name: "Download model" })).toBeNull();
+  expect(options.getAttribute("aria-expanded")).toBe("false");
 
   submit();
   await screen.findByRole("button", { name: "Open original.pdf, page 2" });

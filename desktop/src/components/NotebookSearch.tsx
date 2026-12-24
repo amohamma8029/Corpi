@@ -3,9 +3,9 @@ import {
   getNotebookSearchState, searchNotebook, type CoreConnection, type NotebookSearchResponse,
   type NotebookSearchResult,
 } from "../api/client";
-import { Button, Icon, PageTab } from "../workspace/ui";
+import { Button, PageTab } from "../workspace/ui";
+import { LibrarySearchToolbar } from "./LibrarySearchToolbar";
 import { modelName } from "./modelNames";
-import "./NotebookSearch.css";
 
 type SearchMode = NotebookSearchResponse["mode"];
 const SEARCH_PAUSE_MS = 350;
@@ -56,8 +56,6 @@ export function NotebookSearch({
   const timer = useRef<number | null>(null);
   const composing = useRef(false);
   const input = useRef<HTMLInputElement>(null);
-  const optionsButton = useRef<HTMLButtonElement>(null);
-  const optionsHeading = useRef<HTMLHeadingElement>(null);
   const results = useRef<HTMLOListElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const restoreScroll = useRef<number | null>(null);
@@ -189,10 +187,6 @@ export function NotebookSearch({
     }
   }, [active, showPassages, response]);
 
-  useLayoutEffect(() => {
-    if (optionsOpen) optionsHeading.current?.focus({ preventScroll: true });
-  }, [optionsOpen]);
-
   function resetResult() {
     stopSearch();
     removeResults();
@@ -272,11 +266,6 @@ export function NotebookSearch({
     scheduleSearch(query, value);
   }
 
-  function closeOptions() {
-    setOptionsOpen(false);
-    optionsButton.current?.focus({ preventScroll: true });
-  }
-
   function browseFiles(browse: boolean) {
     if (browse && response && scroller.current) {
       restoreScroll.current = scroller.current.scrollTop;
@@ -303,68 +292,20 @@ export function NotebookSearch({
 
   if (!notebookId) return null;
   return <section className="notebook-search" aria-label="Notebook search" hidden={!active} data-mode={mode}>
-    <div className="notebook-search__toolbar">
-      <form className="notebook-search__bar" onSubmit={(event) => {
-        event.preventDefault();
-        if (hasQuery) browseFiles(false);
+    <LibrarySearchToolbar inputRef={input} query={query} onQueryChange={changeQuery}
+      addPdf={tools} busy={busy} optionsOpen={optionsOpen} onOptionsChange={setOptionsOpen}
+      matchingModeActive={mode === "words"} onSubmit={() => {
+        browseFiles(false);
         void runSearch(query, mode);
+      }} onCompositionStart={() => {
+        composing.current = true;
+        if (timer.current !== null) window.clearTimeout(timer.current);
+        timer.current = null;
+      }} onCompositionEnd={(event) => {
+        composing.current = false;
+        scheduleSearch(event.currentTarget.value, mode);
       }}>
-        <Icon name="search" />
-        <label htmlFor="notebook-search-query" className="visually-hidden">Find passages in PDFs</label>
-        <input ref={input} id="notebook-search-query" type="search" placeholder="Find passages in PDFs"
-          dir="auto" autoComplete="off" maxLength={8192} value={query}
-          onChange={(event) => changeQuery(event.currentTarget.value)}
-          onCompositionStart={() => {
-            composing.current = true;
-            if (timer.current !== null) window.clearTimeout(timer.current);
-            timer.current = null;
-          }}
-          onCompositionEnd={(event) => {
-            composing.current = false;
-            scheduleSearch(event.currentTarget.value, mode);
-          }} />
-        {query ? <Button size="icon" variant="quiet" className="notebook-search__tool"
-          aria-label="Clear search" title="Clear search" onClick={() => {
-            changeQuery("");
-            input.current?.focus({ preventScroll: true });
-          }}><Icon name="close" /></Button> : null}
-        <Button ref={optionsButton} size="icon" variant="quiet" id="search-settings-toggle"
-          className="notebook-search__tool notebook-search__options-toggle" aria-label="Search options"
-          aria-expanded={optionsOpen} aria-controls="notebook-search-options" title="Search options"
-          onClick={() => optionsOpen ? closeOptions() : setOptionsOpen(true)} onKeyDown={(event) => {
-            if (optionsOpen && event.key === "Escape") {
-              event.preventDefault();
-              closeOptions();
-            }
-          }}>
-          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5">
-            <path d="M2 6h3m4 0h9M2 14h9m4 0h3" /><circle cx="7" cy="6" r="2" /><circle cx="13" cy="14" r="2" />
-          </svg>
-          {mode === "words" ? <span>Words only</span> : null}
-        </Button>
-        <Button size="icon" variant="primary" className="notebook-search__tool notebook-search__submit"
-          type="submit" aria-label="Search" title="Search (Enter)" disabled={busy || !hasQuery}>
-          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round">
-            <path d="M16 4v8H4m5-5-5 5 5 5" />
-          </svg>
-        </Button>
-      </form>
-      {tools}
-    </div>
-    <section id="notebook-search-options" className="notebook-search__options"
-      aria-labelledby="notebook-search-options-title" hidden={!optionsOpen} onKeyDown={(event) => {
-        if (event.key === "Escape" && !event.defaultPrevented) {
-          event.preventDefault();
-          event.stopPropagation();
-          closeOptions();
-        }
-      }}>
-      {optionsOpen ? <>
-        <div className="notebook-search__options-header">
-          <h2 ref={optionsHeading} id="notebook-search-options-title" tabIndex={-1}>Search options</h2>
-          <Button size="icon" variant="quiet" className="notebook-search__tool" aria-label="Close search options"
-            onClick={closeOptions}><Icon name="close" /></Button>
-        </div>
+      <div className="notebook-search__match-options">
         <fieldset className="notebook-search__modes" aria-describedby="notebook-search-mode-help">
           <legend className="visually-hidden">Search mode</legend>
           {searchModes.map(({ value, label }) => <label key={value}>
@@ -374,9 +315,9 @@ export function NotebookSearch({
           </label>)}
         </fieldset>
         <p id="notebook-search-mode-help">Meaning finds related passages. Words matches any of the words you enter.</p>
-        {settings}
-      </> : null}
-    </section>
+      </div>
+      {settings}
+    </LibrarySearchToolbar>
     {hasQuery ? <div className="notebook-search__view">
       <Button size="compact" variant="quiet" aria-controls={showPassages ? "notebook-search-files" : "notebook-search-passages"}
         onClick={switchLibraryView}>{showPassages ? "Browse files" : "Show passages"}</Button>

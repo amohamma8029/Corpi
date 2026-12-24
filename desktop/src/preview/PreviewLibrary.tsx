@@ -1,4 +1,5 @@
-import { useCallback, type RefObject } from "react";
+import { useCallback, useRef, useState, type RefObject } from "react";
+import { LibrarySearchToolbar } from "../components/LibrarySearchToolbar";
 import { Library, type FileOrder, type Reading } from "../workspace/Library";
 import { Button, Icon, PageTab } from "../workspace/ui";
 import { samplePassages, type PreviewPdf, type PreviewSource } from "./fixtures";
@@ -25,26 +26,34 @@ export function PreviewLibrary({ notebookId, sources, selected, onSelect, search
   onAdd: () => void;
   canAdd: boolean;
 }) {
+  const [optionsOpen, setOptionsOpen] = useState(false);
+  const passageHeading = useRef<HTMLHeadingElement>(null);
   const query = search.query.trim();
-  const words = query.toLocaleLowerCase().match(/[\p{L}\p{N}\p{M}]+/gu) ?? [];
+  const wordPattern = /[\p{L}\p{N}\p{M}]+/gu;
+  const words = query.toLocaleLowerCase().match(wordPattern) ?? [];
+  const phrase = words.join(" ");
   const matches = (text: string) => {
     if (!words.length) return false;
     const folded = text.toLocaleLowerCase();
-    return search.exact ? folded.includes(query.toLocaleLowerCase()) : words.every((word) => folded.includes(word));
+    if (!search.exact) return words.every((word) => folded.includes(word));
+    const textWords = folded.match(wordPattern)?.join(" ") ?? "";
+    return ` ${textWords} `.includes(` ${phrase} `);
   };
   const ready = sources.filter((source) => source.status === "ready");
   const passages = samplePassages.filter(({ sourceId, text }) => ready.some((source) => source.id === sourceId) && matches(text));
-  const files = sources.map((source, index) => {
+  const available = sources.filter((source) => source.status !== "unavailable");
+  const files = available.map((source, index) => {
     const date = new Date(Date.UTC(2026, 2, 1 + index)).toISOString();
     return {
       id: source.id, notebook_id: notebookId, display_name: source.title, created_at: date, updated_at: date,
       current_import_id: source.status === "ready" ? source.pdf.id : null,
       pending_import_id: source.status === "preparing" ? source.id : null,
       page_count: source.status === "ready" ? 2 : null,
+      description: source.detail.replace(/^2 pages · /, ""),
     };
   });
   const filteredFiles = query ? files.filter((file) => matches(file.display_name)) : files;
-  const details = sources.find((source) => source.id === selected);
+  const details = available.find((source) => source.id === selected);
   const localPdf = useCallback((sourceId: string, importId: string) => {
     const source = sources.find((item) => item.id === sourceId);
     return source?.status === "ready" && source.pdf.id === importId ? source.pdf : undefined;
@@ -56,21 +65,31 @@ export function PreviewLibrary({ notebookId, sources, selected, onSelect, search
   }, [localPdf]);
 
   return <section className="workspace-page native-sources preview-library" aria-label="Library">
-    <header className="workspace-view-header"><h1>Library</h1>
-      <Button variant="primary" onClick={onAdd} disabled={!canAdd}><Icon name="plus" /> Add sample PDF</Button>
-    </header>
-    <div className="workspace-page__body library-body">
-      <div className="preview-library__search">
-        <label className="notebook-search__field">
-          <Icon name="search" />
-          <input ref={searchField} type="search" dir="auto" value={search.query} aria-label="Search files and passages"
-            placeholder="Search files and passages" onChange={(event) => onSearch({ ...search, query: event.currentTarget.value })} />
-        </label>
-        <label><input type="checkbox" checked={search.exact}
-          onChange={(event) => onSearch({ ...search, exact: event.currentTarget.checked })} /> Exact wording</label>
+    <header className="workspace-view-header"><h1>Library</h1></header>
+    <LibrarySearchToolbar inputRef={searchField} inputLabel="Search files and passages"
+      query={search.query} onQueryChange={query => onSearch({ ...search, query })}
+      onSubmit={() => passageHeading.current?.focus({ preventScroll: true })}
+      optionsOpen={optionsOpen} onOptionsChange={setOptionsOpen} matchingModeActive={search.exact}
+      addPdf={<Button variant="primary" id="add-pdf" aria-label="Add sample PDF" onClick={onAdd} disabled={!canAdd}>
+        <Icon name="plus" /> Add PDF
+      </Button>}>
+      <div className="notebook-search__match-options">
+        <label><input type="checkbox" checked={search.exact} aria-describedby="preview-search-mode-help"
+          onChange={event => onSearch({ ...search, exact: event.currentTarget.checked })} /> Exact words only</label>
+        <p id="preview-search-mode-help">Match words together, in order. Ignore case and punctuation.</p>
       </div>
+      <div className="notebook-search__model-row preview-library__model">
+        <label htmlFor="search-model">Local model</label>
+        <select id="search-model" disabled>
+          <option>Bekko A8M (quint8 AVX2) · English, French and Arabic · 140.6 MB</option>
+        </select>
+        <Button size="compact" variant="primary" disabled>Download</Button>
+        <p>Model downloads are available in the desktop app.</p>
+      </div>
+    </LibrarySearchToolbar>
+    <div className="workspace-page__body library-body">
       {query ? <section className="preview-library__passages" aria-label="Sample passages">
-        <h2>Sample passages ({passages.length})</h2>
+        <h2 ref={passageHeading} tabIndex={-1}>Sample passages ({passages.length})</h2>
         {passages.length ? <ol className="ruled-list">
           {passages.map(({ sourceId, citation, text }) => <li key={citation.id}>
             <strong><bdi>{citation.title}</bdi></strong>
@@ -91,9 +110,7 @@ export function PreviewLibrary({ notebookId, sources, selected, onSelect, search
           const pdf = localPdf(sourceId, importId);
           if (pdf) onOpen(pdf, page, opener);
         }}
-        details={details ? <div id="source-details" className="source-details"><p>{details.detail}</p>
-          {details.status === "unavailable" ? <small>{details.issue}</small> : null}
-        </div> : null}
+        details={details ? <div id="source-details" className="source-details"><p>{details.detail}</p></div> : null}
       /> : <p className="workspace-caption">{query ? "No sample file names match this search." : "No sample PDFs yet."}</p>}
     </div>
   </section>;
