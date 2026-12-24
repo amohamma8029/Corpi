@@ -68,6 +68,28 @@ it("opens the available provider and returns focus to its directory entry", asyn
   expect(saveProviderSettings).not.toHaveBeenCalled();
 });
 
+it("filters the supported provider locally and preserves the search on return from setup", async () => {
+  render(<ProviderSettings connection={connection} />);
+  await screen.findByRole("button", { name: "Google Gemini" });
+  const search = screen.getByRole("searchbox", { name: "Search providers" });
+
+  fireEvent.change(search, { target: { value: "Ollama" } });
+  expect(screen.getByRole("status").textContent).toBe("No matching providers.");
+  expect(screen.queryByRole("button", { name: "Google Gemini" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+  expect(search).toHaveProperty("value", "");
+  expect(document.activeElement).toBe(search);
+
+  fireEvent.change(search, { target: { value: "gemini GOOGLE" } });
+  await openProvider();
+  fireEvent.click(screen.getByRole("button", { name: "Back to providers" }));
+  expect(screen.getByRole("searchbox", { name: "Search providers" })).toHaveProperty("value", "gemini GOOGLE");
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Google Gemini" }));
+  expect(getProviderSettings).toHaveBeenCalledTimes(1);
+  expect(listProviderModels).not.toHaveBeenCalled();
+  expect(testProvider).not.toHaveBeenCalled();
+});
+
 it("shows the real storage inventory and keeps provider edits in place across settings sections", async () => {
   const page = render(<SettingsPage connection={connection} storage={null} />);
   await openProvider();
@@ -93,6 +115,7 @@ it("shows the real storage inventory and keeps provider edits in place across se
   expect(screen.getByText("Physical PDF files").nextElementSibling?.textContent).toBe("3");
   expect(screen.getByText("Waiting for removal").nextElementSibling?.textContent).toBe("40 KB");
   expect(screen.getByText("Retained staging").nextElementSibling?.textContent).toBe("600 KB");
+  expect(screen.getByRole("heading", { name: "Backup and restore" })).toBeTruthy();
   expect(screen.queryByRole("button", { name: /back up|restore/i })).toBeNull();
 
   fireEvent.click(screen.getByRole("button", { name: "Providers" }));
