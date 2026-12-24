@@ -1,0 +1,238 @@
+.pdf-inline,
+.pdf-reader {
+  color: var(--color-ink);
+}
+
+.pdf-reader {
+  position: fixed;
+  inset: 1rem;
+  width: min(calc(100% - 2rem), 1000px);
+  height: calc(100% - 2rem);
+  max-width: none;
+  max-height: none;
+  margin: auto;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--color-line);
+  border-radius: 6px;
+  background: var(--color-sheet);
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.pdf-reader[open] { display: grid; }
+.pdf-reader::backdrop { background: rgb(26 38 31 / 60%); }
+
+.pdf-inline {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  border: 1px solid #d2e0d9;
+  border-radius: 6px;
+  background: #f3f7f5;
+}
+
+:is(.pdf-inline, .pdf-reader) :focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+.pdf-chrome__title {
+  display: flex;
+  align-items: center;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+.pdf-chrome__title h2 {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pdf-reader .pdf-chrome__title h2 {
+  font-size: clamp(19px, 3.3vw, 26px);
+  letter-spacing: -0.025em;
+  line-height: 1.15;
+}
+
+.pdf-inline .pdf-chrome__title {
+  justify-content: space-between;
+  padding: 4px 10px;
+}
+
+.pdf-inline .pdf-chrome__title h2 {
+  display: block;
+  height: auto;
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.pdf-chrome__header {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px 0;
+}
+
+.pdf-chrome__version {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid var(--color-line);
+  border-radius: 3px;
+  color: var(--color-muted);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.pdf-reader .pdf-viewer__controls,
+.pdf-chrome__footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+}
+
+.pdf-reader .pdf-viewer__controls {
+  padding-block: 7px;
+  border-block: 1px solid var(--color-line);
+}
+
+.pdf-chrome__footer { padding: 4px 10px; }
+
+.pdf-chrome__actions,
+.pdf-chrome__group,
+.pdf-chrome__group label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.pdf-chrome__actions { gap: 12px; }
+
+.pdf-chrome__group {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.pdf-chrome__group label,
+.pdf-chrome__zoom { color: var(--color-muted); }
+
+.pdf-chrome__group input {
+  width: 4.3em;
+  min-height: 30px;
+  padding: 3px 4px;
+  border-radius: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.pdf-chrome__zoom {
+  min-width: 39px;
+  text-align: center;
+}
+
+:is(.pdf-inline, .pdf-reader) button[data-ui] { border-radius: 4px; }
+
+.pdf-inline button[data-ui] {
+  color: var(--color-ready);
+}
+
+.pdf-inline button[data-ui]:hover:not(:disabled, [aria-disabled="true"]) {
+  background: #e1ece6;
+}
+
+.pdf-inline button[data-ui]:is(:disabled, [aria-disabled="true"]) {
+  background: transparent;
+  cursor: default;
+  opacity: 0.5;
+}
+
+.pdf-inline .pdf-inline__open {
+  padding-inline: 4px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.pdf-chrome__content {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+}
+
+.pdf-inline .pdf-chrome__content {
+  position: relative;
+  padding-inline: 10px;
+}
+
+.pdf-reader .pdf-chrome__content {
+  margin: 10px 14px 14px;
+  border: 1px solid var(--color-line);
+  background: #e8ede9;
+}
+
+:is(.pdf-inline, .pdf-reader) .pdf-viewer__message {
+  max-width: 65ch;
+  margin: 0;
+  padding: 10px 14px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.pdf-inline .pdf-viewer__message {
+  /* A render error must not resize the fitted viewport and trigger a retry loop. */
+  position: absolute;
+  inset: 0 10px;
+  z-index: 1;
+  padding-inline: 0;
+  overflow: auto;
+  background: #f3f7f5;
+}
+
+.pdf-viewer__message h3,
+.pdf-viewer__message p { margin-block: 0 0.45rem; }
+
+:is(.pdf-inline, .pdf-reader) .pdf-viewer__page {
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 0;
+  background: transparent;
+}
+
+.pdf-reader .pdf-viewer__page {
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 14px;
+}
+
+.pdf-inline .pdf-viewer__page:not([hidden]) {
+  display: grid;
+  place-items: center;
+  /* Keep the fitted page from contributing to the box it is measured against. */
+  flex-basis: 0;
+  overflow: hidden;
+  padding: 0;
+}
+
+:is(.pdf-inline, .pdf-reader) .pdf-chrome__surface {
+  position: relative;
+  margin: 0 auto;
+  background: #fff;
+  box-shadow: 0 2px 5px rgb(32 54 42 / 12%);
+}
+
+.pdf-chrome__surface canvas {
+  max-width: none;
+  background: #fff;
+}
+
+.pdf-inline .pdf-chrome__surface {
+  box-shadow: 0 0 0 1px #dce5e0, 0 1px 3px #243e3214;
+}
