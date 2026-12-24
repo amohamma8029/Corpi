@@ -50,6 +50,9 @@ const PdfViewer = lazy(() =>
 type CoreStatus = "connecting" | "ok" | "error";
 type ImportIntent = "add" | "replace";
 type SavedFiles = { items: PdfImport[] | null; error: string | null };
+type LibrarySource = NotebookSource & { pageCountRefresh?: "processing" | "once" | "checked" };
+
+const PROCESSING_REFRESH_MS = 2000;
 
 const STATUS_TEXT: Record<CoreStatus, string> = {
   connecting: "Connecting to core…",
@@ -69,7 +72,7 @@ export function App() {
   const [notebookLoadFailed, setNotebookLoadFailed] = useState(false);
   const [notebookTitle, setNotebookTitle] = useState("");
   const [creatingNotebook, setCreatingNotebook] = useState(false);
-  const [sources, setSources] = useState<NotebookSource[]>([]);
+  const [sources, setSources] = useState<LibrarySource[]>([]);
   const [selectedSourceId, setSelectedSourceId] = useState("");
   const [savedFiles, setSavedFiles] = useState<SavedFiles>({ items: null, error: null });
   const imports = savedFiles.items ?? [];
@@ -88,6 +91,8 @@ export function App() {
   const [searchInvalidation, setSearchInvalidation] = useState(0);
   const currentNotebook = useRef({ id: "" });
   const notebookRequest = useRef(0);
+  const notebookRefresh = useRef<number | null>(null);
+  const sourceRefreshInFlight = useRef(false);
   const notebookViews = useRef(new Map<string, WorkspaceView>());
   const notebookSources = useRef(new Map<string, string>());
   const searchSessions = useRef(new Map<string, NotebookSearchSession>());
@@ -289,28 +294,85 @@ export function App() {
         refreshExtractionFor(selectedSourceId, () => cancelled)]);
       } finally { loading = false; }
     }
-    const timer = window.setInterval(() => { void refresh(); }, 2000);
+    const timer = window.setInterval(() => { void refresh(); }, PROCESSING_REFRESH_MS);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
   }, [connection, selectedSourceId, processingActive, uploading]);
   const selectedSource = sources.find((source) => source.id === selectedSourceId) ?? null;
-  const publishedId = imports.find(item => item.is_current && item.state === "ready")?.id;
-  const missingCount = selectedSource?.page_count == null;
   useEffect(() => {
-    if (!connection || !publishedId || !missingCount) return;
+    if (!connection || !selectedNotebookId) return;
+    const visit = currentNotebook.current;
+    if (visit.id !== selectedNotebookId) return;
+    const rowsToRefresh = new Map(sources.filter(source =>
+      (source.id !== selectedSourceId && source.pending_import_id) ||
+      (source.page_count == null && (source.pageCountRefresh === "processing" || source.pageCountRefresh === "once")))
+      .map(source => [source.id, source]));
+    if (!rowsToRefresh.size) return;
     let cancelled = false;
-    // A newly published replacement may have a different length. Merge only
-    // its count so a delayed response cannot roll back source or import state.
-    void listNotebookSources(connection, selectedNotebookId).then(items => {
-      const updated = items.find(item => item.id === selectedSourceId && item.current_import_id === publishedId);
-      if (cancelled || updated?.page_count == null) return;
-      setSources(current => current.map(item => item.id === selectedSourceId && item.current_import_id === publishedId
-        ? { ...item, page_count: updated.page_count } : item));
-    }).catch(cause => { if (!cancelled) setError(messageFor(cause)); });
-    return () => { cancelled = true; };
-  }, [connection, selectedNotebookId, selectedSourceId, publishedId, missingCount]);
+    let timer: number | undefined;
+
+    const refresh = async () => {
+      const sameView = () => !cancelled && currentNotebook.current === visit && selectionSourceRef.current === selectedSourceId;
+      if (!sameView()) return;
+      if (!sourceRefreshInFlight.current && notebookRefresh.current === null) {
+        sourceRefreshInFlight.current = true;
+        const request = notebookRequest.current;
+        const isCurrent = () => sameView() && request === notebookRequest.current;
+        try {
+          // A first import occupies the current slot while processing. If its page
+          // count is still unknown, check whether processing actually stopped.
+          const stoppedProcessing = new Set<string>();
+          for (const source of rowsToRefresh.values()) {
+            if (source.id === selectedSourceId || source.pageCountRefresh !== "processing" || source.page_count != null) continue;
+            const files = await listPdfImports(connection, source.id).catch(() => null);
+            if (!isCurrent()) return;
+            if (files && !files.some(file => file.id === source.current_import_id && !file.trashed && file.state === "pending")) {
+              stoppedProcessing.add(source.id);
+            }
+          }
+          const items = await listNotebookSources(connection, visit.id);
+          if (!isCurrent()) return;
+          const byId = new Map(items.filter(item => item.notebook_id === visit.id).map(item => [item.id, item]));
+          setSources(current => {
+            let changed = false;
+            const next = current.map(source => {
+              // Keep newer rows and leave the selected import's pointers to its details read.
+              if (source !== rowsToRefresh.get(source.id)) return source;
+              const updated = byId.get(source.id);
+              if (!updated) return source;
+              const selected = source.id === selectedSourceId;
+              const sameImport = updated.current_import_id === source.current_import_id;
+              const currentId = selected ? source.current_import_id : updated.current_import_id;
+              const pendingId = selected ? source.pending_import_id : updated.pending_import_id;
+              const pageCount = selected && !sameImport ? source.page_count : updated.page_count;
+              const pageCountRefresh = (pageCount != null || currentId !== source.current_import_id || source.pageCountRefresh === "once"
+                || stoppedProcessing.has(source.id)) ? "checked" : source.pageCountRefresh;
+              if (currentId === source.current_import_id && pendingId === source.pending_import_id && source.page_count === pageCount
+                && source.pageCountRefresh === pageCountRefresh) return source;
+              changed = true;
+              return { ...source, current_import_id: currentId, pending_import_id: pendingId, page_count: pageCount, pageCountRefresh };
+            });
+            return changed ? next : current;
+          });
+        } catch {
+          // Keep the last good row snapshots and retry while there is pending work.
+        } finally {
+          sourceRefreshInFlight.current = false;
+          if (!cancelled) timer = window.setTimeout(refresh, PROCESSING_REFRESH_MS);
+        }
+      } else {
+        timer = window.setTimeout(refresh, PROCESSING_REFRESH_MS);
+      }
+    };
+
+    timer = window.setTimeout(refresh, PROCESSING_REFRESH_MS);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [connection, selectedNotebookId, selectedSourceId, sources]);
   const visibleAcquisitions = [
     ...savedAcquisitions.filter((item) => item.id !== acquisition?.id),
     ...(acquisition ? [acquisition] : []),
@@ -334,10 +396,11 @@ export function App() {
     ]);
   }
 
-  async function refreshNotebook(notebookId: string, preferredSourceId?: string, opening = false) {
+  async function refreshNotebook(notebookId: string, saved?: PdfAcquisition, opening = false) {
     const visit = currentNotebook.current;
     if (!connection || notebookId !== visit.id) return;
     const request = ++notebookRequest.current;
+    notebookRefresh.current = request;
     const isCurrent = () => currentNotebook.current === visit && request === notebookRequest.current;
     try {
       const [sourceItems, attempts, report] = await Promise.all([
@@ -347,10 +410,18 @@ export function App() {
       ]);
       if (!isCurrent()) return;
       const items = sourceItems.filter((item) => item.notebook_id === notebookId);
-      const remembered = preferredSourceId ?? (selectionSourceRef.current || notebookSources.current.get(notebookId) || "");
+      const remembered = saved?.source_id ?? (selectionSourceRef.current || notebookSources.current.get(notebookId) || "");
       const nextSelected = items.some((item) => item.id === remembered) ? remembered : "";
       const unchangedSource = nextSelected && selectionSourceRef.current === nextSelected;
-      setSources(items);
+      setSources(current => {
+        const byId = new Map(current.map(item => [item.id, item]));
+        return items.map(item => {
+          const prior = byId.get(item.id);
+          const pageCountRefresh = item.current_import_id && saved?.outcome_kind === "created" && item.current_import_id === saved.import_id
+            ? "processing" : prior && prior.current_import_id === item.current_import_id ? prior.pageCountRefresh : undefined;
+          return { ...item, pageCountRefresh };
+        });
+      });
       selectSource(nextSelected);
       if (report) setStorage(report);
       setSavedAcquisitions(attempts.filter((item) => item.notebook_id === notebookId && !cancelledAcquisitions.current.has(item.id)));
@@ -363,6 +434,7 @@ export function App() {
         setError(messageFor(cause));
       }
     } finally {
+      if (notebookRefresh.current === request) notebookRefresh.current = null;
       if (isCurrent()) setNotebookLoading(false);
     }
   }
@@ -389,12 +461,23 @@ export function App() {
   function applyImports(sourceId: string, items: PdfImport[]) {
     if (selectionSourceRef.current !== sourceId) return;
     setSavedFiles({ items, error: null });
-    setSources(current => current.map(source => source.id === sourceId ? {
-      ...source,
-      page_count: items.some(item => item.is_current && item.id === source.current_import_id) ? source.page_count : null,
-      current_import_id: items.find(item => item.is_current)?.id ?? null,
-      pending_import_id: items.find(item => item.is_pending)?.id ?? null,
-    } : source));
+    const currentImport = items.find(item => item.is_current);
+    const currentId = currentImport?.id ?? null;
+    const pendingId = items.find(item => item.is_pending)?.id ?? null;
+    setSources(current => {
+      const source = current.find(item => item.id === sourceId);
+      if (!source) return current;
+      const sameImport = source.current_import_id === currentId;
+      const pageCount = sameImport ? source.page_count : null;
+      let pageCountRefresh = sameImport ? source.pageCountRefresh : undefined;
+      if (currentImport && pageCount == null) {
+        if (currentImport.state === "pending") pageCountRefresh = "processing";
+        else if (pageCountRefresh === "processing" || (!pageCountRefresh && currentImport.state === "ready")) pageCountRefresh = "once";
+      }
+      if (sameImport && source.pending_import_id === pendingId && source.pageCountRefresh === pageCountRefresh) return current;
+      return current.map(item => item === source ? { ...source, page_count: pageCount, current_import_id: currentId,
+        pending_import_id: pendingId, pageCountRefresh } : item);
+    });
   }
 
   async function refreshImportsFor(sourceId: string, cancelled = () => false) {
@@ -505,7 +588,7 @@ export function App() {
       acquisitionIdRef.current = action.id;
       const saved = await uploadPdf(connection, action.id, file, controller.signal);
       if (currentNotebook.current === visit && uploadOperation.current === operation) rememberAcquisition(saved);
-      await refreshNotebook(visit.id, currentNotebook.current === visit ? saved.source_id ?? undefined : undefined);
+      await refreshNotebook(visit.id, currentNotebook.current === visit ? saved : undefined);
     } catch (cause) {
       if (currentNotebook.current !== visit || uploadOperation.current !== operation) return;
       if (!controller.signal.aborted) setError(messageFor(cause));
@@ -516,7 +599,7 @@ export function App() {
             if (currentNotebook.current !== visit || (uploadOperation.current && uploadOperation.current !== operation)) return;
             rememberAcquisition(latest);
             if (latest.state === "completed") {
-              await refreshNotebook(visit.id, latest.source_id ?? undefined);
+              await refreshNotebook(visit.id, latest);
             }
           })
           .catch(() => undefined);
@@ -542,7 +625,7 @@ export function App() {
     try {
       const saved = await retryPdfAcquisition(connection, item.id);
       if (currentNotebook.current === visit) rememberAcquisition(saved);
-      await refreshNotebook(visit.id, currentNotebook.current === visit ? saved.source_id ?? undefined : undefined);
+      await refreshNotebook(visit.id, currentNotebook.current === visit ? saved : undefined);
     } catch (cause) {
       if (currentNotebook.current === visit) setError(messageFor(cause));
       const latest = await getPdfAcquisition(connection, item.id).catch(() => item);
