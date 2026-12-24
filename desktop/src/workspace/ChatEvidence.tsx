@@ -1,11 +1,8 @@
 import { useState } from "react";
-import type { AttachmentPicker, AttachmentSource } from "./Composer";
-import { Button, Icon, PageTab } from "./ui";
+import { PageTab } from "./ui";
 
 export interface Citation {
   id: string;
-  // The notebook source for the draft; the citation ID still identifies the reader destination.
-  sourceId?: string;
   title: string;
   page?: number;
   excerpt?: string;
@@ -20,19 +17,14 @@ export interface Message {
 
 export type OpenCitation = (citation: Citation, opener: HTMLButtonElement) => void;
 
-export type CitationAttachments = Pick<AttachmentPicker, "sources" | "selected"> & {
-  onAttach: (source: AttachmentSource) => void;
-};
-
 function citationLabel(citation: Citation) {
   return citation.page === undefined ? `Citation unavailable: ${citation.title}`
     : `Open citation: ${citation.title}, page ${citation.page}`;
 }
 
-export function MessageContent({ message, onCitation, draftSources }: {
+export function MessageContent({ message, onCitation }: {
   message: Message;
   onCitation: OpenCitation;
-  draftSources: CitationAttachments;
 }) {
   const citations = [...new Map(message.paragraphs.flatMap(
     (paragraph) => (paragraph.citations ?? []).map((citation) => [citation.id, citation] as const),
@@ -54,19 +46,16 @@ export function MessageContent({ message, onCitation, draftSources }: {
         </span> : null}
       </p>;
     })}
-    {citations.length ? <CitationSources citations={citations} onCitation={onCitation} draftSources={draftSources} /> : null}
+    {citations.length ? <CitationSources citations={citations} onCitation={onCitation} /> : null}
   </div>;
 }
 
-function CitationSources({ citations, onCitation, draftSources }: {
+function CitationSources({ citations, onCitation }: {
   citations: readonly Citation[];
   onCitation: OpenCitation;
-  draftSources: CitationAttachments;
 }) {
   const [selected, setSelected] = useState(citations[0].id);
   const citation = citations.find((item) => item.id === selected) ?? citations[0];
-  const source = draftSources.sources.find((item) => item.id === citation.sourceId);
-  const attached = source?.status === "ready" && draftSources.selected.some((item) => item.id === source.id);
   return <details className="chat-sources">
     <summary>Sources ({citations.length})</summary>
     <div className="chat-sources__choices" role="group" aria-label="Cited sources">
@@ -77,18 +66,9 @@ function CitationSources({ citations, onCitation, draftSources }: {
     </div>
     <div className="chat-sources__passage">
       {citation.excerpt ? <blockquote dir="auto">{citation.excerpt}</blockquote> : null}
-      <div className="chat-sources__actions">
-        <PageTab page={citation.page} cited reference={citation.title}
-          aria-label={citation.page === undefined ? citationLabel(citation) : `Open cited PDF: ${citation.title}, page ${citation.page}`}
-          onClick={(event) => onCitation(citation, event.currentTarget)} />
-        {source?.status === "ready" ? <Button variant="quiet" size="compact" className="chat-sources__attach"
-          aria-label={attached ? `${source.title} attached to draft` : `Attach ${source.title} to draft`}
-          disabled={attached} onClick={() => draftSources.onAttach(source)}>
-          <Icon name={attached ? "check" : "paperclip"} /> {attached ? "Attached" : "Attach PDF"}
-        </Button> : <span className="chat-sources__attachment-state">
-          {source?.status === "preparing" ? "PDF preparing" : "PDF unavailable for attachment"}
-        </span>}
-      </div>
+      <PageTab page={citation.page} cited reference={citation.title}
+        aria-label={citation.page === undefined ? citationLabel(citation) : `Open cited PDF: ${citation.title}, page ${citation.page}`}
+        onClick={(event) => onCitation(citation, event.currentTarget)} />
     </div>
   </details>;
 }

@@ -1,5 +1,5 @@
 import { useId, useLayoutEffect, useRef, useState } from "react";
-import { MessageContent, type CitationAttachments, type Message, type OpenCitation } from "./ChatEvidence";
+import { MessageContent, type Message, type OpenCitation } from "./ChatEvidence";
 import { ChatBookAvatar, ChatIcon } from "./ChatIcons";
 import { ChatNotes, type Note } from "./ChatNotes";
 import { Composer, type AttachmentPicker } from "./Composer";
@@ -48,15 +48,6 @@ export function Conversation({ title, conversations, conversationId, onConversat
   const copyField = useRef<HTMLTextAreaElement>(null);
   const savedNotes = new Map(notes.map((note) => [note.id, note]));
   const [announcement, setAnnouncement] = useState("");
-  const draftSources: CitationAttachments = {
-    sources: attachments.sources,
-    selected: attachments.selected,
-    onAttach: (source) => {
-      attachments.onSelectionChange(source.id, true);
-      setAnnouncement(`${source.title} added to draft.`);
-      editor.current?.focus({ preventScroll: true });
-    },
-  };
 
   useLayoutEffect(() => {
     const area = scroller.current;
@@ -155,7 +146,7 @@ export function Conversation({ title, conversations, conversationId, onConversat
             aria-label={message.role === "question" ? "Your message" : "Corpi reply"}
             data-message-id={message.id} tabIndex={message.role === "answer" ? -1 : undefined}>
             {message.role === "answer" ? <div className="chat-message__author"><ChatBookAvatar /> Corpi</div> : null}
-            <MessageContent message={message} onCitation={onCitation} draftSources={draftSources} />
+            <MessageContent message={message} onCitation={onCitation} />
             {message.attachments?.length ? <ul className="chat-files" aria-label="Attached PDFs">
               {message.attachments.map((source) => <li key={source.id}><Icon name="note" /> <bdi>{source.title}</bdi></li>)}
             </ul> : null}
@@ -192,7 +183,7 @@ export function Conversation({ title, conversations, conversationId, onConversat
         waiting={status === "waiting"} onSend={() => { atEnd.current = true; onSend(); }} onStop={onStop} />
     </div>
     {notesOpen ? <ChatNotes id={notesId} notes={notes} selected={selectedNote} onSelect={setSelectedNote} onCitation={onCitation}
-      search={search} draftSources={draftSources}
+      search={search}
       onSavedChange={(note, saved) => { setAnnouncement(""); onNoteSavedChange(note, saved); }}
       onReturn={returnToAnswer} onClose={closeNotes} /> : null}
     {copyMessage ? <dialog ref={copyDialog} className="chat-copy" aria-label="Copy answer" onCancel={(event) => {
