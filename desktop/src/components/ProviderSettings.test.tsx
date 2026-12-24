@@ -10,6 +10,7 @@ import {
   type ProviderSettings as ProviderSettingsPayload,
 } from "../api/client";
 import { ProviderSettings } from "./ProviderSettings";
+import { SettingsPage } from "./SettingsPage";
 
 vi.mock("../api/client", () => ({
   getProviderSettings: vi.fn(),
@@ -50,6 +51,57 @@ afterEach(() => {
   cleanup();
 });
 
+async function openProvider() {
+  fireEvent.click(await screen.findByRole("button", { name: /Google Gemini/ }));
+}
+
+it("opens the available provider and returns focus to its directory entry", async () => {
+  render(<ProviderSettings connection={connection} />);
+  const entry = await screen.findByRole("button", { name: "Google Gemini", description: "Setup needed" });
+  expect(screen.queryByLabelText("API key")).toBeNull();
+
+  fireEvent.click(entry);
+  expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Google Gemini" }));
+  fireEvent.click(screen.getByRole("button", { name: "Back to providers" }));
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Google Gemini" }));
+  expect(testProvider).not.toHaveBeenCalled();
+  expect(saveProviderSettings).not.toHaveBeenCalled();
+});
+
+it("shows the real storage inventory and keeps provider edits in place across settings sections", async () => {
+  const page = render(<SettingsPage connection={connection} storage={null} />);
+  await openProvider();
+  const key = screen.getByLabelText("API key");
+  fireEvent.change(key, { target: { value: "draft-key-only" } });
+
+  const storage = screen.getByRole("button", { name: "Storage" });
+  fireEvent.click(storage);
+  expect(storage.getAttribute("aria-current")).toBe("page");
+  expect(screen.queryByRole("region", { name: "Generation provider settings" })).toBeNull();
+  expect(screen.getByText("Storage information is unavailable.")).toBeTruthy();
+
+  page.rerender(<SettingsPage connection={connection} storage={{
+    original_bytes: 2_500_000,
+    original_file_count: 3,
+    bytes_pending_removal: 40_000,
+    retained_staging_bytes: 600_000,
+    max_upload_bytes: 25_000_000,
+    rendered_page_pixel_limit: 20_000_000,
+  }} />);
+  expect(screen.getByRole("region", { name: "Original PDF storage" })).toBeTruthy();
+  expect(screen.getByText("Space used by originals").nextElementSibling?.textContent).toBe("2.5 MB");
+  expect(screen.getByText("Physical PDF files").nextElementSibling?.textContent).toBe("3");
+  expect(screen.getByText("Waiting for removal").nextElementSibling?.textContent).toBe("40 KB");
+  expect(screen.getByText("Retained staging").nextElementSibling?.textContent).toBe("600 KB");
+  expect(screen.queryByRole("button", { name: /back up|restore/i })).toBeNull();
+
+  fireEvent.click(screen.getByRole("button", { name: "Providers" }));
+  expect(screen.getByLabelText("API key")).toBe(key);
+  expect(key).toHaveProperty("value", "draft-key-only");
+  expect(saveProviderSettings).not.toHaveBeenCalled();
+  expect(testProvider).not.toHaveBeenCalled();
+});
+
 it("shows free-tier consent and never pre-fills a stored key", async () => {
   vi.mocked(getProviderSettings).mockResolvedValue({
     ...settings,
@@ -59,6 +111,7 @@ it("shows free-tier consent and never pre-fills a stored key", async () => {
 
   render(<ProviderSettings connection={connection} />);
 
+  await openProvider();
   expect(await screen.findByLabelText("Generation model")).toBeTruthy();
   expect(screen.queryByLabelText("API key")).toBeNull();
   expect(screen.getByText(/is stored in the operating-system keychain/)).toBeTruthy();
@@ -76,6 +129,7 @@ it("shows recommended request limits and resets edited values", async () => {
   });
 
   render(<ProviderSettings connection={connection} />);
+  await openProvider();
   const output = await screen.findByLabelText("Output limit (tokens)");
   const margin = screen.getByLabelText("Safety margin (tokens)");
   expect((output as HTMLInputElement).value).toBe("1024");
@@ -117,6 +171,7 @@ it("offers a discovered model and saves the selected model", async () => {
   });
 
   render(<ProviderSettings connection={connection} />);
+  await openProvider();
   const model = await screen.findByLabelText("Generation model");
   fireEvent.change(model, { target: { value: "gemini-9-experimental" } });
   fireEvent.click(screen.getByRole("button", { name: "Save provider settings" }));
@@ -136,6 +191,7 @@ it("saves the key and consent without rendering the key afterward", async () => 
   vi.mocked(saveProviderSettings).mockResolvedValue(saved);
 
   render(<ProviderSettings connection={connection} />);
+  await openProvider();
   const key = await screen.findByLabelText("API key");
   expect(screen.queryByLabelText("Generation model")).toBeNull();
   fireEvent.change(key, { target: { value: "secret-free-tier-key" } });
@@ -187,6 +243,7 @@ it("saves the current model before testing, then removes a configured key", asyn
   });
 
   render(<ProviderSettings connection={connection} />);
+  await openProvider();
   fireEvent.change(await screen.findByLabelText("Generation model"), {
     target: { value: "gemini-4-hydrogen" },
   });

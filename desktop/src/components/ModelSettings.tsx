@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
+import { Button } from "../workspace/ui";
 import { modelName } from "./modelNames";
+import "./settings.css";
 
 import {
   cancelModelSetup, cancelNotebookModel, chooseNotebookModel, getNotebookModel,
@@ -81,43 +83,78 @@ export function ModelSettings({ connection, notebookId }: { connection: CoreConn
   const cancelled = notebook?.cancelled_sources ?? 0;
   const blocked = failed > 0 || cancelled > 0;
   return (
-    <section aria-label="Local search models" className="model-settings" data-active-profile={notebook?.active_profile_id} data-pending-profile={notebook?.pending_profile_id ?? undefined}>
-      <h3>Local search</h3>
+    <section aria-label="Local search models" className="local-model-panel"
+      data-active-profile={notebook?.active_profile_id} data-pending-profile={notebook?.pending_profile_id ?? undefined}>
+      <h3>Local search model</h3>
       <p>Models prepare search on your device. Originals stay accessible during setup.</p>
-      <p>Large sources may take up to twenty minutes to prepare. Search in the same language as your documents.</p>
       {error ? <p role="alert">{error.message}</p> : null}
-      {notebook ? <>
-        <label htmlFor="search-model">Notebook model</label>
-        <select id="search-model" value={notebook.pending_profile_id ?? notebook.active_profile_id}
-          disabled={busy} onChange={(event) => {
-            const profile = event.currentTarget.value;
-            void action(() => chooseNotebookModel(connection, notebook, profile));
-          }}>
-          {models.map((model) => <option key={model.profile_id} value={model.profile_id}>{NAMES[model.profile_id] ?? model.model}</option>)}
-        </select>
-        <p>Active: {modelName(notebook.active_profile_id)} · {NAMES[notebook.active_profile_id] ?? notebook.active_profile_id}</p>
-        {notebook.pending_profile_id ? <div role={blocked ? "alert" : "status"}>
-          <p>Requested: {modelName(notebook.pending_profile_id)} · {NAMES[notebook.pending_profile_id] ?? notebook.pending_profile_id}</p>
-          <p>{blocked
-            ? `Model change could not finish: ${failed} failed, ${cancelled} cancelled out of ${notebook.ready_sources} ready sources. Your current model remains active. Cancel the model change to keep it.`
-            : `Rebuilding ${notebook.rebuilt_sources} of ${notebook.ready_sources} ready sources. Current search stays usable until the switch finishes.`}</p>
-          <button type="button" disabled={busy} onClick={() => void action(() => cancelNotebookModel(connection, notebook))}>Cancel model change</button>
-        </div> : null}
-      </> : <p role="status">Loading model settings…</p>}
-      <ul aria-label="Supported search models">
-        {models.map((model) => <li key={model.profile_id}>
-          <strong>{NAMES[model.profile_id] ?? model.model}</strong>
-          <p>{model.language_scope} · {bytes(model.download_bytes)} download</p>
-          <p role="status">{model.state === "downloading" ? `Downloading: ${bytes(model.received_bytes)} received` : model.state}</p>
-          {model.state === "downloading" ? <progress aria-label={`${NAMES[model.profile_id]} download`} /> : null}
-          {model.failure_code ? <p>Setup: {model.failure_code.replaceAll("_", " ")}. Retry is available after cleanup finishes.</p> : null}
-          {model.can_retry ? <button type="button" disabled={busy} onClick={() => void action(() => setupModel(connection, model))}>
-            {model.state === "missing" ? "Download" : "Retry setup"} {NAMES[model.profile_id] ?? model.profile_id}
-          </button> : null}
-          {model.can_cancel ? <button type="button" disabled={busy} onClick={() => void action(() => cancelModelSetup(connection, model))}>Cancel download</button> : null}
-        </li>)}
-      </ul>
-      <small>Changing the model rebuilds search data. Downloads start only when you choose Download.</small>
+      {notebook ? (
+        <>
+          <div className="settings-field local-model-panel__choice">
+            <label htmlFor="search-model">Notebook model</label>
+            <select id="search-model" value={notebook.pending_profile_id ?? notebook.active_profile_id}
+              disabled={busy} onChange={(event) => {
+                const profile = event.currentTarget.value;
+                void action(() => chooseNotebookModel(connection, notebook, profile));
+              }}>
+              {models.map((model) => <option key={model.profile_id} value={model.profile_id}>{NAMES[model.profile_id] ?? model.model}</option>)}
+            </select>
+          </div>
+          <p>Active: {modelName(notebook.active_profile_id)} · {NAMES[notebook.active_profile_id] ?? notebook.active_profile_id}</p>
+          {notebook.pending_profile_id ? (
+            <div className="local-model-panel__rebuild">
+              <div role={blocked ? "alert" : "status"}>
+                <p>Requested: {modelName(notebook.pending_profile_id)} · {NAMES[notebook.pending_profile_id] ?? notebook.pending_profile_id}</p>
+                <p>{blocked
+                  ? `Model change could not finish: ${failed} failed, ${cancelled} cancelled out of ${notebook.ready_sources} ready sources. Your current model remains active. Cancel the model change to keep it.`
+                  : `Rebuilding ${notebook.rebuilt_sources} of ${notebook.ready_sources} ready sources. Current search stays usable until the switch finishes.`}</p>
+              </div>
+              <Button size="compact" disabled={busy} onClick={() => void action(() => cancelNotebookModel(connection, notebook))}>
+                Cancel model change
+              </Button>
+            </div>
+          ) : null}
+        </>
+      ) : <p role="status">Loading model settings…</p>}
+      {models.length > 0 ? (
+        <ul aria-label="Supported search models" className="local-model-panel__models">
+          {models.map((model) => (
+            <li key={model.profile_id}>
+              <div className="local-model-panel__info">
+                <strong>{NAMES[model.profile_id] ?? model.model}</strong>
+                <small>{model.language_scope} · {bytes(model.download_bytes)} download</small>
+                <p role="status" className="local-model-panel__state">
+                  {model.state === "downloading" ? `Downloading: ${bytes(model.received_bytes)} received` : model.state}
+                </p>
+                {model.state === "downloading" ? (
+                  <progress aria-label={`${NAMES[model.profile_id] ?? model.model} download`} />
+                ) : null}
+                {model.failure_code ? (
+                  <p>Setup: {model.failure_code.replaceAll("_", " ")}. Retry is available after cleanup finishes.</p>
+                ) : null}
+              </div>
+              {model.can_retry || model.can_cancel ? (
+                <div className="settings-inline">
+                  {model.can_retry ? (
+                    <Button size="compact" disabled={busy} onClick={() => void action(() => setupModel(connection, model))}>
+                      {model.state === "missing" ? "Download" : "Retry setup"} {NAMES[model.profile_id] ?? model.profile_id}
+                    </Button>
+                  ) : null}
+                  {model.can_cancel ? (
+                    <Button size="compact" disabled={busy} onClick={() => void action(() => cancelModelSetup(connection, model))}>
+                      Cancel download
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      <small>
+        Changing the model rebuilds search data. Downloads start only when you choose Download.
+        Large sources may take up to twenty minutes to prepare. Search in the same language as your documents.
+      </small>
     </section>
   );
 }
