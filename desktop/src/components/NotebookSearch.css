@@ -94,7 +94,8 @@
 }
 
 .notebook-search__bar input::-webkit-search-cancel-button {
-  appearance: none;
+  /* WebKitGTK draws a masked icon even with appearance: none. */
+  display: none;
 }
 
 .notebook-search__tool {
