@@ -143,11 +143,6 @@
   border-radius: 0 0.25rem 0.25rem 0.25rem;
 }
 .chat-sources__passage blockquote { margin: 0 0 0.3rem; padding-inline-start: 0.55rem; border-inline-start: 2px solid var(--color-line-strong); overflow-wrap: anywhere; }
-.chat-sources__actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.25rem 0.55rem; }
-.chat-sources__actions .chat-sources__attach { gap: 0.3rem; font-size: inherit; color: var(--color-accent); }
-.chat-sources__attach svg { width: 1rem; height: 1rem; }
-.chat-sources__actions .chat-sources__attach:disabled { opacity: 1; color: var(--color-muted); }
-.chat-sources__attachment-state { color: var(--color-muted); }
 .chat-message__actions { display: flex; gap: 3px; margin-top: 8px; }
 .notebook-chat :is(.chat-message__actions, .chat-notes, .chat-composer__actions) [data-ui="button"] { border-radius: 0.25rem; }
 .chat-message__actions [data-ui="button"] { width: 36px; height: 36px; color: var(--color-accent); }

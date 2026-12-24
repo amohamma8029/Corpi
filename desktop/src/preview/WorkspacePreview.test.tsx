@@ -95,7 +95,7 @@ it("returns from the reader to the draft and stops a scripted reply without a la
   expect(fetch).not.toHaveBeenCalled();
 });
 
-it("attaches a saved note's cited PDF to the active draft and returns from its page to the exact answer", { timeout: 10_000 }, async () => {
+it("attaches through the composer while Notes is open and returns from the cited page to the exact answer", { timeout: 10_000 }, async () => {
   render(<WorkspacePreview />);
   const contents = (article: HTMLElement) => Array.from(article.querySelectorAll(".chat-claim"),
     (paragraph) => paragraph.textContent);
@@ -104,8 +104,9 @@ it("attaches a saved note's cited PDF to the active draft and returns from its p
   const citationTitle = "Tidepool field report.pdf";
   const switcher = screen.getByRole("combobox", { name: "Switch conversation" });
   fireEvent.change(switcher, { target: { value: "methods" } });
-  const draft = screen.getByRole("textbox", { name: "Message Corpi" });
+  const draft = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message Corpi" });
   fireEvent.change(draft, { target: { value: "Notes should stay beside this draft." } });
+  draft.setSelectionRange(8, 13);
   fireEvent.click(screen.getByRole("button", { name: "Notes" }));
   const pane = within(screen.getByRole("complementary", { name: "Notebook notes 3" }));
   const search = pane.getByRole("searchbox", { name: "Find a note" });
@@ -119,20 +120,37 @@ it("attaches a saved note's cited PDF to the active draft and returns from its p
   expect(screen.getByRole("textbox", { name: "Message Corpi" })).toBe(draft);
   const note = within(saved.closest("article")!);
   fireEvent.click(note.getByText("Sources (2)"));
-  fireEvent.click(note.getByRole("button", { name: `Attach ${citationTitle} to draft` }));
-  expect(document.activeElement).toBe(draft);
-  expect(note.getByRole("button", { name: `${citationTitle} attached to draft` })).toHaveProperty("disabled", true);
+  expect(note.queryByRole("button", { name: /attach/i })).toBeNull();
+  expect(screen.queryByRole("list", { name: "Attached PDFs" })).toBeNull();
+
+  const attach = screen.getByRole("button", { name: "Attach PDFs" });
+  fireEvent.click(attach);
+  const picker = within(screen.getByRole("dialog", { name: "Notebook PDFs" }));
+  const choice = picker.getByRole("checkbox", { name: citationTitle });
+  expect(document.activeElement).toBe(choice);
+  fireEvent.click(choice);
+  expect(choice).toHaveProperty("checked", true);
+  fireEvent.keyDown(choice, { key: "Escape" });
+  expect(document.activeElement).toBe(attach);
+  expect(screen.queryByRole("dialog", { name: "Notebook PDFs" })).toBeNull();
   expect(draft).toHaveProperty("value", "Notes should stay beside this draft.");
+  expect(draft.selectionStart).toBe(8);
+  expect(draft.selectionEnd).toBe(13);
   expect(screen.queryByText("Waiting for a reply…")).toBeNull();
   expect(within(screen.getByRole("list", { name: "Attached PDFs" })).getByText(citationTitle)).toBeTruthy();
 
   const citedPage = note.getByRole("button", { name: `Open cited PDF: ${citationTitle}, page 2` });
   expect(within(citedPage).getByText("p.2")).toBeTruthy();
   fireEvent.click(citedPage);
-  const reader = await screen.findByRole("dialog");
+  const reader = await screen.findByRole("dialog", { name: "PDF viewer" });
+  expect(within(reader).getByText(citationTitle)).toBeTruthy();
   await waitFor(() => expect(within(reader).getByRole("spinbutton", { name: "Page number" })).toHaveProperty("value", "2"));
   fireEvent.click(within(reader).getByRole("button", { name: "Close PDF" }));
   expect(document.activeElement).toBe(citedPage);
+  expect(pane.getByRole("heading", { name: "North pool cooling" })).toBe(saved);
+  expect(note.getByRole("button", { name: `Open cited PDF: ${citationTitle}, page 2` })).toBe(citedPage);
+  expect(draft).toHaveProperty("value", "Notes should stay beside this draft.");
+  expect(within(screen.getByRole("list", { name: "Attached PDFs" })).getByText(citationTitle)).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Show answer in Chat" }));
   expect(document.activeElement).toBe(screen.getAllByRole("article", { name: "Corpi reply" })[0]);
   expect(screen.queryByRole("complementary")).toBeNull();
@@ -143,60 +161,59 @@ it("attaches a saved note's cited PDF to the active draft and returns from its p
   expect(fetch).not.toHaveBeenCalled();
 });
 
-it("keeps questions labeled for assistive technology and attaches a cited PDF without sending", () => {
+it("keeps questions labeled for assistive technology and citation Sources separate from draft attachments", { timeout: 10_000 }, async () => {
   render(<WorkspacePreview />);
   const question = within(screen.getAllByRole("article", { name: "Your message" })[0]);
   expect(question.queryByText("You", { exact: true })).toBeNull();
   expect(question.getByText(/Summarize the north pool/)).toBeTruthy();
   const draft = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message Corpi" });
   fireEvent.change(draft, { target: { value: "Compare the two visits.\nUse the same depth." } });
-  draft.setSelectionRange(8, 8);
   const reply = within(screen.getAllByRole("article", { name: "Corpi reply" })[0]);
-  fireEvent.click(reply.getByText("Sources (2)"));
-  const citationTitle = "Tidepool field report.pdf";
-  fireEvent.click(reply.getByRole("button", { name: `Attach ${citationTitle} to draft` }));
-  expect(document.activeElement).toBe(draft);
-  expect(draft.selectionStart).toBe(8);
-  const attached = reply.getByRole("button", { name: `${citationTitle} attached to draft` });
-  expect(attached).toHaveProperty("disabled", true);
-  fireEvent.click(attached);
-  expect(within(screen.getByRole("list", { name: "Attached PDFs" })).getAllByText(citationTitle)).toHaveLength(1);
+  const summary = reply.getByText("Sources (2)");
+  fireEvent.click(summary);
+  const sources = within(summary.closest("details")!);
+  const citedPage = sources.getByRole("button", { name: "Open cited PDF: Tidepool field report.pdf, page 2" });
+  expect(sources.queryByRole("button", { name: /attach/i })).toBeNull();
+  fireEvent.click(citedPage);
+  const reader = await screen.findByRole("dialog", { name: "PDF viewer" });
+  expect(within(reader).getByText("Tidepool field report.pdf")).toBeTruthy();
+  await waitFor(() => expect(within(reader).getByRole("spinbutton", { name: "Page number" })).toHaveProperty("value", "2"));
+  fireEvent.click(within(reader).getByRole("button", { name: "Close PDF" }));
+  expect(document.activeElement).toBe(citedPage);
 
-  const choices = within(reply.getByRole("group", { name: "Cited sources" }));
+  const choices = within(sources.getByRole("group", { name: "Cited sources" }));
   fireEvent.click(choices.getByRole("button", { name: /Archived observation/ }));
-  expect(reply.getByText("PDF unavailable for attachment")).toBeTruthy();
-  expect(reply.queryByRole("button", { name: /^Attach / })).toBeNull();
-  fireEvent.click(choices.getByRole("button", { name: /Tidepool field report/ }));
-  fireEvent.click(screen.getByRole("button", { name: `Remove ${citationTitle} from this message` }));
-  expect(reply.getByRole("button", { name: `Attach ${citationTitle} to draft` })).toHaveProperty("disabled", false);
+  expect(sources.queryByText(/PDF preparing|PDF unavailable for attachment/i)).toBeNull();
+  const missingPage = sources.getByRole("button", { name: "Citation unavailable: Archived observation" });
+  fireEvent.click(missingPage);
+  expect(screen.getByText("This sample citation is unavailable.")).toBeTruthy();
+  expect(screen.queryByRole("list", { name: "Attached PDFs" })).toBeNull();
   expect(draft).toHaveProperty("value", "Compare the two visits.\nUse the same depth.");
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(screen.queryByText("Waiting for a reply…")).toBeNull();
 });
 
-it("resolves attachments by source identity even when PDFs share a filename", () => {
-  const onAttach = vi.fn();
+it("opens the selected citation by identity even when two citations share a filename and page", () => {
   const title = "Survey.pdf";
-  const wrongCopy = { id: "old-file", title, status: "ready" } as const;
-  const preparing = { id: "cited-file", title, status: "preparing" } as const;
-  const ready = { ...preparing, status: "ready" } as const;
+  const first = { id: "first-passage", title, page: 2, excerpt: "First survey result." };
+  const second = { id: "second-passage", title, page: 2, excerpt: "Second survey result." };
   const message = {
     id: "answer", role: "answer" as const, paragraphs: [{
-      text: "Survey result", citations: [{ id: "citation", sourceId: "cited-file", title, page: 2 }],
+      text: "The survey results differ.", citations: [first, second],
     }],
   };
   const openCitation = vi.fn();
-  const { rerender } = render(<MessageContent message={message} onCitation={openCitation}
-    draftSources={{ sources: [wrongCopy, preparing], selected: [wrongCopy], onAttach }} />);
-  fireEvent.click(screen.getByText("Sources (1)"));
-  expect(screen.getByText("PDF preparing")).toBeTruthy();
-  expect(screen.queryByRole("button", { name: /^Attach / })).toBeNull();
-
-  rerender(<MessageContent message={message} onCitation={openCitation}
-    draftSources={{ sources: [wrongCopy, ready], selected: [wrongCopy], onAttach }} />);
-  fireEvent.click(screen.getByRole("button", { name: `Attach ${title} to draft` }));
-  expect(onAttach).toHaveBeenCalledExactlyOnceWith(ready);
+  render(<MessageContent message={message} onCitation={openCitation} />);
+  fireEvent.click(screen.getByText("Sources (2)"));
+  expect(screen.getByText(first.excerpt)).toBeTruthy();
+  const choices = within(screen.getByRole("group", { name: "Cited sources" }));
+  fireEvent.click(choices.getByRole("button", { name: `2 ${title}` }));
+  expect(screen.getByText(second.excerpt)).toBeTruthy();
+  expect(screen.queryByText(first.excerpt)).toBeNull();
   expect(openCitation).not.toHaveBeenCalled();
+  const opener = screen.getByRole("button", { name: `Open cited PDF: ${title}, page 2` });
+  fireEvent.click(opener);
+  expect(openCitation).toHaveBeenCalledExactlyOnceWith(second, opener);
 });
 
 it("searches, removes and restores saved notes and keeps them scoped to the sample notebook", { timeout: 10_000 }, () => {

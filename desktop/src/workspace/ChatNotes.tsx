@@ -1,5 +1,5 @@
 import { useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
-import { MessageContent, type CitationAttachments, type Message, type OpenCitation } from "./ChatEvidence";
+import { MessageContent, type Message, type OpenCitation } from "./ChatEvidence";
 import { ChatIcon } from "./ChatIcons";
 import { Button, Icon } from "./ui";
 
@@ -11,13 +11,12 @@ export interface Note {
   message: Message;
 }
 
-export function ChatNotes({ id, notes, selected, onSelect, onCitation, draftSources, onSavedChange, onReturn, onClose, search }: {
+export function ChatNotes({ id, notes, selected, onSelect, onCitation, onSavedChange, onReturn, onClose, search }: {
   id: string;
   notes: readonly Note[];
   selected: Note | undefined;
   onSelect: (note: Note | undefined) => void;
   onCitation: OpenCitation;
-  draftSources: CitationAttachments;
   onSavedChange: (note: Note, saved: boolean) => void;
   onReturn: (note: Note) => void;
   onClose: () => void;
@@ -74,7 +73,7 @@ export function ChatNotes({ id, notes, selected, onSelect, onCitation, draftSour
         {selected.origin ? <p className="chat-note__origin">Saved from <bdi>{selected.origin.title}</bdi></p>
           : selected.example ? <p className="chat-note__origin">Sample note</p> : null}
         {!saved ? <p className="chat-note__origin" role="status">Note removed.</p> : null}
-        <MessageContent key={selected.id} message={selected.message} onCitation={onCitation} draftSources={draftSources} />
+        <MessageContent key={selected.id} message={selected.message} onCitation={onCitation} />
         {selected.origin ? <Button variant="quiet" size="compact" className="chat-note__return" onClick={() => onReturn(selected)}>
           <Icon name="chat" /> Show answer in Chat
         </Button> : null}
