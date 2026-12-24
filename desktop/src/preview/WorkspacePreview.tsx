@@ -1,10 +1,11 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import { Conversation, Notes, type Citation, type Message, type Note } from "../workspace/Conversation";
-import { IndexGroup, PdfGlyph, SourceState } from "../workspace/SourceIndex";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { Conversation, type Citation, type Message, type Note } from "../workspace/Conversation";
+import type { ComposerModelChoice, ComposerModelSelection } from "../workspace/ComposerModel";
+import { Notifications, type FileOrder, type Reading } from "../workspace/Library";
 import { Workspace } from "../workspace/Workspace";
 import type { WorkspaceView } from "../workspace/Workspace";
-import { Button, Icon, PageTab } from "../workspace/ui";
-import { citationPdfs, coastalSources, fieldCitation, importedSamplePdf, sampleMatches, sampleNotebooks, type PreviewPdf, type PreviewSource } from "./fixtures";
+import { citationPdfs, coastalSources, importedSamplePdf, samplePassages, sampleNotebooks, type PreviewPdf, type PreviewSource } from "./fixtures";
+import { PreviewLibrary, type LibrarySearch } from "./PreviewLibrary";
 
 const PdfViewer = lazy(() => import("../components/PdfViewer").then(({ PdfViewer }) => ({ default: PdfViewer })));
 
@@ -17,6 +18,13 @@ interface Thread {
 
 const replyDelay = 2400;
 const importDelay = 1800;
+const sampleModels: readonly ComposerModelChoice[] = [
+  { id: "balanced", label: "Sample Balanced", efforts: ["Low", "Medium", "High"] },
+  { id: "fast", label: "Sample Fast", efforts: ["Low"] },
+];
+const defaultModel = { modelId: sampleModels[0].id, effort: "Medium" };
+const defaultOrder: FileOrder = { by: "added", descending: true };
+const defaultSearch = { query: "", exact: false };
 
 export function WorkspacePreview() {
   const [notebookId, setNotebookId] = useState(sampleNotebooks[0].id);
@@ -25,9 +33,15 @@ export function WorkspacePreview() {
   const [threads, setThreads] = useState<Record<string, Thread>>({});
   const [imports, setImports] = useState<Record<string, "preparing" | "ready">>({});
   const [notes, setNotes] = useState<Record<string, Note[]>>({});
-  const [focusedNoteId, setFocusedNoteId] = useState<string>();
-  const [reader, setReader] = useState<{ pdf: PreviewPdf; page: number; opener: HTMLButtonElement } | null>(null);
+  const [notesOpen, setNotesOpen] = useState<Record<string, boolean>>({});
+  const [models, setModels] = useState<Record<string, ComposerModelSelection>>({});
+  const [searches, setSearches] = useState<Record<string, LibrarySearch>>({});
+  const [orders, setOrders] = useState<Record<string, FileOrder>>({});
+  const [selections, setSelections] = useState<Record<string, string>>({});
+  const [history, setHistory] = useState<Record<string, Reading[]>>({});
+  const [reader, setReader] = useState<{ notebookId: string; pdf: PreviewPdf; page: number; opener: HTMLElement } | null>(null);
   const [notice, setNotice] = useState("");
+  const searchField = useRef<HTMLInputElement>(null);
   const timers = useRef(new Map<string, number>());
   const sequence = useRef(0);
   const notebook = sampleNotebooks.find((item) => item.id === notebookId) ?? sampleNotebooks[0];
@@ -37,19 +51,16 @@ export function WorkspacePreview() {
   const thread: Thread = threads[threadKey] ?? { draft: "", attachmentIds: [], messages: conversation.messages, status: "idle" };
   const notebookNotes = notes[notebook.id] ?? notebook.notes;
   const importStatus = imports[notebook.id];
-  const sources: PreviewSource[] = notebook.id === "coast" ? [...coastalSources] : [];
-  if (importStatus) sources.push({
-    id: importedSamplePdf.id, title: importedSamplePdf.title, status: importStatus,
-    pdf: importedSamplePdf, detail: importStatus === "ready" ? "2 pages · Sample import" : "Finishing search preparation",
-  });
+  const sources = useMemo(() => {
+    const available: PreviewSource[] = notebook.id === "coast" ? [...coastalSources] : [];
+    if (importStatus) available.push({
+      id: importedSamplePdf.id, title: importedSamplePdf.title, status: importStatus,
+      pdf: importedSamplePdf, detail: importStatus === "ready" ? "2 pages · Sample import" : "Preparing this sample PDF for search",
+    });
+    return available;
+  }, [notebook.id, importStatus]);
   const selectedSources = sources.filter((source) => thread.attachmentIds.includes(source.id));
   const needsAttention = sources.filter((source) => source.status === "unavailable");
-  const readySources = sources.filter((source) => source.status === "ready");
-  const sourceGroups = [
-    { label: "Needs attention", attention: true, rows: needsAttention },
-    { label: "In progress", rows: sources.filter((source) => source.status === "preparing") },
-    { label: "Ready", rows: readySources },
-  ];
 
   useEffect(() => {
     const pending = timers.current;
@@ -59,7 +70,6 @@ export function WorkspacePreview() {
   function changeView(next: WorkspaceView) {
     setViews((items) => ({ ...items, [notebook.id]: next }));
     setNotice("");
-    setFocusedNoteId(undefined);
   }
 
   function updateThread(update: (current: Thread) => Thread) {
@@ -69,6 +79,7 @@ export function WorkspacePreview() {
   function send() {
     const draft = thread.draft.trim();
     if (!draft || selectedSources.some((source) => source.status !== "ready") || timers.current.has(threadKey)) return;
+    setNotice("");
     const id = ++sequence.current;
     const question: Message = {
       id: `preview-question-${id}`, role: "question", paragraphs: [{ text: draft }],
@@ -78,10 +89,10 @@ export function WorkspacePreview() {
     const timer = window.setTimeout(() => {
       if (timers.current.get(threadKey) !== timer) return;
       timers.current.delete(threadKey);
+      const passages = samplePassages.filter(({ sourceId }) => selectedSources.some((source) => source.id === sourceId));
       const reply: Message = { id: `preview-reply-${id}`, role: "answer", paragraphs: [
-        notebook.id === "coast"
-          ? { text: "Sample follow-up: the report compares two readings from the north pool at the same depth.", citations: [fieldCitation] }
-          : { text: "Sample follow-up: the orchard log only covers the wall-side trees." },
+        { text: passages.length ? "Sample follow-up: here are excerpts from the selected PDFs." : "Sample follow-up: attach a sample PDF with a passage to see it cited here." },
+        ...passages.map(({ text, citation }) => ({ text, citations: [citation] })),
       ] };
       updateThread((current) => ({ ...current, status: "idle", messages: [...current.messages, reply] }));
     }, replyDelay);
@@ -96,19 +107,19 @@ export function WorkspacePreview() {
     updateThread((current) => ({ ...current, status: "stopped" }));
   }
 
-  function toggleAttachment(id: string) {
-    updateThread((current) => ({
-      ...current,
-      attachmentIds: current.attachmentIds.includes(id)
-        ? current.attachmentIds.filter((selected) => selected !== id)
-        : [...current.attachmentIds, id],
-    }));
+  function changeAttachment(id: string, selected: boolean) {
+    updateThread((current) => {
+      if (current.attachmentIds.includes(id) === selected) return current;
+      return {
+        ...current,
+        attachmentIds: selected ? [...current.attachmentIds, id] : current.attachmentIds.filter((item) => item !== id),
+      };
+    });
   }
 
   function importPdf(attach: boolean) {
     const importKey = `import:${notebook.id}`;
-    if (attach) updateThread((current) => current.attachmentIds.includes(importedSamplePdf.id)
-      ? current : { ...current, attachmentIds: [...current.attachmentIds, importedSamplePdf.id] });
+    if (attach) changeAttachment(importedSamplePdf.id, true);
     if (importStatus || timers.current.has(importKey)) return;
     setImports((items) => ({ ...items, [notebook.id]: "preparing" }));
     timers.current.set(importKey, window.setTimeout(() => {
@@ -123,25 +134,56 @@ export function WorkspacePreview() {
       setNotice("This sample citation is unavailable.");
       return;
     }
-    setNotice("");
-    setReader({ pdf, page: citation.page, opener });
+    openPdf(pdf, citation.page, opener);
   }
 
-  function saveNote(message: Message) {
-    const note = { id: message.id, title: conversation.title, fromConversation: conversation.title, message };
+  function openPdf(pdf: PreviewPdf, page: number, opener: HTMLElement) {
+    setNotice("");
+    setReader({ notebookId: notebook.id, pdf, page, opener });
+  }
+
+  function changeSavedNote(note: Note, saved: boolean) {
     setNotes((items) => {
       const current = items[notebook.id] ?? notebook.notes;
-      if (current.some((item) => item.id === note.id)) return items;
-      return { ...items, [notebook.id]: [...current, note] };
+      if (!saved) return { ...items, [notebook.id]: current.filter((item) => item.id !== note.id) };
+      return current.some((item) => item.id === note.id) ? items : { ...items, [notebook.id]: [...current, note] };
     });
+  }
+
+  function recordReading(page: number, pages: number) {
+    if (!reader) return;
+    const { notebookId: owner, pdf } = reader;
+    setHistory((items) => {
+      const current = items[owner] ?? [];
+      const entry: Reading = { sourceId: pdf.id, importId: pdf.id, filename: pdf.title, page, pages };
+      const previous = current[0];
+      if (previous?.importId === pdf.id && previous.page === page && previous.pages === pages) return items;
+      return { ...items, [owner]: [entry, ...current.filter((item) => item.importId !== pdf.id)] };
+    });
+  }
+
+  function recordThumbnail(page: number, thumbnail: string) {
+    if (!reader) return;
+    const { notebookId: owner, pdf } = reader;
+    setHistory((items) => ({
+      ...items, [owner]: (items[owner] ?? []).map((entry) =>
+        entry.importId === pdf.id && entry.page === page ? { ...entry, thumbnail } : entry),
+    }));
   }
 
   return <>
     <Workspace notebooks={sampleNotebooks} notebookId={notebook.id} onNotebookChange={(id) => {
-      setNotebookId(id); setNotice(""); setFocusedNoteId(undefined);
-    }} view={view} onViewChange={changeView} chatAvailable sourceCount={sources.length} noteCount={notebookNotes.length}
+      setNotebookId(id); setNotice("");
+    }} view={view} onViewChange={changeView} chatAvailable settingsAvailable
+      notifications={<Notifications key={notebook.id} count={needsAttention.length}>
+        <ul className="ruled-list" aria-label="Sample import problems">
+          {needsAttention.map((source) => <li key={source.id}><section>
+            <strong>{source.issue}</strong><bdi>{source.title}</bdi><p>{source.detail}</p>
+          </section></li>)}
+        </ul>
+      </Notifications>}
       status={<p className="workspace-status" title="Fictional notebook. Changes reset on refresh.">
-        <strong>Preview</strong><span> · fictional notebook</span>
+        <strong>Fictional preview</strong>
       </p>}>
       {view === "chat" ? <Conversation key={notebook.id} title={conversation.title} conversations={notebook.conversations}
         conversationId={conversation.id} onConversationChange={(id) => {
@@ -149,72 +191,39 @@ export function WorkspacePreview() {
         }}
         messages={thread.messages} draft={thread.draft} onDraftChange={(draft) => updateThread((current) => ({ ...current, draft }))}
         status={thread.status} onSend={send} onStop={stop} onCitation={openCitation}
-        onSave={saveNote} onOpenNote={(id) => { changeView("notes"); setFocusedNoteId(id); }}
-        savedIds={new Set(notebookNotes.map((note) => note.id))} notice={notice}
+        notes={notebookNotes} notesOpen={Boolean(notesOpen[notebook.id])}
+        onNotesOpenChange={(open) => setNotesOpen((items) => ({ ...items, [notebook.id]: open }))}
+        onNoteSavedChange={changeSavedNote} notice={notice}
+        models={{
+          choices: sampleModels, selection: models[notebook.id] ?? defaultModel,
+          onChange: (selection) => setModels((items) => ({ ...items, [notebook.id]: selection })),
+        }}
         attachments={{
-          sources, selected: selectedSources, onToggle: toggleAttachment, onImport: () => importPdf(true),
+          sources, selected: selectedSources, onSelectionChange: changeAttachment,
+          onImport: importStatus ? undefined : () => importPdf(true),
           importLabel: "Import sample PDF",
         }} />
-        : view === "notes" ? <>
-          {notice ? <p role="status" className="workspace-notice">{notice}</p> : null}
-          <Notes notes={notebookNotes} focusedNoteId={focusedNoteId} onCitation={openCitation} />
-        </> : view === "sources" ? <section className="workspace-page" aria-label="Sources">
-          <header className="workspace-view-header">
-            <div><h1>Sources</h1>
-              {sources.length ? <p className="summary-detail">{sources.length} {sources.length === 1 ? "PDF" : "PDFs"}
-                {readySources.length ? ` · ${readySources.length} ready to search` : ""}
-                {needsAttention.length ? ` · ${needsAttention.length} need attention` : ""}</p> : null}
-            </div>
-            <Button variant="primary" onClick={() => importPdf(false)} disabled={Boolean(importStatus)}>
-              <Icon name="plus" /> Add sample PDF
-            </Button>
-          </header>
+        : view === "settings" ? <section className="workspace-page" aria-label="Settings">
+          <header className="workspace-view-header"><h1>Settings</h1></header>
           <div className="workspace-page__body">
-            {sourceGroups.filter(({ rows }) => rows.length).map(({ label, rows, attention }) => <IndexGroup key={label} label={label}
-              attention={attention} count={rows.length}>
-              <ul className="ruled-list" aria-label={`${label} sample PDFs`}>
-                {rows.map((source) => <li className="source-row" key={source.id}>
-                  <PdfGlyph />
-                  <div className="source-row__text">
-                    <h3><bdi>{source.title}</bdi></h3>
-                    <p>{source.detail}</p>
-                  </div>
-                  <div className="source-row__end">
-                    {source.status === "ready" ? <Button variant="secondary" size="compact" aria-label={`Open ${source.title}`} title="Open PDF"
-                      onClick={(event) => setReader({ pdf: source.pdf, page: 1, opener: event.currentTarget })}>
-                      <Icon name="read" /> Open
-                    </Button> : <SourceState tone={source.status === "preparing" ? "working" : "attention"}>
-                      {source.status === "unavailable" ? source.issue : "Preparing"}
-                    </SourceState>}
-                  </div>
-                </li>)}
-              </ul>
-            </IndexGroup>)}
-            {!sources.length ? <p className="workspace-caption">No sample PDFs yet.</p> : null}
+            <section className="workspace-card">
+              <h2>Preview settings</h2>
+              <p>This fictional notebook uses scripted replies and sample PDFs. Desktop connections and stored files are only available in the app.</p>
+            </section>
           </div>
-        </section> : <section className="workspace-page notebook-search" aria-label="Find passages">
-          <header className="workspace-view-header"><h1>Sample passages</h1></header>
-          <div className="workspace-page__body">
-            {notebook.id === "coast" ? <ol className="ruled-list search-results" aria-label="Sample search results">
-              {sampleMatches.map(({ citation, text }) => (
-                <li className="search-result" key={citation.id}>
-                  <header><h2>{citation.title}</h2><small>Current saved version</small></header>
-                  <div className="message-paragraph">
-                    <p>{text}</p>
-                    <div className="message-links">
-                      <PageTab page={citation.page} aria-label={`Open ${citation.title}, page ${citation.page}`}
-                        onClick={(event) => openCitation(citation, event.currentTarget)} />
-                    </div>
-                  </div>
-                </li>
-              ))}
-            </ol> : <p className="workspace-caption">No sample passages in this notebook.</p>}
-          </div>
-        </section>}
+        </section> : <PreviewLibrary key={notebook.id} notebookId={notebook.id} sources={sources}
+          selected={selections[notebook.id] ?? ""} onSelect={(id) => setSelections((items) => ({ ...items, [notebook.id]: id }))}
+          search={searches[notebook.id] ?? defaultSearch} onSearch={(search) => setSearches((items) => ({ ...items, [notebook.id]: search }))}
+          searchField={searchField} order={orders[notebook.id] ?? defaultOrder}
+          onOrder={(order) => setOrders((items) => ({ ...items, [notebook.id]: order }))}
+          history={history[notebook.id] ?? []} onOpen={openPdf} onAdd={() => importPdf(false)} canAdd={!importStatus}
+        />}
     </Workspace>
     {reader ? <Suspense fallback={<p role="status" className="workspace-notice">Loading PDF reader…</p>}>
-      <PdfViewer sourceId={`preview-${notebook.id}-${reader.pdf.id}`} importId={reader.pdf.id} filename={reader.pdf.title} loadBytes={reader.pdf.loadBytes}
-        initialPage={reader.page} opener={reader.opener} renderedPagePixelLimit={20_000_000} onClose={() => setReader(null)} />
+      <PdfViewer sourceId={`preview-${reader.notebookId}-${reader.pdf.id}`} importId={reader.pdf.id} filename={reader.pdf.title} loadBytes={reader.pdf.loadBytes}
+        initialPage={reader.page} opener={reader.opener} fallbackFocus={() => searchField.current}
+        onPageChange={recordReading} onThumbnail={recordThumbnail}
+        renderedPagePixelLimit={20_000_000} onClose={() => setReader(null)} />
     </Suspense> : null}
   </>;
 }

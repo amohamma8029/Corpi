@@ -1,4 +1,6 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { ChatIcon } from "./ChatIcons";
+import { ComposerModel, type ComposerModels } from "./ComposerModel";
 import { Button, Icon, Textarea } from "./ui";
 
 export interface AttachmentSource {
@@ -10,22 +12,23 @@ export interface AttachmentSource {
 export interface AttachmentPicker {
   sources: readonly AttachmentSource[];
   selected: readonly AttachmentSource[];
-  onToggle: (id: string) => void;
-  onImport: () => void;
+  onSelectionChange: (id: string, selected: boolean) => void;
+  onImport?: () => void;
   importLabel?: string;
 }
 
-export function Composer({ draft, onDraftChange, attachments, waiting, onSend, onStop }: {
+export function Composer({ draft, onDraftChange, attachments, models, waiting, onSend, onStop, editor }: {
   draft: string;
   onDraftChange: (draft: string) => void;
   attachments: AttachmentPicker;
+  models?: ComposerModels;
   waiting: boolean;
   onSend: () => void;
   onStop: () => void;
+  editor: RefObject<HTMLTextAreaElement | null>;
 }) {
   const id = useId();
   const [pickerOpen, setPickerOpen] = useState(false);
-  const editor = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
@@ -72,7 +75,7 @@ export function Composer({ draft, onDraftChange, attachments, waiting, onSend, o
   }
 
   return <>
-    <form className="composer" onSubmit={(event) => {
+    <form className="chat-composer" onSubmit={(event) => {
       event.preventDefault();
       submitDraft();
     }}>
@@ -84,7 +87,26 @@ export function Composer({ draft, onDraftChange, attachments, waiting, onSend, o
             submitDraft();
           }
         }} />
-      <div className="composer-actions">
+      {attachments.selected.length ? <ul className="chat-files chat-composer__files" aria-label="Attached PDFs">
+        {attachments.selected.map((source) => <li key={source.id} data-status={source.status}>
+          <Icon name="note" />
+          <bdi>{source.title}</bdi>
+          {source.status === "preparing" ? <small>Preparing</small> : null}
+          {source.status === "unavailable" ? <small>Unavailable</small> : null}
+          <Button variant="quiet" className="chat-composer__remove" aria-label={`Remove ${source.title} from this message`}
+            onClick={(event) => {
+              const chip = event.currentTarget.closest("li");
+              const neighbor = chip?.nextElementSibling ?? chip?.previousElementSibling;
+              const remove = neighbor?.querySelector<HTMLButtonElement>("button");
+              if (remove) remove.focus();
+              else editor.current?.focus({ preventScroll: true });
+                attachments.onSelectionChange(source.id, false);
+            }}>
+            <Icon name="close" />
+          </Button>
+        </li>)}
+      </ul> : null}
+      <div className="chat-composer__actions">
         <div ref={picker} onBlur={(event) => {
           if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setPickerOpen(false);
         }} onKeyDown={(event) => {
@@ -93,57 +115,40 @@ export function Composer({ draft, onDraftChange, attachments, waiting, onSend, o
           trigger.current?.focus();
           setPickerOpen(false);
         }}>
-          <Button ref={trigger} variant="quiet" size="icon" className="composer-attach" aria-label="Attach PDFs" title="Attach PDFs"
+          <Button ref={trigger} variant="quiet" size="icon" className="chat-composer__attach" aria-label="Attach PDFs" title="Attach PDFs"
             aria-haspopup="dialog" aria-expanded={pickerOpen} aria-controls={pickerOpen ? `${id}-picker` : undefined}
             onClick={() => setPickerOpen(!pickerOpen)}><Icon name="paperclip" /></Button>
-          {pickerOpen ? <div ref={panel} id={`${id}-picker`} className="composer-picker" role="dialog" aria-label="Notebook PDFs">
-            <div className="composer-picker__heading">Attach from this notebook</div>
-            <div className="composer-choices">
+          {pickerOpen ? <div ref={panel} id={`${id}-picker`} className="chat-attachment-picker" role="dialog" aria-label="Notebook PDFs">
+            <div className="chat-attachment-picker__heading">Attach from this notebook</div>
+            <div className="chat-attachment-picker__choices">
               {choices.length ? choices.map((source) => <label key={source.id}>
                 <input type="checkbox" checked={attachments.selected.some((selected) => selected.id === source.id)}
-                  onChange={() => attachments.onToggle(source.id)} />
+                  onChange={(event) => attachments.onSelectionChange(source.id, event.currentTarget.checked)} />
                 <bdi>{source.title}</bdi>
                 {source.status === "preparing" ? <small>Preparing</small> : null}
               </label>) : <p>No ready PDFs yet.</p>}
             </div>
-            <Button variant="quiet" className="composer-import" onClick={() => {
-              attachments.onImport();
+            {attachments.onImport ? <Button variant="quiet" className="chat-attachment-picker__import" onClick={() => {
+              attachments.onImport?.();
               setPickerOpen(false);
               editor.current?.focus();
             }}>
               <Icon name="plus" /> {attachments.importLabel ?? "Import PDF…"}
-            </Button>
+            </Button> : null}
           </div> : null}
         </div>
-        {attachments.selected.length ? <ul className="composer-files" aria-label="Attached PDFs">
-          {attachments.selected.map((source) => <li key={source.id} data-status={source.status}>
-            <Icon name="note" />
-            <bdi>{source.title}</bdi>
-            {source.status === "preparing" ? <small>Preparing</small> : null}
-            {source.status === "unavailable" ? <small>Unavailable</small> : null}
-            <Button variant="quiet" className="composer-remove" aria-label={`Remove ${source.title} from this message`}
-              onClick={(event) => {
-                const chip = event.currentTarget.closest("li");
-                const neighbor = chip?.nextElementSibling ?? chip?.previousElementSibling;
-                const remove = neighbor?.querySelector<HTMLButtonElement>("button");
-                if (remove) remove.focus();
-                else editor.current?.focus({ preventScroll: true });
-                attachments.onToggle(source.id);
-              }}>
-              <Icon name="close" />
-            </Button>
-          </li>)}
-        </ul> : null}
-        {waiting ? <Button size="compact" onClick={() => {
+        {models ? <ComposerModel {...models} /> : null}
+        {waiting ? <Button size="icon" className="chat-composer__submit" aria-label="Stop" title="Stop" onClick={() => {
           editor.current?.focus({ preventScroll: true });
           onStop();
-        }}>Stop</Button>
-          : <Button variant="primary" size="compact" type="submit" aria-keyshortcuts="Control+Enter Meta+Enter" disabled={!canSend}>Send</Button>}
+        }}><ChatIcon name="stop" /></Button>
+          : <Button variant="primary" size="icon" className="chat-composer__submit" type="submit" aria-label="Send" title="Send"
+            aria-keyshortcuts="Control+Enter Meta+Enter" disabled={!canSend}><ChatIcon name="send" /></Button>}
       </div>
     </form>
-    <p className={unready?.status === "unavailable" && hasText ? "composer-wait" : "visually-hidden"} role="status">
+    <p className={unready?.status === "unavailable" && hasText ? "chat-composer__wait" : "visually-hidden"} role="status">
       {unready ? (
-        unready.status === "preparing" ? <>Waiting for <bdi>{unready.title}</bdi> to be ready.</>
+        unready.status === "preparing" ? <>Preparing <bdi>{unready.title}</bdi> for search.</>
           : <>Remove <bdi>{unready.title}</bdi> to send this message.</>
       ) : attachments.selected.length ? "Attached PDFs are ready." : null}
     </p>
