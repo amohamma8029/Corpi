@@ -1,69 +1,17 @@
-import { useLayoutEffect, useRef } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
+import { MessageContent, type CitationAttachments, type Message, type OpenCitation } from "./ChatEvidence";
+import { ChatIcon } from "./ChatIcons";
+import { ChatNotes, type Note } from "./ChatNotes";
 import { Composer, type AttachmentPicker } from "./Composer";
-import { Button, CorpiMark, Icon, PageTab } from "./ui";
+import type { ComposerModels } from "./ComposerModel";
+import { Button, CorpiMark, Icon } from "./ui";
+import "./chat.css";
 
-export interface Citation {
-  id: string;
-  title: string;
-  page?: number;
-}
-
-export interface Message {
-  id: string;
-  role: "question" | "answer";
-  paragraphs: readonly { text: string; lead?: string; citations?: readonly Citation[] }[];
-  attachments?: readonly { id: string; title: string }[];
-}
-
-function CitationTab({ citation, onOpen, cited = true, showTitle = false }: {
-  citation: Citation;
-  cited?: boolean;
-  showTitle?: boolean;
-  onOpen: (citation: Citation, opener: HTMLButtonElement) => void;
-}) {
-  return <PageTab page={citation.page} cited={cited} reference={showTitle ? citation.title : undefined}
-    aria-label={citation.page === undefined ? `Citation unavailable: ${citation.title}`
-      : `Open citation: ${citation.title}, page ${citation.page}`}
-    onClick={(event) => onOpen(citation, event.currentTarget)} />;
-}
-
-function MessageContent({ message, onCitation, cited = true }: {
-  message: Message;
-  onCitation: (citation: Citation, opener: HTMLButtonElement) => void;
-  cited?: boolean;
-}) {
-  return <div className="message-content">
-    {message.paragraphs.map((paragraph, index) => <div className="message-paragraph" key={index}>
-      <p dir="auto">{paragraph.lead ? <><strong>{paragraph.lead}</strong>{" "}</> : null}{paragraph.text}</p>
-      {paragraph.citations?.length ? <div className="message-links">
-        {paragraph.citations.map((citation) => <CitationTab key={citation.id} citation={citation}
-          onOpen={onCitation} cited={cited} showTitle />)}
-      </div> : null}
-    </div>)}
-  </div>;
-}
-
-function ReplySources({ message, onCitation }: {
-  message: Message;
-  onCitation: (citation: Citation, opener: HTMLButtonElement) => void;
-}) {
-  const citations = [...new Map(message.paragraphs.flatMap(
-    (paragraph) => (paragraph.citations ?? []).map((citation) => [citation.id, citation] as const),
-  )).values()];
-  if (!citations.length) return null;
-  return <details className="reply-sources workspace-disclosure">
-    <summary>Sources for this reply <span>{citations.length}</span></summary>
-    <ul className="ruled-list" aria-label="Sources for this reply">
-      {citations.map((citation) => <li key={citation.id}>
-        <bdi>{citation.title}</bdi>
-        <CitationTab citation={citation} onOpen={onCitation} />
-      </li>)}
-    </ul>
-  </details>;
-}
+export type { Citation, Message } from "./ChatEvidence";
+export type { Note } from "./ChatNotes";
 
 export function Conversation({ title, conversations, conversationId, onConversationChange, messages, draft, onDraftChange,
-  status, onSend, onStop, onCitation, onSave, onOpenNote, savedIds, attachments, notice }: {
+  status, onSend, onStop, onCitation, notes, notesOpen, onNotesOpenChange, onNoteSavedChange, attachments, models, notice }: {
   title: string;
   conversations: readonly { id: string; title: string }[];
   conversationId: string;
@@ -74,125 +22,190 @@ export function Conversation({ title, conversations, conversationId, onConversat
   status: "idle" | "waiting" | "stopped";
   onSend: () => void;
   onStop: () => void;
-  onCitation: (citation: Citation, opener: HTMLButtonElement) => void;
-  onSave: (message: Message) => void;
-  onOpenNote: (messageId: string) => void;
-  savedIds: ReadonlySet<string>;
+  onCitation: OpenCitation;
+  notes: readonly Note[];
+  notesOpen: boolean;
+  onNotesOpenChange: (open: boolean) => void;
+  onNoteSavedChange: (note: Note, saved: boolean) => void;
   attachments: AttachmentPicker;
+  models?: ComposerModels;
   notice?: string;
 }) {
+  const notesId = useId();
+  const toggle = useRef<HTMLButtonElement>(null);
+  const search = useRef<HTMLInputElement>(null);
+  const editor = useRef<HTMLTextAreaElement>(null);
+  const focusNotesSearch = useRef(false);
   const scroller = useRef<HTMLDivElement>(null);
   const atEnd = useRef(false);
   const shownConversation = useRef("");
+  const scrollPositions = useRef(new Map<string, number>());
+  const answerTarget = useRef<string>(null);
+  const [selectedNote, setSelectedNote] = useState<Note>();
+  const [copyMessage, setCopyMessage] = useState<Message>();
+  const copyOpener = useRef<HTMLButtonElement>(null);
+  const copyDialog = useRef<HTMLDialogElement>(null);
+  const copyField = useRef<HTMLTextAreaElement>(null);
+  const savedNotes = new Map(notes.map((note) => [note.id, note]));
+  const [announcement, setAnnouncement] = useState("");
+  const draftSources: CitationAttachments = {
+    sources: attachments.sources,
+    selected: attachments.selected,
+    onAttach: (source) => {
+      attachments.onSelectionChange(source.id, true);
+      setAnnouncement(`${source.title} added to draft.`);
+      editor.current?.focus({ preventScroll: true });
+    },
+  };
 
   useLayoutEffect(() => {
     const area = scroller.current;
     if (!area) return;
     if (shownConversation.current !== conversationId) {
-      area.scrollTop = 0;
+      area.scrollTop = scrollPositions.current.get(conversationId) ?? 0;
       shownConversation.current = conversationId;
-      atEnd.current = area.scrollHeight <= area.clientHeight;
-    } else if (atEnd.current) {
+      atEnd.current = area.scrollHeight - area.scrollTop <= area.clientHeight + 1;
+    } else if (atEnd.current && !answerTarget.current) {
       area.scrollTop = area.scrollHeight;
     }
-  }, [conversationId, messages, status]);
+    if (answerTarget.current) {
+      const answer = Array.from(area.querySelectorAll<HTMLElement>("[data-message-id]"))
+        .find((article) => article.dataset.messageId === answerTarget.current);
+      answerTarget.current = null;
+      if (answer) {
+        answer.scrollIntoView({ block: "nearest", inline: "nearest" });
+        answer.focus({ preventScroll: true });
+      } else toggle.current?.focus({ preventScroll: true });
+    }
+  }, [conversationId, messages, status, notesOpen]);
 
-  return <section className="conversation" aria-label="Conversation">
-    <header className="workspace-view-header conversation-header">
-      <div>
-        <span className="workspace-eyebrow">Conversation</span>
-        <h1 className="conversation-switcher" aria-label={title} title={title}>
-          <span aria-hidden="true" dir="auto">{title}</span>
+  useLayoutEffect(() => {
+    if (notesOpen && focusNotesSearch.current) {
+      focusNotesSearch.current = false;
+      search.current?.focus({ preventScroll: true });
+    }
+  }, [notesOpen]);
+
+  useLayoutEffect(() => {
+    if (!copyMessage || !copyDialog.current) return;
+    copyDialog.current.showModal();
+    copyField.current?.focus();
+    copyField.current?.select();
+  }, [copyMessage]);
+
+  function closeNotes() {
+    setSelectedNote(undefined);
+    onNotesOpenChange(false);
+    toggle.current?.focus({ preventScroll: true });
+  }
+
+  function switchConversation(id: string) {
+    if (scroller.current) scrollPositions.current.set(conversationId, scroller.current.scrollTop);
+    setAnnouncement("");
+    onConversationChange(id);
+  }
+
+  function returnToAnswer(note: Note) {
+    if (!note.origin) return;
+    answerTarget.current = note.message.id;
+    setSelectedNote(undefined);
+    onNotesOpenChange(false);
+    if (note.origin.id !== conversationId) switchConversation(note.origin.id);
+  }
+
+  function closeCopyDialog() {
+    copyDialog.current?.close();
+    setCopyMessage(undefined);
+    copyOpener.current?.focus({ preventScroll: true });
+  }
+
+  return <section className="notebook-chat" aria-label="Conversation" data-notes-open={notesOpen}>
+    <header className="notebook-chat__header">
+      <h1 className="notebook-chat__subject" title={title}>
+        <span dir="auto">{title}</span>
+        {conversations.length > 1 ? <>
           <Icon name="chevron" />
           <select aria-label="Switch conversation" dir="auto" value={conversationId}
-            onChange={(event) => onConversationChange(event.currentTarget.value)}>
+            onChange={(event) => switchConversation(event.currentTarget.value)}>
             {conversations.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}
           </select>
-        </h1>
-      </div>
+        </> : null}
+      </h1>
+      <Button ref={toggle} className="notebook-chat__notes-toggle" variant="quiet" size="icon" title="Notes"
+        aria-label="Notes" aria-expanded={notesOpen} aria-controls={notesOpen ? notesId : undefined}
+        onClick={() => {
+          if (notesOpen) closeNotes();
+          else {
+            focusNotesSearch.current = true;
+            onNotesOpenChange(true);
+          }
+        }}>
+        <ChatIcon name="pane" />
+      </Button>
     </header>
-    <div className="conversation-scroll" ref={scroller} onScroll={(event) => {
+    <div className="notebook-chat__scroll" ref={scroller} role="region" aria-label="Messages" tabIndex={0} onScroll={(event) => {
       const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
       atEnd.current = scrollHeight - scrollTop - clientHeight < 32;
+      scrollPositions.current.set(conversationId, scrollTop);
     }}>
-      <div className="conversation-measure">
+      <div className="notebook-chat__messages">
         {messages.map((message) => {
-          const isSaved = savedIds.has(message.id);
-          return <article key={message.id} className={`conversation-message conversation-message--${message.role}`}
-            aria-label={message.role === "question" ? "Your message" : "Corpi reply"}>
-            <div className="message-author">{message.role === "answer" ? <CorpiMark /> : null}
+          const saved = savedNotes.get(message.id);
+          return <article key={message.id} className={`chat-message chat-message--${message.role}`}
+            aria-label={message.role === "question" ? "Your message" : "Corpi reply"}
+            data-message-id={message.id} tabIndex={message.role === "answer" ? -1 : undefined}>
+            <div className="chat-message__author">{message.role === "answer" ? <CorpiMark /> : null}
               {message.role === "question" ? "You" : "Corpi"}
             </div>
-            <MessageContent message={message} onCitation={onCitation} />
-            {message.attachments?.length ? <ul className="composer-files" aria-label="Attached PDFs">
+            <MessageContent message={message} onCitation={onCitation} draftSources={draftSources} />
+            {message.attachments?.length ? <ul className="chat-files" aria-label="Attached PDFs">
               {message.attachments.map((source) => <li key={source.id}><Icon name="note" /> <bdi>{source.title}</bdi></li>)}
             </ul> : null}
-            {message.role === "answer" ? <div className="reply-actions">
-              <ReplySources message={message} onCitation={onCitation} />
-              <Button className="reply-note" size="compact" variant="quiet" data-saved={isSaved}
-                onClick={() => isSaved ? onOpenNote(message.id) : onSave(message)}>
-                <Icon name="bookmark" /> {isSaved ? "View saved note" : "Save to Notes"}
+            {message.role === "answer" ? <div className="chat-message__actions">
+              <Button className="chat-bookmark" variant="quiet" size="icon" data-saved={Boolean(saved)}
+                aria-label={saved ? "View saved note" : "Save to Notes"} title={saved ? "View saved note" : "Save to Notes"}
+                onClick={() => {
+                  if (saved) {
+                    setSelectedNote(saved);
+                    onNotesOpenChange(true);
+                  } else {
+                    onNoteSavedChange({ id: message.id, title, origin: { id: conversationId, title }, message }, true);
+                    setAnnouncement("Saved to Notes.");
+                  }
+                }}>
+                <Icon name="bookmark" />
               </Button>
+              <Button variant="quiet" size="icon" aria-label="Copy answer" title="Copy answer" onClick={(event) => {
+                copyOpener.current = event.currentTarget;
+                setCopyMessage(message);
+              }}><ChatIcon name="copy" /></Button>
             </div> : null}
           </article>;
         })}
-        {status === "waiting" ? <p className="conversation-status" role="status">Waiting for a reply…</p> : null}
-        {status === "stopped" ? <p className="conversation-status" role="status">Reply stopped.</p> : null}
+        {!messages.length ? <p className="chat-status">Start a conversation with your notebook.</p> : null}
+        {status === "waiting" ? <p className="chat-status" role="status">Waiting for a reply…</p> : null}
+        {status === "stopped" ? <p className="chat-status" role="status">Reply stopped.</p> : null}
       </div>
     </div>
-    <div className="conversation-bottom">
-      {notice ? <p className="conversation-status" role="status">{notice}</p> : null}
-      <Composer key={conversationId} draft={draft} onDraftChange={onDraftChange} attachments={attachments}
+    <div className="notebook-chat__bottom">
+      {notice ? <p className="chat-status chat-status--notice" role="status">{notice}</p> : null}
+      <p className="visually-hidden" role="status">{announcement}</p>
+      <Composer key={conversationId} editor={editor} draft={draft} onDraftChange={onDraftChange} attachments={attachments} models={models}
         waiting={status === "waiting"} onSend={() => { atEnd.current = true; onSend(); }} onStop={onStop} />
     </div>
-  </section>;
-}
-
-export interface Note {
-  id: string;
-  title: string;
-  fromConversation?: string;
-  message: Message;
-}
-
-export function Notes({ notes, focusedNoteId, onCitation }: {
-  notes: readonly Note[];
-  focusedNoteId?: string;
-  onCitation: (citation: Citation, opener: HTMLButtonElement) => void;
-}) {
-  const target = useRef<HTMLHeadingElement>(null);
-  useLayoutEffect(() => {
-    if (!target.current) return;
-    target.current.scrollIntoView({ block: "nearest", inline: "nearest" });
-    target.current.focus({ preventScroll: true });
-  }, [focusedNoteId]);
-  const saved = notes.filter((note) => note.fromConversation).length;
-  return <section className="workspace-page notes-view" aria-label="Notes">
-    <header className="workspace-view-header">
-      <div><h1>Notes</h1>
-        {notes.length ? <p className="summary-detail">{notes.length} {notes.length === 1 ? "note" : "notes"}
-          {saved ? ` · ${saved} saved from chat` : ""}</p> : null}
-      </div>
-    </header>
-    <div className="workspace-page__body">
-      {notes.length ? <ul className="notes-list" aria-label="Notebook notes">
-        {notes.map((note) => <li key={note.id} data-saved={Boolean(note.fromConversation)}>
-          <article className="notebook-note">
-            <header className="notebook-note__heading">
-              <span className="notebook-note__kind"><Icon name={note.fromConversation ? "chat" : "bookmark"} />
-                {note.fromConversation ? "From chat" : "Personal note"}
-              </span>
-              <h2 dir="auto" tabIndex={-1} ref={note.id === focusedNoteId ? target : undefined}>{note.title}</h2>
-              {note.fromConversation && note.title !== note.fromConversation ? (
-                <p className="notebook-note__origin">Saved from “<bdi>{note.fromConversation}</bdi>”</p>
-              ) : null}
-            </header>
-            <div className="notebook-note__body">
-              <MessageContent message={note.message} onCitation={onCitation} cited={Boolean(note.fromConversation)} />
-            </div>
-          </article>
-        </li>)}
-      </ul> : <p className="workspace-caption">Save an answer from a conversation to keep it here.</p>}
-    </div>
+    {notesOpen ? <ChatNotes id={notesId} notes={notes} selected={selectedNote} onSelect={setSelectedNote} onCitation={onCitation}
+      search={search} draftSources={draftSources}
+      onSavedChange={(note, saved) => { setAnnouncement(""); onNoteSavedChange(note, saved); }}
+      onReturn={returnToAnswer} onClose={closeNotes} /> : null}
+    {copyMessage ? <dialog ref={copyDialog} className="chat-copy" aria-label="Copy answer" onCancel={(event) => {
+      event.preventDefault();
+      closeCopyDialog();
+    }}>
+      <header><h2>Copy answer</h2><Button variant="quiet" size="icon" aria-label="Close copy answer"
+        onClick={closeCopyDialog}><Icon name="close" /></Button></header>
+      <p>The answer is selected. Use your device’s copy shortcut to copy it.</p>
+      <textarea ref={copyField} aria-label="Answer text" readOnly rows={7} dir="auto"
+        value={copyMessage.paragraphs.map(({ lead, text }) => lead ? `${lead} ${text}` : text).join("\n\n")} />
+    </dialog> : null}
   </section>;
 }

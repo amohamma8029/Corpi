@@ -1,10 +1,9 @@
-import type { Citation, Message, Note } from "../workspace/Conversation";
+import type { Message, Note } from "../workspace/Conversation";
 import type { AttachmentSource } from "../workspace/Composer";
 
 const fieldReportTitle = "Tidepool field report.pdf";
 const observation = "The north pool cooled from 21 to 16 C during the afternoon survey.";
 const protocol = "The team recorded the water temperature at the same depth on both visits.";
-export const fieldCitation: Citation = { id: "field-report-2", title: fieldReportTitle, page: 2 };
 
 export interface PreviewPdf {
   id: string;
@@ -25,12 +24,13 @@ const fieldReportPdf: PreviewPdf = {
   loadBytes: async (signal) => samplePdfBytes(signal, "Tidepool field report", "North pool observations", observation, protocol),
 };
 
+const salinity = "Salinity was recorded before and after the afternoon tide.";
 export const importedSamplePdf: PreviewPdf = {
   id: "sample-import",
   title: "Rock pool salinity log.pdf",
   loadBytes: async (signal) => samplePdfBytes(
     signal, "Rock pool salinity log", "Sampling notes",
-    "Salinity was recorded before and after the afternoon tide.",
+    salinity,
     "This is a fictional import for the workspace preview.",
   ),
 };
@@ -42,17 +42,31 @@ function samplePdf(id: string, title: string, heading: string, line: string, sec
 const southReading = "16:05 - Water temperature 18 C at the same marker.";
 const southPoolPdf = samplePdf("south-pool", "South pool log.pdf", "South pool readings",
   "10:55 - Water temperature 20 C at the marker post.", southReading);
+const lowWater = "Low water at 14:52. Predicted height: 0.6 m.";
 const tidesPdf = samplePdf("tide-tables", "Tide tables, March.pdf", "Afternoon low water",
-  "Low water at 14:52. Predicted height: 0.6 m.", "Record observed tide times alongside the predictions.");
+  lowWater, "Record observed tide times alongside the predictions.");
+const depthMarker = "Use the depth marker on both visits.";
 const methodPdf = samplePdf("method-sheet", "Survey method sheet.pdf", "Sampling method",
-  "Check the probe against the reference bath.", "Use the depth marker on both visits.");
+  "Check the probe against the reference bath.", depthMarker);
+const wind = "14:00 - Air temperature 17 C. Wind north-west at 12 knots.";
 const weatherPdf = samplePdf("weather", "Weather station export.pdf", "Afternoon observations",
-  "14:00 - Air temperature 17 C. Wind north-west at 12 knots.", "Conditions remained steady through the afternoon check.");
-const southCitation: Citation = { id: "south-pool-2", title: southPoolPdf.title, page: 2 };
-const tidesCitation: Citation = { id: "tide-tables-2", title: tidesPdf.title, page: 2 };
+  wind, "Conditions remained steady through the afternoon check.");
+function citeSample(pdf: PreviewPdf, excerpt: string) {
+  return { id: `${pdf.id}-2`, sourceId: pdf.id, title: pdf.title, page: 2, excerpt };
+}
+
+const fieldCitation = citeSample(fieldReportPdf, observation);
+const protocolCitation = { ...fieldCitation, id: "field-protocol-2", excerpt: protocol };
+const southCitation = citeSample(southPoolPdf, southReading);
+const tidesCitation = citeSample(tidesPdf, lowWater);
+const methodCitation = citeSample(methodPdf, depthMarker);
+const weatherCitation = citeSample(weatherPdf, wind);
+const salinityCitation = citeSample(importedSamplePdf, salinity);
 
 export const citationPdfs: ReadonlyMap<string, PreviewPdf> = new Map([
-  [fieldCitation.id, fieldReportPdf], [southCitation.id, southPoolPdf], [tidesCitation.id, tidesPdf],
+  [fieldCitation.id, fieldReportPdf], [protocolCitation.id, fieldReportPdf],
+  [southCitation.id, southPoolPdf], [tidesCitation.id, tidesPdf], [methodCitation.id, methodPdf],
+  [weatherCitation.id, weatherPdf], [salinityCitation.id, importedSamplePdf],
 ]);
 
 function readySource(pdf: PreviewPdf, description: string): PreviewSource {
@@ -75,10 +89,8 @@ export const coastalSources: readonly PreviewSource[] = [
   readySource(weatherPdf, "Afternoon conditions"),
 ];
 
-export const sampleMatches = [
-  { citation: fieldCitation, text: observation },
-  { citation: southCitation, text: southReading },
-];
+export const samplePassages = [fieldCitation, southCitation, tidesCitation, methodCitation, weatherCitation, salinityCitation]
+  .map((citation) => ({ sourceId: citation.sourceId, citation, text: citation.excerpt }));
 
 const initialAnswer: Message = {
   id: "tidepool-answer",
@@ -113,11 +125,11 @@ export const sampleNotebooks: SampleNotebook[] = [
       ] },
       { id: "methods", title: "Survey method", messages: [
         { id: "method-question", role: "question", paragraphs: [{ text: "How did we compare the two readings?" }] },
-        { id: "method-answer", role: "answer", paragraphs: [{ text: protocol, citations: [fieldCitation] }] },
+        { id: "method-answer", role: "answer", paragraphs: [{ text: protocol, citations: [protocolCitation] }] },
       ] },
     ],
     notes: [
-      { id: initialAnswer.id, title: "North pool cooling", fromConversation: "Afternoon tidepool survey",
+      { id: initialAnswer.id, title: "North pool cooling", origin: { id: "tidepool", title: "Afternoon tidepool survey" },
         message: initialAnswer },
       { id: "sample-reminder", title: "Before the next survey", message: {
         id: "reminder", role: "answer", paragraphs: [{ text: "Bring the depth marker so measurements are comparable." }],
