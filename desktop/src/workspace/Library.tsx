@@ -17,7 +17,7 @@ export type Reading = {
 export type FileOrder = { by: "added" | "name" | "opened" | "pages"; descending: boolean };
 
 const orders = {
-  "added:true": "Added: newest", "added:false": "Added: oldest", "opened:true": "Last opened",
+  "added:true": "Newest first", "added:false": "Oldest first", "opened:true": "Last opened",
   "name:false": "Name A–Z", "name:true": "Name Z–A", "pages:true": "Most pages", "pages:false": "Fewest pages",
 };
 
@@ -32,6 +32,7 @@ export function Notifications({ count, children }: { count: number; children: Re
       if (document.activeElement === document.body) document.getElementById("notebook-select")?.focus();
       return;
     }
+    if (document.activeElement === document.body) toggle.current?.focus();
     const outside = (event: Event) => {
       if (event.target instanceof Node && !anchor.current?.contains(event.target)) setOpen(false);
     };
@@ -56,6 +57,17 @@ export function Notifications({ count, children }: { count: number; children: Re
   </div>;
 }
 
+export function ImportProblem({ missing, title, filename, detail, children }: {
+  missing: boolean; title: string; filename: string; detail?: string; children: ReactNode;
+}) {
+  return <li><section aria-label={`PDF import status: ${filename}`} data-missing={missing}>
+    <Icon name={missing ? "missing" : "stopped"} />
+    <div><strong>{title}</strong><bdi>{filename}</bdi></div>
+    <div className="workspace-actions">{children}</div>
+    {detail ? <p>{detail}</p> : null}
+  </section></li>;
+}
+
 function FileSort({ order, onChange }: { order: FileOrder; onChange: (order: FileOrder) => void }) {
   const value = `${order.by}:${order.descending}` as keyof typeof orders;
   const label = `Sort files: ${orders[value]}`;
@@ -73,7 +85,7 @@ function FileSort({ order, onChange }: { order: FileOrder; onChange: (order: Fil
 }
 
 export function Library({ sources, selected, details, onSelect, onRead, history, order, onOrder, load, pixelLimit }: {
-  sources: NotebookSource[];
+  sources: (NotebookSource & { description?: string })[];
   selected: string;
   details: ReactNode;
   onSelect: (id: string) => void;
@@ -127,22 +139,26 @@ export function Library({ sources, selected, details, onSelect, onRead, history,
     </section> : null}
     <section className="library-files" aria-label="Notebook PDFs">
       <h2>Files <span>{sources.length}</span><FileSort order={order} onChange={onOrder} /></h2>
-      <div className="file-columns" aria-hidden="true"><span>Name</span><span>Date added</span><span>Pages</span></div>
+      <div className="file-columns" aria-hidden="true"><span>Name</span><span>{sources.some(s => s.description) ? "Description" : "Date added"}</span><span>Pages</span></div>
       <ul className="source-list ruled-list" aria-label="Notebook PDFs">
         {sorted.map(source => {
           const expanded = selected === source.id;
           const id = source.current_import_id;
           const label = source.display_name;
+          const count = pages(source);
           return <li key={source.id}>
             <div className="file-line">
               <button type="button" data-ui="read" className="file-title" title={label}
                 onClick={e => id ? onRead(source.id, id, 1, e.currentTarget) : onSelect(source.id)}>
-                <Icon name="note" /><bdi>{label}</bdi>
+                <Icon name="note" /><bdi>{/\.pdf$/i.test(label)
+                  ? <>{label.slice(0, -4)}<span className="file-extension">{label.slice(-4)}</span></>
+                  : label}</bdi>
                 {source.pending_import_id ? <small>{id ? "Replacement pending" : "Processing"}</small> : null}
               </button>
-              <time dateTime={source.created_at}>{new Date(source.created_at).toLocaleDateString(undefined,
-                { month: "short", day: "numeric", year: "numeric" })}</time>
-              <span>{pages(source) ?? "—"}</span>
+              <div className="file-description">{source.description ?? <time dateTime={source.created_at}>
+                {new Date(source.created_at).toLocaleDateString(undefined,
+                  { month: "short", day: "numeric", year: "numeric" })}</time>}</div>
+              <span className="file-pages"><span>{count ?? "—"}</span>{count != null && (count === 1 ? " page" : " pages")}</span>
               {id ? <Button variant="quiet" size="icon" title="Preview PDF" aria-label={`Preview ${label}`}
                 aria-pressed={id === previewId} onClick={e => {
                   eye.current = e.currentTarget;

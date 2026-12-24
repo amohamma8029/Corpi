@@ -1,10 +1,11 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { Conversation, type Citation, type Message, type Note } from "../workspace/Conversation";
 import type { ComposerModelChoice, ComposerModelSelection } from "../workspace/ComposerModel";
-import { Notifications, type FileOrder, type Reading } from "../workspace/Library";
-import { Workspace } from "../workspace/Workspace";
+import { ImportProblem, Notifications, type FileOrder, type Reading } from "../workspace/Library";
+import { Button } from "../workspace/ui";
+import { NotebookForm, Workspace } from "../workspace/Workspace";
 import type { WorkspaceView } from "../workspace/Workspace";
-import { citationPdfs, coastalSources, importedSamplePdf, samplePassages, sampleNotebooks, type PreviewPdf, type PreviewSource } from "./fixtures";
+import { citationPdfs, coastalSources, importedSamplePdf, recoveredSamples, samplePassages, sampleNotebooks, type PreviewPdf, type PreviewSource } from "./fixtures";
 import { PreviewLibrary, type LibrarySearch } from "./PreviewLibrary";
 
 const PdfViewer = lazy(() => import("../components/PdfViewer").then(({ PdfViewer }) => ({ default: PdfViewer })));
@@ -27,6 +28,9 @@ const defaultOrder: FileOrder = { by: "added", descending: true };
 const defaultSearch = { query: "", exact: false };
 
 export function WorkspacePreview() {
+  const [notebooks, setNotebooks] = useState(sampleNotebooks);
+  const [creating, setCreating] = useState(false);
+  const [title, setTitle] = useState("");
   const [notebookId, setNotebookId] = useState(sampleNotebooks[0].id);
   const [views, setViews] = useState<Record<string, WorkspaceView>>({});
   const [conversationIds, setConversationIds] = useState<Record<string, string>>({});
@@ -44,21 +48,25 @@ export function WorkspacePreview() {
   const searchField = useRef<HTMLInputElement>(null);
   const timers = useRef(new Map<string, number>());
   const sequence = useRef(0);
-  const notebook = sampleNotebooks.find((item) => item.id === notebookId) ?? sampleNotebooks[0];
+  const notebook = notebooks.find((item) => item.id === notebookId) ?? notebooks[0];
   const view = views[notebook.id] ?? "chat";
   const conversation = notebook.conversations.find((item) => item.id === conversationIds[notebook.id]) ?? notebook.conversations[0];
   const threadKey = `${notebook.id}/${conversation.id}`;
   const thread: Thread = threads[threadKey] ?? { draft: "", attachmentIds: [], messages: conversation.messages, status: "idle" };
   const notebookNotes = notes[notebook.id] ?? notebook.notes;
   const importStatus = imports[notebook.id];
+  const [recovered, setRecovered] = useState<string[]>([]);
   const sources = useMemo(() => {
-    const available: PreviewSource[] = notebook.id === "coast" ? [...coastalSources] : [];
+    const available: PreviewSource[] = notebook.id === "coast" ? [
+      ...coastalSources.filter(source => !recovered.includes(source.id)),
+      ...recoveredSamples.filter(source => recovered.includes(source.id)),
+    ] : [];
     if (importStatus) available.push({
       id: importedSamplePdf.id, title: importedSamplePdf.title, status: importStatus,
       pdf: importedSamplePdf, detail: importStatus === "ready" ? "2 pages · Sample import" : "Preparing this sample PDF for search",
     });
     return available;
-  }, [notebook.id, importStatus]);
+  }, [notebook.id, importStatus, recovered]);
   const selectedSources = sources.filter((source) => thread.attachmentIds.includes(source.id));
   const needsAttention = sources.filter((source) => source.status === "unavailable");
 
@@ -175,14 +183,31 @@ export function WorkspacePreview() {
   }
 
   return <>
-    <Workspace notebooks={sampleNotebooks} notebookId={notebook.id} onNotebookChange={(id) => {
+    <Workspace notebooks={notebooks} notebookId={notebook.id} onNotebookChange={(id) => {
       setNotebookId(id); setNotice("");
     }} view={view} onViewChange={changeView} chatAvailable settingsAvailable
+      onCreate={() => setCreating(true)}
+      notebookAction={creating ? <NotebookForm title={title} onTitle={setTitle} disabled={!title.trim()}
+        onDismiss={() => setCreating(false)} onSubmit={event => {
+          event.preventDefault();
+          if (!title.trim()) return;
+          const id = `preview-book-${++sequence.current}`;
+          setNotebooks(items => [...items, { id, title: title.trim(), notes: [],
+            conversations: [{ id: "first", title: "New conversation", messages: [] }] }]);
+          setViews(items => ({ ...items, [id]: "sources" }));
+          setNotebookId(id);
+          setTitle("");
+          setCreating(false);
+          setNotice("");
+        }} /> : null}
       notifications={<Notifications key={notebook.id} count={needsAttention.length}>
         <ul className="ruled-list" aria-label="Sample import problems">
-          {needsAttention.map((source) => <li key={source.id}><section>
-            <strong>{source.issue}</strong><bdi>{source.title}</bdi><p>{source.detail}</p>
-          </section></li>)}
+          {needsAttention.map(source => <ImportProblem key={source.id} missing={source.issue === "No saved copy"}
+            title={source.issue} filename={source.title}>
+            <Button size="compact" onClick={() => setRecovered(ids => [...ids, source.id])}>
+              {source.issue === "No saved copy" ? "Re-import" : "Retry"}
+            </Button>
+          </ImportProblem>)}
         </ul>
       </Notifications>}
       status={<p className="workspace-status" title="Fictional notebook. Changes reset on refresh.">

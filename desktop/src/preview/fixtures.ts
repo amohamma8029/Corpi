@@ -73,10 +73,20 @@ function readySource(pdf: PreviewPdf, description: string): PreviewSource {
   return { id: pdf.id, title: pdf.title, status: "ready", pdf, detail: `2 pages · ${description}` };
 }
 
+export const recoveredSamples = [
+  readySource({
+    id: "scanned-appendix", title: "ملحق المسح · Scanned survey appendix.pdf",
+    loadBytes: async signal => samplePdfBytes(signal, "Scanned survey appendix", "Survey appendix",
+      "Fictional copy of the survey appendix.", "Sampling station: north pool."),
+  }, "Survey appendix"),
+  readySource(samplePdf("transect", "Estuary transect.pdf", "Estuary transect",
+    "Fictional survey stations.", "Station one: estuary mouth."), "Survey stations"),
+];
+
 export const coastalSources: readonly PreviewSource[] = [
   {
     id: "scanned-appendix", title: "ملحق المسح · Scanned survey appendix.pdf", status: "unavailable",
-    issue: "Original unavailable", detail: "The original copy is missing from this notebook.",
+    issue: "No saved copy", detail: "The original copy is missing from this notebook.",
   },
   {
     id: "transect", title: "Estuary transect.pdf", status: "unavailable",
@@ -131,7 +141,7 @@ export const sampleNotebooks: SampleNotebook[] = [
     notes: [
       { id: initialAnswer.id, title: "North pool cooling", origin: { id: "tidepool", title: "Afternoon tidepool survey" },
         message: initialAnswer },
-      { id: "sample-reminder", title: "Before the next survey", message: {
+      { id: "sample-reminder", title: "Before the next survey", example: true, message: {
         id: "reminder", role: "answer", paragraphs: [{ text: "Bring the depth marker so measurements are comparable." }],
       } },
       { id: "sample-tides", title: "Questions for the tide tables", message: {

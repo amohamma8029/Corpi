@@ -88,12 +88,6 @@ export function Textarea({ className, ...props }: ComponentProps<"textarea">) {
   )} />;
 }
 
-export function CorpiMark() {
-  return <svg aria-hidden="true" viewBox="0 0 32 32">
-    <path fill="currentColor" d="M3 8 20 2l9 4-17 6v14l-9-4zM15 14l14-5v5l-9 3v6l9-3v5l-14 5z" />
-  </svg>;
-}
-
 export function Icon({ name }: { name: keyof typeof iconPaths }) {
   return <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none"
     stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round">
@@ -116,8 +110,10 @@ const iconPaths = {
   book: "M5 4h11a2 2 0 0 1 2 2v14H7a3 3 0 0 1 0-6h11M5 4v11",
   read: "M12 7c-2-2-5-3-9-2v13c4-1 7 0 9 2 2-2 5-3 9-2V5c-4-1-7 0-9 2zm0 0v13",
   bookmark: "M6 4h12v16l-6-4-6 4z",
-  note: "M6 4h9l3 3v13H6zM15 4v3h3M9 11h6M9 15h6",
-  chat: "M5 6.5h14v9H10l-4 3v-3H5z",
+  note: "M4 2h10l6 6v14H4zM14 2v6h6M8 12h8M8 16h5",
+  missing: "M4 3h10l6 6v12H4zM14 3v6h6M9 15h6",
+  stopped: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v6m0 4v.2",
+  chat: "M4 5h16v11H11l-5 4v-4H4zM8 9h8m-8 3h4",
   search: "M16 16l4 4m-2-9a7 7 0 1 1-14 0 7 7 0 0 1 14 0Z",
   paperclip: "m20 11-8.5 8.5a5 5 0 0 1-7-7L14 3a3.5 3.5 0 0 1 5 5l-9.5 9.5a1.5 1.5 0 0 1-2-2l8-8",
   close: "m6 6 12 12M18 6 6 18",
@@ -137,7 +133,6 @@ function NotebookCover({ id }: { id: string }) {
   return <svg className="notebook-cover" viewBox="0 0 44 58" aria-hidden="true">
     <rect width="44" height="58" fill={color} />
     <path d={drawing} fill="none" stroke={ink} strokeWidth="1.6" />
-    <path d="M6 9h17M6 12h10" stroke="white" strokeWidth="1.5" />
   </svg>;
 }
 
@@ -149,13 +144,20 @@ export function NotebookSelect({ items, value, onChange, disabled, onCreate }: {
   onCreate?: () => void;
 }) {
   const creating = useRef(false);
-  const ordered = [...items.filter(item => item.id === value), ...items.filter(item => item.id !== value)];
+  const current = items.find(item => item.id === value);
+  const destinations = items.filter(item => item.id !== value);
+  const option = (item: typeof items[number]) => <Select.Item key={item.id} value={item.id} className="notebook-option">
+    <NotebookCover id={item.id} />
+    <span>{item.id === value ? <small aria-hidden="true">Current notebook</small> : null}
+      <Select.ItemText><span dir="auto">{item.title}</span></Select.ItemText></span>
+    <Select.ItemIndicator asChild><span><Icon name="check" /></span></Select.ItemIndicator>
+  </Select.Item>;
   return <Select.Root value={value} onValueChange={id => {
     if (id === "new-notebook" && onCreate) creating.current = true;
     else onChange(id);
   }} disabled={disabled || items.length === 0}>
     <Select.Trigger id="notebook-select" data-ui="select" data-notebook-id={value} aria-label="Open notebook"
-      title={items.find((item) => item.id === value)?.title} className="notebook-switcher">
+      title={current?.title} className="notebook-switcher">
       {value ? <NotebookCover id={value} /> : <span className="notebook-switcher__mark"><Icon name="book" /></span>}
       <span className="notebook-switcher__text">
         <span dir="auto"><Select.Value placeholder={items.length ? "Choose a notebook" : "Notebooks"} /></span>
@@ -163,7 +165,7 @@ export function NotebookSelect({ items, value, onChange, disabled, onCreate }: {
       <Select.Icon asChild><span><Icon name="chevron" /></span></Select.Icon>
     </Select.Trigger>
     <Select.Portal>
-      <Select.Content position="popper" align="start" sideOffset={6} className="notebook-options"
+      <Select.Content position="popper" align="start" sideOffset={12} className="notebook-options"
         onCloseAutoFocus={event => {
           if (!creating.current) return;
           event.preventDefault();
@@ -171,12 +173,11 @@ export function NotebookSelect({ items, value, onChange, disabled, onCreate }: {
           onCreate?.();
         }}>
         <Select.Viewport>
-          {ordered.map((item) => <Select.Item key={item.id} value={item.id} className="notebook-option">
-            <NotebookCover id={item.id} />
-            <span>{item.id === value ? <small aria-hidden="true">Current notebook</small> : null}
-              <Select.ItemText><span dir="auto">{item.title}</span></Select.ItemText></span>
-            <Select.ItemIndicator asChild><span><Icon name="check" /></span></Select.ItemIndicator>
-          </Select.Item>)}
+          {current && option(current)}
+          {destinations.length ? <Select.Group>
+            <Select.Label className="notebook-destinations">Switch to</Select.Label>
+            {destinations.map(option)}
+          </Select.Group> : null}
           {onCreate ? <Select.Item id="new-notebook-toggle" value="new-notebook" className="notebook-option">
             <Icon name="plus" /><Select.ItemText>New notebook</Select.ItemText>
           </Select.Item> : null}

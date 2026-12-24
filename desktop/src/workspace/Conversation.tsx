@@ -1,10 +1,10 @@
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { MessageContent, type CitationAttachments, type Message, type OpenCitation } from "./ChatEvidence";
-import { ChatIcon } from "./ChatIcons";
+import { ChatBookAvatar, ChatIcon } from "./ChatIcons";
 import { ChatNotes, type Note } from "./ChatNotes";
 import { Composer, type AttachmentPicker } from "./Composer";
 import type { ComposerModels } from "./ComposerModel";
-import { Button, CorpiMark, Icon } from "./ui";
+import { Button, Icon } from "./ui";
 import "./chat.css";
 
 export type { Citation, Message } from "./ChatEvidence";
@@ -121,7 +121,7 @@ export function Conversation({ title, conversations, conversationId, onConversat
 
   return <section className="notebook-chat" aria-label="Conversation" data-notes-open={notesOpen}>
     <header className="notebook-chat__header">
-      <h1 className="notebook-chat__subject" title={title}>
+      <h1 className="notebook-chat__subject" title={title} aria-label={title}>
         <span dir="auto">{title}</span>
         {conversations.length > 1 ? <>
           <Icon name="chevron" />
@@ -154,9 +154,7 @@ export function Conversation({ title, conversations, conversationId, onConversat
           return <article key={message.id} className={`chat-message chat-message--${message.role}`}
             aria-label={message.role === "question" ? "Your message" : "Corpi reply"}
             data-message-id={message.id} tabIndex={message.role === "answer" ? -1 : undefined}>
-            <div className="chat-message__author">{message.role === "answer" ? <CorpiMark /> : null}
-              {message.role === "question" ? "You" : "Corpi"}
-            </div>
+            {message.role === "answer" ? <div className="chat-message__author"><ChatBookAvatar /> Corpi</div> : null}
             <MessageContent message={message} onCitation={onCitation} draftSources={draftSources} />
             {message.attachments?.length ? <ul className="chat-files" aria-label="Attached PDFs">
               {message.attachments.map((source) => <li key={source.id}><Icon name="note" /> <bdi>{source.title}</bdi></li>)}
