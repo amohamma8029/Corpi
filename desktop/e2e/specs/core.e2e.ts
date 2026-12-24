@@ -173,16 +173,28 @@ async function importPdf(fixture: PdfFixture) {
   });
 }
 
+async function clickFileControl(selector: string) {
+  // Expanded details can push another row outside the nested Files scroller.
+  // Let scrolling settle before asking WebDriver to perform the actual click.
+  await browser.execute((target) => {
+    document.querySelector(target)!.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+  }, selector);
+  await browser.waitUntil(() => browser.execute((target) => {
+    const button = document.querySelector<HTMLButtonElement>(target);
+    if (!button || button.disabled) return false;
+    const rect = button.getBoundingClientRect();
+    return button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+  }, selector), { timeout: 5000, timeoutMsg: `File control is covered or outside the visible list: ${selector}` });
+  await $(selector).click();
+}
+
 async function openPdf(filename: string) {
-  const buttons = await $$("button[data-ui='source']");
-  for (const button of buttons) {
-    if ((await button.getAttribute("aria-label")) === `File actions for ${filename}`) {
-      if (await button.getAttribute("aria-expanded") !== "true") await button.click();
-      break;
-    }
-  }
+  const actions = `button[data-ui="source"][aria-label="File actions for ${filename}"]`;
+  if (await $(actions).getAttribute("aria-expanded") !== "true") await clickFileControl(actions);
   await waitForSavedImport(filename);
-  await $(".import-list").$("button=Open").click();
+  const open = ".import-list button[data-pdf-open]";
+  await expect($(open)).toHaveText("Open");
+  await clickFileControl(open);
   await $("[data-testid='pdf-viewer']").waitForDisplayed();
   await $("[data-testid='pdf-viewer'] h2").waitForDisplayed();
   // WebKitGTK's rendered-text endpoint reports empty text for this clipped
