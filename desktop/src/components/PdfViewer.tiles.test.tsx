@@ -4,8 +4,9 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { PdfViewer } from "./PdfViewer";
 
 const control = vi.hoisted(() => ({
-  active: 0, maximum: 0, workers: 0, maximumWorkers: 0, started: 0, failPage: 0, holdNext: false,
-  calls: [] as { page: number; canvas: HTMLCanvasElement; transform: number[]; viewport: { width: number; height: number } }[],
+  active: 0, maximum: 0, workers: 0, maximumWorkers: 0, started: 0, failPage: 0,
+  holdNext: false, holdThumbnail: false, viewportWidth: 600, viewportHeight: 400, pdfWidth: 1700, pdfHeight: 1700,
+  calls: [] as { page: number; canvas: HTMLCanvasElement; transform?: number[]; viewport: { width: number; height: number } }[],
   pending: [] as { finish: () => void; cancel: ReturnType<typeof vi.fn> }[],
   events: [] as string[], observers: [] as (() => void)[],
 }));
@@ -20,15 +21,16 @@ vi.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
   getDocument: () => ({
     destroy: async () => { control.events.push("destroy"); },
     promise: Promise.resolve({ numPages: 3, getPage: async (page: number) => ({
-      getViewport: ({ scale }: { scale: number }) => ({ width: 1700 * scale, height: 1700 * scale }),
+      getViewport: ({ scale }: { scale: number }) => ({ width: control.pdfWidth * scale, height: control.pdfHeight * scale }),
       render: (options: (typeof control.calls)[number]) => {
         control.active++;
         control.maximum = Math.max(control.maximum, control.active);
         control.calls.push({ ...options, page });
         let promise: Promise<void>;
         const cancel = vi.fn(() => { control.events.push("cancel"); });
-        if (control.holdNext) {
+        if (control.holdNext || (control.holdThumbnail && !options.transform)) {
           control.holdNext = false;
+          if (!options.transform) control.holdThumbnail = false;
           promise = new Promise<void>((finish) => { control.pending.push({ finish, cancel }); });
         } else promise = control.failPage === page ? Promise.reject(new Error("Selected page failed")) : Promise.resolve();
         return { cancel, promise: promise.finally(() => { control.active--; control.events.push("settled"); }) };
@@ -50,7 +52,8 @@ async function ready() {
 }
 
 beforeEach(() => {
-  Object.assign(control, { active: 0, maximum: 0, workers: 0, maximumWorkers: 0, started: 0, failPage: 0, holdNext: false,
+  Object.assign(control, { active: 0, maximum: 0, workers: 0, maximumWorkers: 0, started: 0, failPage: 0,
+    holdNext: false, holdThumbnail: false, viewportWidth: 600, viewportHeight: 400, pdfWidth: 1700, pdfHeight: 1700,
     calls: [], pending: [], events: [], observers: [] });
   loadBytes.mockReset().mockResolvedValue(new Uint8Array([37, 80, 68, 70]));
   Object.defineProperties(HTMLDialogElement.prototype, {
@@ -59,10 +62,10 @@ beforeEach(() => {
   });
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({} as CanvasRenderingContext2D);
   vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (this: HTMLElement) {
-    return this.classList.contains("pdf-viewer__page") ? 600 : 0;
+    return this.classList.contains("pdf-viewer__page") ? control.viewportWidth : 0;
   });
   vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLElement) {
-    return this.classList.contains("pdf-viewer__page") ? 400 : 0;
+    return this.classList.contains("pdf-viewer__page") ? control.viewportHeight : 0;
   });
   vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
     const host = this.dataset.testid === "pdf-tile-surface" ? this.parentElement : null;
@@ -95,7 +98,7 @@ it("paints only bounded visible tiles, in global coordinates, through one serial
   expect(control.workers).toBe(1);
   expect(control.started).toBe(1);
   expect(control.calls.every(({ canvas }) => canvas.width <= 512 && canvas.height <= 512)).toBe(true);
-  expect(control.calls.some(({ transform }) => transform.join() === "1,0,0,1,-512,0")).toBe(true);
+  expect(control.calls.some(({ transform }) => transform?.join() === "1,0,0,1,-512,0")).toBe(true);
   expect(control.calls.every(({ viewport }) => viewport.width === 1700 * window.devicePixelRatio)).toBe(true);
 });
 
@@ -238,4 +241,157 @@ it("waits for the old saved import's worker to stop before creating its successo
   await ready();
   expect(control.started).toBe(2);
   expect(control.maximumWorkers).toBe(1);
+});
+
+it("fits the full page to the inline panel, preserves focus, and opens the reader from the painted page", async () => {
+  control.pdfWidth = 1200;
+  control.pdfHeight = 1800;
+  const onPageChange = vi.fn();
+  const onOpenReader = vi.fn();
+  const onClose = vi.fn();
+  const onThumbnail = vi.fn();
+  const view = render(<input aria-label="Find a passage" />);
+  const input = screen.getByRole("textbox");
+  input.focus();
+  view.rerender(<>
+    <input aria-label="Find a passage" />
+    <PdfViewer {...props} inline initialPage={2} onPageChange={onPageChange} onOpenReader={onOpenReader}
+      onClose={onClose} onThumbnail={onThumbnail} />
+  </>);
+  await ready();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(document.activeElement).toBe(input);
+  expect(screen.getByRole("region", { name: "PDF preview" })).toBeTruthy();
+  expect(screen.getByText("2 of 3")).toBeTruthy();
+  expect(parseFloat(surface().style.width)).toBeCloseTo(400 * 1200 / 1800);
+  expect(parseFloat(surface().style.height)).toBeCloseTo(400);
+  expect(onPageChange.mock.calls).toEqual([[2, 3]]);
+  expect(onThumbnail).not.toHaveBeenCalled();
+  expect(control.calls.every(({ transform }) => transform !== undefined)).toBe(true);
+
+  const openReader = screen.getByRole("button", { name: "Open reader" });
+  fireEvent.click(openReader);
+  expect(onOpenReader).toHaveBeenCalledWith(2, openReader);
+  openReader.focus();
+  expect(fireEvent.keyDown(openReader, { key: "Tab" })).toBe(true);
+  control.viewportWidth = 150;
+  control.viewportHeight = 700;
+  act(() => { for (const callback of control.observers) callback(); });
+  await ready();
+  expect(parseFloat(surface().style.width)).toBeCloseTo(150);
+  expect(parseFloat(surface().style.height)).toBeCloseTo(225);
+  expect(document.activeElement).toBe(openReader);
+  expect(onPageChange.mock.calls).toEqual([[2, 3]]);
+  expect(loadBytes).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByRole("button", { name: "Close preview" }));
+  expect(onClose).toHaveBeenCalledOnce();
+  input.focus();
+  view.rerender(<input aria-label="Find a passage" />);
+  expect(document.activeElement).toBe(input);
+});
+
+it("reports no page or reader destination for a cancelled or failed inline paint", async () => {
+  control.holdNext = true;
+  control.failPage = 3;
+  const onPageChange = vi.fn();
+  const onOpenReader = vi.fn();
+  render(<PdfViewer {...props} inline initialPage={2} onPageChange={onPageChange} onOpenReader={onOpenReader} />);
+  await waitFor(() => expect(control.pending).toHaveLength(1));
+  const openReader = screen.getByRole("button", { name: "Open reader" });
+  expect(openReader.getAttribute("aria-disabled")).toBe("true");
+  fireEvent.click(openReader);
+  fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+  expect(control.pending[0].cancel).toHaveBeenCalled();
+  await act(async () => { control.pending[0].finish(); });
+  expect((await screen.findByRole("alert")).textContent).toBe("Selected page failed");
+  fireEvent.click(openReader);
+  expect(onPageChange).not.toHaveBeenCalled();
+  expect(onOpenReader).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Previous page" }));
+  await ready();
+  expect(onPageChange.mock.calls).toEqual([[2, 3]]);
+  expect(openReader.getAttribute("aria-disabled")).toBe("false");
+});
+
+it("does not report an inline page until it has room to paint", async () => {
+  control.viewportWidth = 0;
+  const onPageChange = vi.fn();
+  render(<PdfViewer {...props} inline onPageChange={onPageChange} />);
+  await waitFor(() => expect(screen.getByText("1 of 3")).toBeTruthy());
+  expect(control.calls).toHaveLength(0);
+  expect(onPageChange).not.toHaveBeenCalled();
+  control.viewportWidth = 200;
+  act(() => { for (const callback of control.observers) callback(); });
+  await ready();
+  expect(onPageChange).toHaveBeenCalledWith(1, 3);
+});
+
+it("makes a full-page thumbnail after a successful overlay paint using its existing worker", async () => {
+  control.pdfWidth = 1000;
+  control.pdfHeight = 2200;
+  const image = "data:image/png;base64,thumbnail";
+  const encode = vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockImplementation(function (this: HTMLCanvasElement) {
+    expect(this.width).toBeLessThanOrEqual(96);
+    expect(this.height).toBe(144);
+    expect(this.isConnected).toBe(false);
+    return image;
+  });
+  const onPageChange = vi.fn();
+  const onThumbnail = vi.fn();
+  render(<PdfViewer {...props} initialPage={2} onPageChange={onPageChange} onThumbnail={onThumbnail} />);
+  await ready();
+  await waitFor(() => expect(onThumbnail).toHaveBeenCalledWith(2, image));
+  expect(onPageChange.mock.invocationCallOrder[0]).toBeLessThan(onThumbnail.mock.invocationCallOrder[0]);
+  expect(encode).toHaveBeenCalledWith("image/png");
+  const capture = control.calls.find(({ transform }) => !transform)!;
+  expect(capture.page).toBe(2);
+  expect(capture.viewport.width / capture.viewport.height).toBeCloseTo(1000 / 2200);
+  expect(capture.canvas.width).toBe(0);
+  expect(capture.canvas.height).toBe(0);
+  expect(control.maximum).toBe(1);
+  expect(control.started).toBe(1);
+  expect(loadBytes).toHaveBeenCalledTimes(1);
+
+  fireEvent.click(screen.getByRole("button", { name: "Zoom in" }));
+  await ready();
+  expect(encode).toHaveBeenCalledTimes(1);
+  expect(onPageChange).toHaveBeenCalledTimes(1);
+});
+
+it("cancels an in-flight thumbnail on close, cleans up its canvas, and discards late output", async () => {
+  control.holdThumbnail = true;
+  const encode = vi.spyOn(HTMLCanvasElement.prototype, "toDataURL");
+  const onThumbnail = vi.fn();
+  const view = render(<PdfViewer {...props} onThumbnail={onThumbnail} />);
+  await ready();
+  await waitFor(() => expect(control.pending).toHaveLength(1));
+  const capture = control.calls.find(({ transform }) => !transform)!;
+  view.unmount();
+  expect(control.pending[0].cancel).toHaveBeenCalled();
+  expect(control.events).not.toContain("destroy");
+  await act(async () => { control.pending[0].finish(); });
+  await waitFor(() => expect(control.workers).toBe(0));
+  expect(capture.canvas.width).toBe(0);
+  expect(capture.canvas.height).toBe(0);
+  expect(encode).not.toHaveBeenCalled();
+  expect(onThumbnail).not.toHaveBeenCalled();
+});
+
+it("waits for a cancelled thumbnail before painting the next overlay page", async () => {
+  control.holdThumbnail = true;
+  const image = "data:image/png;base64,thumbnail";
+  const encode = vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue(image);
+  const onThumbnail = vi.fn();
+  render(<PdfViewer {...props} onThumbnail={onThumbnail} />);
+  await ready();
+  await waitFor(() => expect(control.pending).toHaveLength(1));
+  fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+  expect(control.pending[0].cancel).toHaveBeenCalled();
+  expect(control.calls.every(({ page }) => page === 1)).toBe(true);
+  await act(async () => { control.pending[0].finish(); });
+  await ready();
+  await waitFor(() => expect(onThumbnail.mock.calls).toEqual([[2, image]]));
+  expect(encode).toHaveBeenCalledTimes(1);
+  expect(control.maximum).toBe(1);
+  expect(control.started).toBe(1);
 });
