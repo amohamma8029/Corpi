@@ -48,13 +48,20 @@ it("keeps another model's independent download available without switching the n
   expect(screen.getByRole("combobox", { name: "Local model" })).toHaveProperty("value", model.profile_id);
 });
 
-it("shows progress and sends cancellation for the exact installation generation", async () => {
+it("refreshes download progress on reopening and cancels the current installation generation", async () => {
   const downloading = { ...model, state: "downloading", generation: 3, received_bytes: 5_000_000, can_retry: false, can_cancel: true };
   vi.mocked(listModels).mockResolvedValue([downloading]);
-  render(<ModelSettings connection={connection} notebookId="one" />);
+  const view = render(<ModelSettings connection={connection} notebookId="one" />);
   expect(await screen.findByText("Downloading: 5.0 MB received")).toBeTruthy();
+  view.unmount();
+  expect(cancelModelSetup).not.toHaveBeenCalled();
+  const current = { ...downloading, received_bytes: 12_000_000 };
+  vi.mocked(listModels).mockResolvedValue([current]);
+  render(<ModelSettings connection={connection} notebookId="one" />);
+  expect(await screen.findByText("Downloading: 12.0 MB received")).toBeTruthy();
+  expect(setupModel).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "Cancel download" }));
-  await waitFor(() => expect(cancelModelSetup).toHaveBeenCalledWith(connection, downloading));
+  await waitFor(() => expect(cancelModelSetup).toHaveBeenCalledWith(connection, current));
 });
 
 it("explains that a notebook rebuild preserves current search", async () => {
