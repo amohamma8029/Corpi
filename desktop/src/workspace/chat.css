@@ -41,10 +41,10 @@
   gap: 10px;
   min-width: 0;
   margin: 0;
-  font-size: clamp(22px, 4.2vw, 32px);
+  font-size: 32px;
   font-weight: 620;
-  line-height: 1.125;
-  letter-spacing: -0.035em;
+  line-height: 1.13;
+  letter-spacing: -0.045em;
 }
 .notebook-chat__subject span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .notebook-chat__subject svg { flex: none; width: 14px; color: var(--chat-muted); }
@@ -350,9 +350,9 @@
 .chat-copy p { font-size: 0.85rem; }
 .chat-copy textarea { width: 100%; max-height: 45vh; resize: vertical; }
 
-@media (max-width: 750px) {
+@media (max-width: 740px) {
   .notebook-chat { --chat-inset: 16px; --chat-top: 19px; --chat-bottom: 12px; }
-  .notebook-chat[data-notes-open="true"] { grid-template-columns: minmax(0, 1fr) min(38%, clamp(210px, 35vw, 310px)); }
+  .notebook-chat__subject { font-size: clamp(22px, 4.2vw, 28px); }
   .chat-notes { --notes-inset: 12px; }
   .chat-notes__header { min-height: 73px; }
   .chat-notes__header h2 { font-size: 16px; }
