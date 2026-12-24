@@ -398,12 +398,35 @@ it("keeps sample passage search inside Library and restores the exact result and
   expect(fetch).not.toHaveBeenCalled();
 });
 
-it("offers keyboard-copyable answer text and preserves model and effort changes without leaving the draft", () => {
+it("copies only the answer on request and confirms success without opening a dialog", async () => {
+  vi.useFakeTimers();
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  render(<WorkspacePreview />);
+  const reply = within(screen.getAllByRole("article", { name: "Corpi reply" })[0]);
+  const copy = reply.getByRole("button", { name: "Copy answer" });
+  expect(writeText).not.toHaveBeenCalled();
+  await act(async () => { fireEvent.click(copy); });
+  expect(writeText).toHaveBeenCalledExactlyOnceWith([
+    "The north pool cooled by five degrees. The field report records 21 °C at the first visit and 16 °C in the afternoon.",
+    "Both readings were taken at the same depth, so they’re comparable.",
+    "An older notebook entry mentions wind. I’d leave that detail out of the field notes.",
+  ].join("\n\n"));
+  expect(reply.getByRole("button", { name: "Copied" })).toBe(copy);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  act(() => vi.advanceTimersByTime(1600));
+  expect(reply.getByRole("button", { name: "Copy answer" })).toBe(copy);
+});
+
+it("selects the answer for manual copying if access is denied and keeps the draft intact", async () => {
+  const writeText = vi.fn().mockRejectedValue(new DOMException("Denied", "NotAllowedError"));
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
   render(<WorkspacePreview />);
   const reply = screen.getAllByRole("article", { name: "Corpi reply" })[0];
   const copy = within(reply).getByRole("button", { name: "Copy answer" });
   fireEvent.click(copy);
-  const dialog = screen.getByRole("dialog", { name: "Copy answer" });
+  const dialog = await screen.findByRole("dialog", { name: "Copy answer" });
+  expect(writeText).toHaveBeenCalledOnce();
   const text = within(dialog).getByRole<HTMLTextAreaElement>("textbox", { name: "Answer text" });
   expect(text.readOnly).toBe(true);
   expect(text.value).toContain("The north pool cooled by five degrees.");
