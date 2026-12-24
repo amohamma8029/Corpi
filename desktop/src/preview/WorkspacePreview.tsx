@@ -158,7 +158,10 @@ export function WorkspacePreview() {
       const entry: Reading = { sourceId: pdf.id, importId: pdf.id, filename: pdf.title, page, pages };
       const previous = current[0];
       if (previous?.importId === pdf.id && previous.page === page && previous.pages === pages) return items;
-      return { ...items, [owner]: [entry, ...current.filter((item) => item.importId !== pdf.id)] };
+      const next = [entry, ...current.filter((item) => item.importId !== pdf.id)];
+      // Retain the full Last opened order, but only the visible cards need images.
+      if (next[3]?.thumbnail) next[3] = { ...next[3], thumbnail: undefined };
+      return { ...items, [owner]: next };
     });
   }
 
@@ -166,8 +169,8 @@ export function WorkspacePreview() {
     if (!reader) return;
     const { notebookId: owner, pdf } = reader;
     setHistory((items) => ({
-      ...items, [owner]: (items[owner] ?? []).map((entry) =>
-        entry.importId === pdf.id && entry.page === page ? { ...entry, thumbnail } : entry),
+      ...items, [owner]: (items[owner] ?? []).map((entry, index) =>
+        index === 0 && entry.importId === pdf.id && entry.page === page ? { ...entry, thumbnail } : entry),
     }));
   }
 
