@@ -29,6 +29,8 @@ export function ProviderSettings({ connection }: { connection: CoreConnection })
   const [status, setStatus] = useState<string | null>(null);
   const [modelWarning, setModelWarning] = useState<string | null>(null);
   const [showSetup, setShowSetup] = useState(false);
+  const [query, setQuery] = useState("");
+  const providerSearch = useRef<HTMLInputElement>(null);
   const providerEntry = useRef<HTMLButtonElement>(null);
   const setupTitle = useRef<HTMLHeadingElement>(null);
   const moveFocus = useRef(false);
@@ -164,28 +166,47 @@ export function ProviderSettings({ connection }: { connection: CoreConnection })
     }
   }
 
-  if (!settings) {
-    return (
-      <section aria-label="Generation provider settings" className="provider-panel">
-        <h2>Remote</h2>
-        <p role={error ? "alert" : "status"}>{error ?? "Loading provider settings…"}</p>
-      </section>
-    );
-  }
+  if (!showSetup || !settings) {
+    const providerName = settings?.provider_label.toLowerCase() ?? "";
+    const terms = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
+    const matchesProvider = terms.every((term) => providerName.includes(term));
 
-  if (!showSetup) {
     return (
-      <section aria-label="Generation provider settings" className="provider-panel">
-        <h2>Remote</h2>
-        <Button ref={providerEntry} variant="quiet" className="provider-entry"
-          aria-labelledby="provider-entry-name" aria-describedby="provider-entry-state" onClick={() => openSetup(true)}>
-          <GeminiMark />
-          <span className="provider-entry__name">
-            <strong id="provider-entry-name">{settings.provider_label}</strong>
-            <small id="provider-entry-state">{settings.credential_configured ? "API key saved" : "Setup needed"}</small>
-          </span>
-          <Icon name="next" />
-        </Button>
+      <section aria-label="Generation provider settings" className="provider-panel provider-directory">
+        <label className="provider-search">
+          <span className="visually-hidden">Search providers</span>
+          <Icon name="search" />
+          <input ref={providerSearch} type="search" value={query} placeholder="Search providers…"
+            disabled={!settings} onChange={(event) => setQuery(event.currentTarget.value)} />
+        </label>
+        {settings && matchesProvider ? (
+          <section aria-labelledby="provider-remote-heading">
+            <h2 id="provider-remote-heading">Remote</h2>
+            <Button ref={providerEntry} variant="quiet" className="provider-entry"
+              aria-labelledby="provider-entry-name" aria-describedby="provider-entry-state" onClick={() => openSetup(true)}>
+              <GeminiMark />
+              <strong id="provider-entry-name">{settings.provider_label}</strong>
+              <Icon name="next" />
+              <small id="provider-entry-state" className="provider-entry__state">
+                {settings.credential_configured ? "API key saved" : "Setup needed"}
+              </small>
+            </Button>
+          </section>
+        ) : null}
+        {settings ? (
+          <>
+            <p role="status" className={matchesProvider ? "visually-hidden" : "provider-hint"}>
+              {matchesProvider ? "1 provider found." : "No matching providers."}
+            </p>
+            {!matchesProvider ? (
+              <Button variant="quiet" size="compact" className="provider-clear" onClick={() => {
+                setQuery("");
+                providerSearch.current?.focus();
+              }}>Clear search</Button>
+            ) : null}
+            <p className="provider-hint">{settings.provider_label} is the only supported generation provider.</p>
+          </>
+        ) : !error ? <p role="status">Loading provider settings…</p> : null}
         {error ? <p role="alert">{error}</p> : null}
         {status ? <p role="status">{status}</p> : null}
       </section>
@@ -210,14 +231,12 @@ export function ProviderSettings({ connection }: { connection: CoreConnection })
   }
 
   return (
-    <section aria-label="Generation provider settings" className="provider-panel">
+    <section aria-label="Generation provider settings" className="provider-panel provider-setup">
       <Button variant="quiet" size="compact" className="provider-back" onClick={() => openSetup(false)}>
         <Icon name="previous" />
         Back to providers
       </Button>
       <h2 className="provider-title" ref={setupTitle} tabIndex={-1}><GeminiMark /> {settings.provider_label}</h2>
-      {error ? <p role="alert">{error}</p> : null}
-      {status ? <p role="status">{status}</p> : null}
 
       <section aria-labelledby="provider-access-heading" className="provider-access">
         <h3 id="provider-access-heading">Access</h3>
@@ -261,17 +280,6 @@ export function ProviderSettings({ connection }: { connection: CoreConnection })
             ) : null}
           </div>
         )}
-
-        <label htmlFor="provider-free-tier-consent" className="provider-consent">
-          <input
-            id="provider-free-tier-consent"
-            type="checkbox"
-            checked={acknowledged}
-            disabled={busy}
-            onChange={(event) => setAcknowledged(event.currentTarget.checked)}
-          />
-          I understand that Google&apos;s Gemini free tier may use prompts and responses to improve its products.
-        </label>
       </section>
 
       {keyReady ? (
@@ -364,34 +372,51 @@ export function ProviderSettings({ connection }: { connection: CoreConnection })
         <p>Enter a provider key to load its available models.</p>
       )}
 
-      <div className="settings-inline provider-actions">
-        <Button variant="primary" disabled={busy || !acknowledged} onClick={save}>
-          {busy ? "Saving…" : "Save provider settings"}
-        </Button>
-        <Button disabled={busy || !keyReady} onClick={() => void testConnection()}>
-          Test connection
-        </Button>
-        {settings.credential_configured ? (
-          <Button
-            variant="quiet"
+      <section className="provider-sharing" aria-labelledby="provider-sharing-heading">
+        <h3 id="provider-sharing-heading">Free-tier data use</h3>
+        <label htmlFor="provider-free-tier-consent" className="provider-consent">
+          <input
+            id="provider-free-tier-consent"
+            type="checkbox"
+            checked={acknowledged}
             disabled={busy}
-            onClick={() => void action(
-              () => clearProviderCredential(connection).then((next) => {
-                setEditingKey(false);
-                return next;
-              }),
-              "Provider key removed.",
-            )}
-          >
-            Remove key
-          </Button>
-        ) : null}
-      </div>
+            onChange={(event) => setAcknowledged(event.currentTarget.checked)}
+          />
+          I understand that Google&apos;s Gemini free tier may use prompts and responses to improve its products.
+        </label>
+      </section>
 
-      <small>
-        Free-tier rate limits apply to supported models. If the provider reports high demand,
-        retry later or choose another supported model.
-      </small>
+      <footer className="provider-footer">
+        {error ? <p role="alert">{error}</p> : null}
+        {status ? <p role="status">{status}</p> : null}
+        <div className="settings-inline">
+          <Button variant="primary" disabled={busy || !acknowledged} onClick={save}>
+            {busy ? "Saving…" : "Save provider settings"}
+          </Button>
+          <Button disabled={busy || !keyReady} onClick={() => void testConnection()}>
+            Test connection
+          </Button>
+          {settings.credential_configured ? (
+            <Button
+              variant="quiet"
+              disabled={busy}
+              onClick={() => void action(
+                () => clearProviderCredential(connection).then((next) => {
+                  setEditingKey(false);
+                  return next;
+                }),
+                "Provider key removed.",
+              )}
+            >
+              Remove key
+            </Button>
+          ) : null}
+        </div>
+        <small>
+          Free-tier rate limits apply to supported models. If the provider reports high demand,
+          retry later or choose another supported model.
+        </small>
+      </footer>
     </section>
   );
 }

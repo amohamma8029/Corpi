@@ -16,8 +16,8 @@ export function SettingsPage({ connection, storage }: {
   const [section, setSection] = useState<(typeof settingsSections)[number]["id"]>("settings-providers");
 
   return (
-    <div className="settings-page">
-      <header className="settings-page__header"><h1>Settings</h1></header>
+    <section className="settings-page" aria-labelledby="settings-page-title">
+      <header className="settings-page__header"><h1 id="settings-page-title">Settings</h1></header>
       <nav aria-label="Settings sections" className="settings-page__nav">
         {settingsSections.map(({ id, label }) => (
           <Button key={id} variant="quiet" size="compact" aria-controls={id}
@@ -56,10 +56,13 @@ export function SettingsPage({ connection, storage }: {
             </dl>
           ) : <p role="status">Storage information is unavailable.</p>}
           <p>Shared PDFs count once. Database and search data aren’t included.</p>
-          <p>Notebook backup and restore aren’t available yet.</p>
+          <div className="settings-storage__backup">
+            <h3>Backup and restore</h3>
+            <p>Notebook backup and restore aren’t available yet.</p>
+          </div>
         </section>
       </div>
-    </div>
+    </section>
   );
 }
 
