@@ -85,7 +85,7 @@ export function SearchProgress({ connection, sourceId }: { connection: CoreConne
     </div>
     {progress.filename ? <p dir="auto">Saved PDF: {progress.filename} · {progress.pdf_role === "pending" ? "Pending replacement" : progress.pdf_role === "current" ? "Current saved version" : "Previous saved version"}</p> : null}
     {progress.profile_id ? <small>Search model: {modelName(progress.profile_id)}</small> : null}
-    {needsModel ? <p>Open Local search settings in Sources to download the model.</p> : null}
+    {needsModel ? <p>Open Search options in the Library search bar to download the model.</p> : null}
     {!ready && progress.total_chunks > 0 ? <>
       <progress value={progress.completed_chunks} max={progress.total_chunks} aria-label="Text pieces embedded" />
       <p>{progress.completed_chunks} of {progress.total_chunks} text pieces embedded</p>

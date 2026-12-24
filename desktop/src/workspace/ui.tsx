@@ -20,7 +20,7 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-import type { ComponentProps } from "react";
+import { useRef, type ComponentProps } from "react";
 import * as Select from "@radix-ui/react-select";
 import { Slot } from "@radix-ui/react-slot";
 import { cva, type VariantProps } from "class-variance-authority";
@@ -102,6 +102,12 @@ export function Icon({ name }: { name: keyof typeof iconPaths }) {
 }
 
 const iconPaths = {
+  library: "M3 4v16M7 4v16M11 4v16M14 5l4-1 4 15-4 1z",
+  settings: "M10 3h4l.6 2.5 2 .9L19 5.2l2 3.6-2 1.7v3l2 1.7-2 3.6-2.4-1.2-2 .9L14 21h-4l-.6-2.5-2-.9L5 18.8l-2-3.6 2-1.7v-3L3 8.8l2-3.6 2.4 1.2 2-.9zM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0",
+  bell: "M4 17h16c-2-3-2-5-2-7a6 6 0 0 0-12 0c0 2 0 4-2 7zm6 3q2 2 4 0",
+  eye: "M2 12Q12-3 22 12Q12 27 2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0",
+  sort: "M3 5h12M3 10h9M3 15h6M18 6v14m-4-4 4 4 4-4",
+  more: "M5 12h.1M12 12h.1M19 12h.1",
   check: "m5 12 4 4L19 6",
   chevron: "m7 10 5 5 5-5",
   previous: "m14 6-6 6 6 6",
@@ -135,30 +141,45 @@ function NotebookCover({ id }: { id: string }) {
   </svg>;
 }
 
-export function NotebookSelect({ items, value, onChange, disabled }: {
+export function NotebookSelect({ items, value, onChange, disabled, onCreate }: {
   items: readonly { id: string; title: string }[];
   value: string;
   onChange: (id: string) => void;
   disabled?: boolean;
+  onCreate?: () => void;
 }) {
-  return <Select.Root value={value} onValueChange={onChange} disabled={disabled || items.length === 0}>
+  const creating = useRef(false);
+  const ordered = [...items.filter(item => item.id === value), ...items.filter(item => item.id !== value)];
+  return <Select.Root value={value} onValueChange={id => {
+    if (id === "new-notebook" && onCreate) creating.current = true;
+    else onChange(id);
+  }} disabled={disabled || items.length === 0}>
     <Select.Trigger id="notebook-select" data-ui="select" data-notebook-id={value} aria-label="Open notebook"
       title={items.find((item) => item.id === value)?.title} className="notebook-switcher">
       {value ? <NotebookCover id={value} /> : <span className="notebook-switcher__mark"><Icon name="book" /></span>}
       <span className="notebook-switcher__text">
-        <small>Notebook</small>
         <span dir="auto"><Select.Value placeholder={items.length ? "Choose a notebook" : "Notebooks"} /></span>
       </span>
       <Select.Icon asChild><span><Icon name="chevron" /></span></Select.Icon>
     </Select.Trigger>
     <Select.Portal>
-      <Select.Content position="popper" sideOffset={6} className="notebook-options">
+      <Select.Content position="popper" align="start" sideOffset={6} className="notebook-options"
+        onCloseAutoFocus={event => {
+          if (!creating.current) return;
+          event.preventDefault();
+          creating.current = false;
+          onCreate?.();
+        }}>
         <Select.Viewport>
-          {items.map((item) => <Select.Item key={item.id} value={item.id} className="notebook-option">
+          {ordered.map((item) => <Select.Item key={item.id} value={item.id} className="notebook-option">
             <NotebookCover id={item.id} />
-            <Select.ItemText><span dir="auto">{item.title}</span></Select.ItemText>
+            <span>{item.id === value ? <small aria-hidden="true">Current notebook</small> : null}
+              <Select.ItemText><span dir="auto">{item.title}</span></Select.ItemText></span>
             <Select.ItemIndicator asChild><span><Icon name="check" /></span></Select.ItemIndicator>
           </Select.Item>)}
+          {onCreate ? <Select.Item id="new-notebook-toggle" value="new-notebook" className="notebook-option">
+            <Icon name="plus" /><Select.ItemText>New notebook</Select.ItemText>
+          </Select.Item> : null}
         </Select.Viewport>
       </Select.Content>
     </Select.Portal>
