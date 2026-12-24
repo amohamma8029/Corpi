@@ -363,10 +363,9 @@ describe("Corpi native notebook and PDF workflow", () => {
       // Establish a known starting control after the inert-background probe.
       // The keyboard sequence must not depend on that probe's resulting focus.
       await browser.execute(() => {
-        const controls = document.querySelectorAll<HTMLButtonElement>(".pdf-viewer__controls button");
-        controls[controls.length - 1].focus();
+        document.querySelector<HTMLButtonElement>(".pdf-reader .pdf-chrome__title button")!.focus();
       });
-      for (const name of ["Page number", "Next page", "Zoom out", "Zoom in", "Close PDF", "Page number"]) {
+      for (const name of ["Page number", "Go", "Next page", "Zoom out", "Zoom in", "Close PDF", "Page number"]) {
         await browser.keys("Tab");
         // Native input dispatch can return before WebKit's focus transition.
         // Still require the exact next control, not merely any modal descendant.
@@ -377,7 +376,7 @@ describe("Corpi native notebook and PDF workflow", () => {
       }
     }
     record("modal-keyboard-focus", {
-      backgroundFocusBlocked: inertBackground, trustedTabSteps: nativeKeys ? 6 : 0,
+      backgroundFocusBlocked: inertBackground, trustedTabSteps: nativeKeys ? 7 : 0,
       keyboardCoverage: nativeKeys ? "native key input" : "embedded keys are synthetic; modal focus/inert/cancel API checked",
     });
     await expect(first.activeWorkers).toBe(1);
@@ -605,7 +604,7 @@ describe("Corpi native notebook and PDF workflow", () => {
         if (process.env.CORPI_RUN_MODEL_DOWNLOAD !== "1") {
           throw new Error("Installed-model native verification requires cached Bekko; downloads are disabled");
         }
-        await settings().$(`li*=${defaultName}`).$("button*=Download").click();
+        await settings().$(`[aria-label="Download ${defaultName}"]`).click();
         record("native-model-download-started", { profile: "bekko-a8m-quint8-avx2" });
         await browser.waitUntil(() => installed(defaultName), {
           timeout: 620000, timeoutMsg: "Default Bekko model setup did not complete",
@@ -682,12 +681,11 @@ describe("Corpi native notebook and PDF workflow", () => {
       await $("#search-model").waitForExist({ reverse: true });
       await $("#search-settings-toggle").click();
       await expect($("#search-model")).toHaveValue("multilingual-e5");
-      const alternative = settings().$("li*=Multilingual search");
       if (!(await installed("Multilingual search"))) {
         if (process.env.CORPI_RUN_MODEL_DOWNLOAD !== "1") {
           throw new Error("Installed-model native verification requires cached E5; downloads are disabled");
         }
-        await alternative.$("button*=Multilingual search").click();
+        await settings().$('[aria-label="Download Multilingual search"]').click();
         record("native-model-download-started", { profile: "multilingual-e5" });
       }
       await browser.waitUntil(async () => (await settings().getAttribute("data-active-profile")) === "multilingual-e5", {

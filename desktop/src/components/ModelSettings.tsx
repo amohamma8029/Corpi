@@ -82,25 +82,82 @@ export function ModelSettings({ connection, notebookId }: { connection: CoreConn
   const failed = notebook?.failed_sources ?? 0;
   const cancelled = notebook?.cancelled_sources ?? 0;
   const blocked = failed > 0 || cancelled > 0;
+  const profile = notebook?.pending_profile_id ?? notebook?.active_profile_id;
+  const selectedModel = models.find(model => model.profile_id === profile);
+  const otherModels = models.filter(model => model !== selectedModel);
+
+  function modelActions(model: SupportedModel, compact = false) {
+    if (!model.can_retry && !model.can_cancel) return null;
+    const name = NAMES[model.profile_id] ?? model.model;
+    const setupLabel = model.state === "missing" ? "Download" : "Retry setup";
+    return <div className="settings-inline">
+      {model.can_retry ? (
+        <Button size="compact" variant={compact ? "primary" : "secondary"} disabled={busy}
+          aria-label={`${setupLabel} ${name}`}
+          onClick={() => void action(() => setupModel(connection, model))}>
+          {compact ? <>{setupLabel}<span className="visually-hidden"> {name}</span></> : `${setupLabel} ${name}`}
+        </Button>
+      ) : null}
+      {model.can_cancel ? (
+        <Button size="compact" disabled={busy} onClick={() => void action(() => cancelModelSetup(connection, model))}>
+          Cancel download
+        </Button>
+      ) : null}
+    </div>;
+  }
+
+  function modelStatus(model: SupportedModel, compact = false) {
+    const name = NAMES[model.profile_id] ?? model.model;
+    const quiet = compact && (model.state === "installed" || model.state === "missing") && !model.failure_code;
+    return <div className={quiet ? "visually-hidden" : "local-model-panel__info"}>
+      <strong className={compact ? "visually-hidden" : undefined}>{name}</strong>
+      {!compact ? <small>{model.language_scope} · {bytes(model.download_bytes)} download</small> : null}
+      <p role="status" className="local-model-panel__state">
+        {model.state === "downloading" ? `Downloading: ${bytes(model.received_bytes)} received` : model.state}
+      </p>
+      {model.state === "downloading" ? <progress aria-label={`${name} download`} /> : null}
+      {model.failure_code ? <p>Setup: {model.failure_code.replaceAll("_", " ")}. Retry is available after cleanup finishes.</p> : null}
+    </div>;
+  }
+
   return (
-    <section aria-label="Local search models" className="local-model-panel"
+    <section aria-label="Local search models" className="local-model-panel notebook-search__models"
       data-active-profile={notebook?.active_profile_id} data-pending-profile={notebook?.pending_profile_id ?? undefined}>
-      <h3>Local search model</h3>
-      <p>Models prepare search on your device. Originals stay accessible during setup.</p>
       {error ? <p role="alert">{error.message}</p> : null}
       {notebook ? (
         <>
-          <div className="settings-field local-model-panel__choice">
-            <label htmlFor="search-model">Notebook model</label>
-            <select id="search-model" value={notebook.pending_profile_id ?? notebook.active_profile_id}
-              disabled={busy} onChange={(event) => {
-                const profile = event.currentTarget.value;
-                void action(() => chooseNotebookModel(connection, notebook, profile));
-              }}>
-              {models.map((model) => <option key={model.profile_id} value={model.profile_id}>{NAMES[model.profile_id] ?? model.model}</option>)}
-            </select>
-          </div>
-          <p>Active: {modelName(notebook.active_profile_id)} · {NAMES[notebook.active_profile_id] ?? notebook.active_profile_id}</p>
+          <ul aria-label="Supported search models" className="local-model-panel__models">
+            <li>
+              <div className="notebook-search__model-row local-model-panel__choice">
+                <label htmlFor="search-model">Local model</label>
+                <select id="search-model" value={profile} disabled={busy || models.length === 0} onChange={event => {
+                  const profile = event.currentTarget.value;
+                  void action(() => chooseNotebookModel(connection, notebook, profile));
+                }}>
+                  {models.map(model => <option key={model.profile_id} value={model.profile_id}
+                    label={`${modelName(model.profile_id)} · ${model.language_scope} · ${bytes(model.download_bytes)}`}>
+                    {NAMES[model.profile_id] ?? model.model}
+                  </option>)}
+                </select>
+                {selectedModel ? modelActions(selectedModel, true) : null}
+              </div>
+              {selectedModel ? modelStatus(selectedModel, true) : null}
+            </li>
+            <li className="notebook-search__model-details">
+              <p>Active: {modelName(notebook.active_profile_id)} · {NAMES[notebook.active_profile_id] ?? notebook.active_profile_id}</p>
+              {otherModels.length ? (
+                <details>
+                  <summary>Other model downloads</summary>
+                  <ul className="local-model-panel__models">
+                    {otherModels.map(model => <li key={model.profile_id}>
+                      {modelStatus(model)}
+                      {modelActions(model)}
+                    </li>)}
+                  </ul>
+                </details>
+              ) : null}
+            </li>
+          </ul>
           {notebook.pending_profile_id ? (
             <div className="local-model-panel__rebuild">
               <div role={blocked ? "alert" : "status"}>
@@ -116,45 +173,6 @@ export function ModelSettings({ connection, notebookId }: { connection: CoreConn
           ) : null}
         </>
       ) : <p role="status">Loading model settings…</p>}
-      {models.length > 0 ? (
-        <ul aria-label="Supported search models" className="local-model-panel__models">
-          {models.map((model) => (
-            <li key={model.profile_id}>
-              <div className="local-model-panel__info">
-                <strong>{NAMES[model.profile_id] ?? model.model}</strong>
-                <small>{model.language_scope} · {bytes(model.download_bytes)} download</small>
-                <p role="status" className="local-model-panel__state">
-                  {model.state === "downloading" ? `Downloading: ${bytes(model.received_bytes)} received` : model.state}
-                </p>
-                {model.state === "downloading" ? (
-                  <progress aria-label={`${NAMES[model.profile_id] ?? model.model} download`} />
-                ) : null}
-                {model.failure_code ? (
-                  <p>Setup: {model.failure_code.replaceAll("_", " ")}. Retry is available after cleanup finishes.</p>
-                ) : null}
-              </div>
-              {model.can_retry || model.can_cancel ? (
-                <div className="settings-inline">
-                  {model.can_retry ? (
-                    <Button size="compact" disabled={busy} onClick={() => void action(() => setupModel(connection, model))}>
-                      {model.state === "missing" ? "Download" : "Retry setup"} {NAMES[model.profile_id] ?? model.profile_id}
-                    </Button>
-                  ) : null}
-                  {model.can_cancel ? (
-                    <Button size="compact" disabled={busy} onClick={() => void action(() => cancelModelSetup(connection, model))}>
-                      Cancel download
-                    </Button>
-                  ) : null}
-                </div>
-              ) : null}
-            </li>
-          ))}
-        </ul>
-      ) : null}
-      <small>
-        Changing the model rebuilds search data. Downloads start only when you choose Download.
-        Large sources may take up to twenty minutes to prepare. Search in the same language as your documents.
-      </small>
     </section>
   );
 }
