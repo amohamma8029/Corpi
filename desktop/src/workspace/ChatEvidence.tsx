@@ -39,14 +39,21 @@ export function MessageContent({ message, onCitation, draftSources }: {
   )).values()];
   const numbers = new Map(citations.map((citation, index) => [citation.id, index + 1]));
   return <div className="chat-message-content">
-    {message.paragraphs.map((paragraph, index) => <p className="chat-claim" key={index} dir="auto">
-      {paragraph.lead ? <><strong>{paragraph.lead}</strong>{" "}</> : null}{paragraph.text}
-      {paragraph.citations?.map((citation) => <button key={citation.id} type="button" data-ui="citation" className="chat-citation"
-        aria-label={citationLabel(citation)} title={citationLabel(citation)} data-cited="true"
-        onClick={(event) => onCitation(citation, event.currentTarget)}>
-        <bdi>{numbers.get(citation.id)}</bdi>
-      </button>)}
-    </p>)}
+    {message.paragraphs.map(({ lead, text, citations: refs }, index) => {
+      const lastWord = refs?.length ? text.trimEnd().split(/\s+/u).at(-1) : undefined;
+      const tailStart = lastWord ? text.lastIndexOf(lastWord) : text.length;
+      return <p className="chat-claim" key={index} dir="auto">
+        {lead ? `${lead} ` : null}{text.slice(0, tailStart)}
+        {refs?.length ? <span className="chat-claim__tail">
+          {text.slice(tailStart)}
+          {refs.map((citation) => <button key={citation.id} type="button" data-ui="citation" className="chat-citation"
+            aria-label={citationLabel(citation)} title={citationLabel(citation)} data-cited="true"
+            onClick={(event) => onCitation(citation, event.currentTarget)}>
+            <bdi>{numbers.get(citation.id)}</bdi>
+          </button>)}
+        </span> : null}
+      </p>;
+    })}
     {citations.length ? <CitationSources citations={citations} onCitation={onCitation} draftSources={draftSources} /> : null}
   </div>;
 }

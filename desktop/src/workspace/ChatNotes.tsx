@@ -6,6 +6,7 @@ import { Button, Icon } from "./ui";
 export interface Note {
   id: string;
   title: string;
+  example?: boolean;
   origin?: { id: string; title: string };
   message: Message;
 }
@@ -24,6 +25,7 @@ export function ChatNotes({ id, notes, selected, onSelect, onCitation, draftSour
 }) {
   const headingId = useId();
   const [query, setQuery] = useState("");
+  const [lastReadId, setLastReadId] = useState<string>();
   const heading = useRef<HTMLHeadingElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const lastListScroll = useRef(0);
@@ -33,6 +35,7 @@ export function ChatNotes({ id, notes, selected, onSelect, onCitation, draftSour
     ({ lead, text, citations }) => [lead, text, ...(citations ?? []).map((citation) => citation.title)],
   )].some((text) => text?.toLocaleLowerCase().includes(term)));
   const saved = selected ? notes.some((note) => note.id === selected.id) : false;
+  const currentNoteId = notes.find((note) => note.id === lastReadId)?.id ?? notes[0]?.id;
 
   useLayoutEffect(() => {
     if (selected) {
@@ -51,16 +54,14 @@ export function ChatNotes({ id, notes, selected, onSelect, onCitation, draftSour
     if (event.key === "Escape") { event.stopPropagation(); onClose(); }
   }}>
     <header className="chat-notes__header">
-      <h2 id={headingId}>Notes <span>({notes.length})</span></h2>
-      <Button variant="quiet" size="icon" aria-label="Close notes" title="Close notes" onClick={onClose}>
-        <Icon name="close" />
-      </Button>
+      <h2 id={headingId}>Notebook notes <span>{notes.length}</span></h2>
     </header>
     <div className="chat-notes__scroll" ref={scroller}>
       {selected ? <article className="chat-note">
         <div className="chat-note__tools">
           <Button variant="quiet" size="compact" onClick={() => {
             listOpener.current = selected.id;
+            setLastReadId(selected.id);
             onSelect(undefined);
           }}><ChatIcon name="back" /> All notes</Button>
           <Button variant="quiet" size="icon" className="chat-bookmark" data-saved={saved}
@@ -70,27 +71,26 @@ export function ChatNotes({ id, notes, selected, onSelect, onCitation, draftSour
           </Button>
         </div>
         <h3 ref={heading} tabIndex={-1} dir="auto">{selected.title}</h3>
-        <p className="chat-note__origin">{selected.origin ? <>Saved from <bdi>{selected.origin.title}</bdi></> : "Example note"}</p>
+        {selected.origin ? <p className="chat-note__origin">Saved from <bdi>{selected.origin.title}</bdi></p>
+          : selected.example ? <p className="chat-note__origin">Sample note</p> : null}
         {!saved ? <p className="chat-note__origin" role="status">Note removed.</p> : null}
         <MessageContent key={selected.id} message={selected.message} onCitation={onCitation} draftSources={draftSources} />
         {selected.origin ? <Button variant="quiet" size="compact" className="chat-note__return" onClick={() => onReturn(selected)}>
           <Icon name="chat" /> Show answer in Chat
         </Button> : null}
       </article> : <>
-        <label className="chat-notes__search">
-          <Icon name="search" />
-          <input type="search" ref={search} aria-label="Search notes" placeholder="Search notes" dir="auto"
-            value={query} onChange={(event) => { setQuery(event.currentTarget.value); }} />
-        </label>
+        <input className="chat-notes__search" type="search" ref={search} aria-label="Find a note" placeholder="Find a note" dir="auto"
+          value={query} onChange={(event) => setQuery(event.currentTarget.value)} />
         {results.length ? <ul className="chat-notes__list" aria-label="Notebook notes">
           {results.map((note) => <li key={note.id}>
-            <button type="button" data-ui="note-choice" data-note-id={note.id} onClick={() => {
+            <button type="button" data-ui="note-choice" data-note-id={note.id}
+              aria-current={note.id === currentNoteId || undefined} onClick={() => {
               lastListScroll.current = scroller.current?.scrollTop ?? 0;
               onSelect(note);
             }}>
               <strong dir="auto">{note.title}</strong>
-              <span className="chat-notes__excerpt" dir="auto">{note.message.paragraphs[0]?.lead ?? note.message.paragraphs[0]?.text}</span>
-              {!note.origin ? <small>Example note</small> : null}
+              {note.example ? <span className="chat-notes__sample">Sample note</span> : null}
+              <small className="chat-notes__excerpt" dir="auto">{note.message.paragraphs[0]?.text}</small>
             </button>
           </li>)}
         </ul> : <p className="chat-note__origin" role="status">

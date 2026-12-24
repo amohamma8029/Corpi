@@ -2,10 +2,10 @@ import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useSta
 import { invoke } from "@tauri-apps/api/core";
 import { ModelSettings } from "./components/ModelSettings";
 import { SettingsPage } from "./components/SettingsPage";
-import { Library, Notifications, type Reading, type FileOrder } from "./workspace/Library";
+import { ImportProblem, Library, Notifications, type Reading, type FileOrder } from "./workspace/Library";
 import { SearchProgress } from "./components/SearchProgress";
 import { NotebookSearch, type NotebookSearchSession } from "./components/NotebookSearch";
-import { Workspace, type WorkspaceView } from "./workspace/Workspace";
+import { NotebookForm, Workspace, type WorkspaceView } from "./workspace/Workspace";
 import { IndexGroup, PdfGlyph, SourceState } from "./workspace/SourceIndex";
 import { Button, Icon } from "./workspace/ui";
 
@@ -769,14 +769,8 @@ export function App() {
     setViewerImport({ source_id: sourceId, id: importId, filename: entry?.filename ?? source.display_name });
   }
 
-  const notebookForm = <form onSubmit={submitNotebook} className="create-notebook">
-    <label htmlFor="new-notebook-title">Notebook title</label>
-    <input id="new-notebook-title" value={notebookTitle} dir="auto" required maxLength={200} autoFocus={notebookCreation}
-      onChange={(event) => setNotebookTitle(event.currentTarget.value)} />
-    <Button id="create-notebook" variant="primary" type="submit" disabled={creatingNotebook || uploading}>
-      {creatingNotebook ? "Creating…" : "Create notebook"}
-    </Button>
-  </form>;
+  const notebookForm = <NotebookForm title={notebookTitle} onTitle={setNotebookTitle} onSubmit={submitNotebook}
+    busy={creatingNotebook} disabled={uploading} onDismiss={notebookCreation ? () => setNotebookCreation(false) : undefined} />;
 
   const sourceDetails = selectedSource && connection ? (
     <section className="source-details" id="source-details" aria-labelledby="source-heading">
@@ -935,12 +929,9 @@ export function App() {
         switchingDisabled={uploading} view={view} onViewChange={changeView} settingsAvailable={Boolean(connection)}
         notifications={<Notifications key={selectedNotebookId} count={issues.length}>
           <ul className="ruled-list">
-            {issues.map(({ item }) => <li key={item.id}>
-              <section aria-label={`PDF import status: ${item.filename}`}>
-                <strong>{item.requires_upload ? "No saved copy" : item.state === "waiting_cleanup" ? "Waiting for cleanup" : "Import stopped"}</strong>
-                <bdi>{item.filename}</bdi>
-                <p>{acquisitionDetail(item, false)}</p>
-                <div className="workspace-actions">
+            {issues.map(({ item }) => <ImportProblem key={item.id} missing={item.requires_upload}
+              filename={item.filename} detail={acquisitionDetail(item, false)}
+              title={item.requires_upload ? "No saved copy" : item.state === "waiting_cleanup" ? "Waiting for cleanup" : "Import stopped"}>
                   {item.can_retry ? <Button size="compact" aria-label="Retry from saved PDF" disabled={uploading}
                     onClick={() => void retryImport(item)}>Retry</Button> : null}
                   {item.requires_upload ? <Button size="compact" aria-label="Select PDF again" disabled={uploading}
@@ -948,9 +939,7 @@ export function App() {
                       item.target_source_id ?? undefined, item.id)}>Re-import</Button> : null}
                   {item.can_cancel ? <Button size="compact" variant="quiet" disabled={uploading}
                     onClick={() => void cancelImport(item)}>Cancel import</Button> : null}
-                </div>
-              </section>
-            </li>)}
+            </ImportProblem>)}
           </ul>
         </Notifications>}
         status={<p id="core-status" className="workspace-status" role="status" data-state={status}>
@@ -958,17 +947,7 @@ export function App() {
           {STATUS_TEXT[status]}{version ? <span> (v{version})</span> : null}
         </p>}
         onCreate={connection && selectedNotebookId ? () => setNotebookCreation(true) : undefined}
-        notebookAction={notebookCreation ? (
-          <div className="workspace-create" onKeyDown={(event) => {
-            if (event.key !== "Escape") return;
-            setNotebookCreation(false);
-            document.getElementById("notebook-select")?.focus();
-          }} onBlur={(event) => {
-            if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setNotebookCreation(false);
-          }}>
-            {notebookForm}
-          </div>
-        ) : null}>
+        notebookAction={notebookCreation ? notebookForm : null}>
         {error ? <p id="core-error" className="workspace-error" role="alert">{error}</p> : null}
         <input ref={fileInputRef} className="visually-hidden" data-testid="pdf-file-input"
           type="file" tabIndex={-1} accept="application/pdf,.pdf" onChange={acceptPdf} />

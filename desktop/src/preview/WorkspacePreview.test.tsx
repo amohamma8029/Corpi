@@ -107,7 +107,13 @@ it("attaches a saved note's cited PDF to the active draft and returns from its p
   const draft = screen.getByRole("textbox", { name: "Message Corpi" });
   fireEvent.change(draft, { target: { value: "Notes should stay beside this draft." } });
   fireEvent.click(screen.getByRole("button", { name: "Notes" }));
-  fireEvent.click(within(screen.getByRole("complementary")).getByRole("button", { name: /North pool cooling/ }));
+  const pane = within(screen.getByRole("complementary", { name: "Notebook notes 3" }));
+  const search = pane.getByRole("searchbox", { name: "Find a note" });
+  expect(search).toHaveProperty("placeholder", "Find a note");
+  expect(document.activeElement).toBe(search);
+  const currentNote = pane.getByRole("button", { name: /North pool cooling/ });
+  expect(currentNote.getAttribute("aria-current")).toBe("true");
+  fireEvent.click(currentNote);
   const saved = screen.getByRole("heading", { name: "North pool cooling" });
   expect(contents(saved.closest("article")!)).toEqual(original);
   expect(screen.getByRole("textbox", { name: "Message Corpi" })).toBe(draft);
@@ -137,8 +143,11 @@ it("attaches a saved note's cited PDF to the active draft and returns from its p
   expect(fetch).not.toHaveBeenCalled();
 });
 
-it("attaches a PDF from Chat source details once, without sending the draft", () => {
+it("keeps questions labeled for assistive technology and attaches a cited PDF without sending", () => {
   render(<WorkspacePreview />);
+  const question = within(screen.getAllByRole("article", { name: "Your message" })[0]);
+  expect(question.queryByText("You", { exact: true })).toBeNull();
+  expect(question.getByText(/Summarize the north pool/)).toBeTruthy();
   const draft = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message Corpi" });
   fireEvent.change(draft, { target: { value: "Compare the two visits.\nUse the same depth." } });
   draft.setSelectionRange(8, 8);
@@ -199,14 +208,15 @@ it("searches, removes and restores saved notes and keeps them scoped to the samp
   const pane = within(screen.getByRole("complementary"));
   const note = pane.getByRole("heading", { name: "Survey method" });
   expect(document.activeElement).toBe(note);
-  expect(pane.getByText(/same depth on both visits/, { selector: ".chat-claim" })).toBeTruthy();
+  expect(pane.getByText(/The team recorded the water temperature/, { selector: ".chat-claim" }).textContent)
+    .toContain("same depth on both visits.");
   fireEvent.click(pane.getByRole("button", { name: "Remove note" }));
   expect(pane.getByText("Note removed.")).toBeTruthy();
   expect(screen.getByRole("button", { name: "Save to Notes" })).toBeTruthy();
   fireEvent.click(pane.getByRole("button", { name: "Restore note" }));
   expect(screen.getByRole("button", { name: "View saved note" })).toBeTruthy();
   fireEvent.click(pane.getByRole("button", { name: "All notes" }));
-  const search = pane.getByRole("searchbox", { name: "Search notes" });
+  const search = pane.getByRole("searchbox", { name: "Find a note" });
   fireEvent.change(search, { target: { value: "same depth on both visits" } });
   const result = pane.getByRole("button", { name: /Survey method/ });
   expect(pane.queryByRole("button", { name: /Before the next survey/ })).toBeNull();
@@ -220,8 +230,12 @@ it("searches, removes and restores saved notes and keeps them scoped to the samp
   expect(screen.getByText("Save a reply to keep it here.")).toBeTruthy();
   expect(screen.queryByRole("button", { name: /Survey method/ })).toBeNull();
   switchNotebook(/Coastal fieldwork/);
-  fireEvent.click(screen.getByRole("button", { name: "Notes" }));
+  const notes = screen.getByRole("button", { name: "Notes" });
+  fireEvent.click(notes);
   expect(screen.getByRole("button", { name: /Survey method/ })).toBeTruthy();
+  fireEvent.keyDown(screen.getByRole("searchbox", { name: "Find a note" }), { key: "Escape" });
+  expect(screen.queryByRole("complementary")).toBeNull();
+  expect(document.activeElement).toBe(notes);
   view.unmount();
   render(<WorkspacePreview />);
   fireEvent.click(screen.getByRole("button", { name: "Notes" }));
@@ -318,6 +332,26 @@ it("offers the imported sample as an existing PDF and keeps it in Library after 
   switchNotebook(/Orchard notes/);
   fireEvent.click(screen.getByRole("button", { name: "Library" }));
   expect(screen.queryByRole("button", { name: sample })).toBeNull();
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it("recovers sample files from the bell and creates an empty notebook without carrying those files over", async () => {
+  render(<WorkspacePreview />);
+  fireEvent.click(screen.getByRole("button", { name: "Library" }));
+  const files = () => screen.getByRole("list", { name: "Notebook PDFs" });
+  expect(files().children).toHaveLength(5);
+  fireEvent.click(screen.getByRole("button", { name: "Needs attention (2)" }));
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(within(files()).getByRole("button", { name: "Estuary transect.pdf" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Re-import" }));
+  expect(files().children).toHaveLength(7);
+  expect(screen.queryByRole("button", { name: /Needs attention/ })).toBeNull();
+  switchNotebook(/New notebook/);
+  fireEvent.change(await screen.findByLabelText("Notebook title"), { target: { value: "Another study" } });
+  fireEvent.click(screen.getByRole("button", { name: "Create notebook" }));
+  expect(screen.getByText("No sample PDFs yet.")).toBeTruthy();
+  switchNotebook(/Coastal fieldwork/);
+  expect(files().children).toHaveLength(7);
   expect(fetch).not.toHaveBeenCalled();
 });
 

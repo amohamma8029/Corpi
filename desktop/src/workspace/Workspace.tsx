@@ -1,5 +1,27 @@
-import type { ReactNode } from "react";
-import { Icon, NotebookSelect } from "./ui";
+import type { FormEvent, ReactNode } from "react";
+import { Button, Icon, NotebookSelect } from "./ui";
+
+export function NotebookForm({ title, onTitle, onSubmit, busy, disabled, onDismiss }: {
+  title: string; onTitle: (title: string) => void; onSubmit: (event: FormEvent<HTMLFormElement>) => void;
+  busy?: boolean; disabled?: boolean; onDismiss?: () => void;
+}) {
+  const form = <form onSubmit={onSubmit} className="create-notebook">
+    <label htmlFor="new-notebook-title">Notebook title</label>
+    <input id="new-notebook-title" value={title} dir="auto" required maxLength={200} autoFocus={!!onDismiss}
+      onChange={event => onTitle(event.currentTarget.value)} />
+    <Button id="create-notebook" variant="primary" type="submit" disabled={busy || disabled}>
+      {busy ? "Creating…" : "Create notebook"}
+    </Button>
+  </form>;
+  if (!onDismiss) return form;
+  return <div className="workspace-create" onKeyDown={event => {
+    if (event.key !== "Escape") return;
+    onDismiss();
+    document.getElementById("notebook-select")?.focus();
+  }} onBlur={event => {
+    if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) onDismiss();
+  }}>{form}</div>;
+}
 
 export type WorkspaceView = "sources" | "chat" | "settings";
 
