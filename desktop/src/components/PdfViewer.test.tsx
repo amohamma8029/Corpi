@@ -67,6 +67,13 @@ it("keeps the canvas usable after a page error and clears the error when another
   fireEvent.click(screen.getByRole("button", { name: "Next page" }));
   await waitFor(() => expect(page.getAttribute("aria-busy")).toBe("false"));
   expect(screen.queryByRole("alert")).toBeNull();
+  const input = screen.getByRole("spinbutton", { name: "Page number" });
+  fireEvent.change(input, { target: { value: "1" } });
+  expect(screen.getByLabelText("Page 2")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Go" }));
+  expect(await screen.findByLabelText("Page 1")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+  await waitFor(() => expect(page.getAttribute("aria-busy")).toBe("false"));
   expect(document.querySelector("canvas")!.parentElement).toBe(surface);
   expect(document.querySelector("canvas")!.dataset.ready).toBe("true");
   expect(canvas.width).toBe(0);

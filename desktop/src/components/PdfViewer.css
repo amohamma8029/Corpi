@@ -5,16 +5,16 @@
 
 .pdf-reader {
   position: fixed;
-  inset: 1rem;
-  width: min(calc(100% - 2rem), 1000px);
-  height: calc(100% - 2rem);
+  inset: 0;
+  width: 100%;
+  height: 100%;
   max-width: none;
   max-height: none;
   margin: auto;
   padding: 0;
   overflow: hidden;
-  border: 1px solid var(--color-line);
-  border-radius: 6px;
+  border: 0;
+  --reader-inset: 32px;
   background: var(--color-sheet);
   grid-template-rows: auto minmax(0, 1fr);
 }
@@ -56,9 +56,13 @@
 }
 
 .pdf-reader .pdf-chrome__title h2 {
-  font-size: clamp(19px, 3.3vw, 26px);
-  letter-spacing: -0.025em;
+  font-size: 16px;
+  font-weight: 610;
   line-height: 1.15;
+}
+.pdf-reader .pdf-chrome__title button { flex: none; }
+@media (max-width: 850px) {
+  .pdf-reader { --reader-inset: 16px; }
 }
 
 .pdf-inline .pdf-chrome__title {
@@ -76,7 +80,7 @@
 .pdf-chrome__header {
   display: grid;
   gap: 10px;
-  padding: 12px 14px 0;
+  padding: min(28px, 3vh) var(--reader-inset) 0;
 }
 
 .pdf-chrome__version {
@@ -103,10 +107,13 @@
   border-block: 1px solid var(--color-line);
 }
 
-.pdf-chrome__footer { padding: 4px 10px; }
+.pdf-chrome__footer { padding: 4px 8px; gap: 4px; }
+.pdf-inline .pdf-chrome__footer button { gap: 4px; font-weight: 600; }
+.pdf-inline .pdf-chrome__group { gap: 2px; }
 
 .pdf-chrome__actions,
 .pdf-chrome__group,
+.pdf-chrome__group form,
 .pdf-chrome__group label {
   display: flex;
   align-items: center;
@@ -114,6 +121,7 @@
 }
 
 .pdf-chrome__actions { gap: 12px; }
+.pdf-reader .pdf-chrome__group button { border: 1px solid var(--color-line); }
 
 .pdf-chrome__group {
   font-size: 13px;
@@ -173,7 +181,7 @@
 }
 
 .pdf-reader .pdf-chrome__content {
-  margin: 10px 14px 14px;
+  margin: 10px var(--reader-inset) 0;
   border: 1px solid var(--color-line);
   background: #e8ede9;
 }

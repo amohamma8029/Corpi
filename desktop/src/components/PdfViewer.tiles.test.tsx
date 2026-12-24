@@ -269,7 +269,7 @@ it("fits the full page to the inline panel, preserves focus, and opens the reade
   expect(onThumbnail).not.toHaveBeenCalled();
   expect(control.calls.every(({ transform }) => transform !== undefined)).toBe(true);
 
-  const openReader = screen.getByRole("button", { name: "Open reader" });
+  const openReader = screen.getByRole("button", { name: "Open PDF" });
   fireEvent.click(openReader);
   expect(onOpenReader).toHaveBeenCalledWith(2, openReader);
   openReader.focus();
@@ -297,7 +297,7 @@ it("reports no page or reader destination for a cancelled or failed inline paint
   const onOpenReader = vi.fn();
   render(<PdfViewer {...props} inline initialPage={2} onPageChange={onPageChange} onOpenReader={onOpenReader} />);
   await waitFor(() => expect(control.pending).toHaveLength(1));
-  const openReader = screen.getByRole("button", { name: "Open reader" });
+  const openReader = screen.getByRole("button", { name: "Open PDF" });
   expect(openReader.getAttribute("aria-disabled")).toBe("true");
   fireEvent.click(openReader);
   fireEvent.click(screen.getByRole("button", { name: "Next page" }));
