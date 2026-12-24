@@ -395,6 +395,8 @@ def test_real_import_extraction_confirm_flow(tmp_path: Path) -> None:
         import_id = outcome["import_id"]
         assert source_id is not None and import_id is not None
         assert store.load_pdf_import(import_id).state == "pending"
+        sources_url = f"/notebooks/{notebook_id}/sources"
+        assert client.get(sources_url, headers=headers).json()[0]["page_count"] is None
 
         runner = JobRunner(store, {"pdf-extract": build_pdf_extract_steps(store)})
         loop = asyncio.new_event_loop()
@@ -420,6 +422,7 @@ def test_real_import_extraction_confirm_flow(tmp_path: Path) -> None:
                 time.sleep(0.05)
             assert report is not None and report["outcome"] == "partial"
             assert store.load_pdf_import(import_id).state == "pending"
+            assert client.get(sources_url, headers=headers).json()[0]["page_count"] == 2
             decided = client.post(
                 f"/extractions/{report['extraction_id']}/review",
                 headers=headers,

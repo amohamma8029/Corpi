@@ -4631,6 +4631,18 @@
               }
             ],
             "title": "Pending Import Id"
+          },
+          "page_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Page Count",
+            "description": "Page total from the latest extraction of the current PDF import, if known."
           }
         },
         "type": "object",

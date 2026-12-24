@@ -137,21 +137,33 @@ class PersistenceStore:
 
     def list_notebook_sources(
         self, notebook_id: str
-    ) -> tuple[tuple[Source, SourcePdfState | None], ...]:
+    ) -> tuple[tuple[Source, SourcePdfState | None, int | None], ...]:
+        """List active sources with PDF state and the current import's known page total."""
         validate_id(notebook_id)
         with self.database.connect() as connection:
             rows = connection.execute(
                 """SELECT source.*, state.source_id AS state_source_id,
                           state.current_import_id,state.pending_import_id,
-                          state.revision,state.updated_at AS state_updated_at
+                          state.revision,state.updated_at AS state_updated_at,
+                          (SELECT NULLIF(COUNT(*), 0)
+                           FROM extraction_pages
+                           WHERE extraction_version_id=(
+                               SELECT id FROM extraction_versions
+                               WHERE source_version_id=current_import.source_version_id
+                                 AND source_id=current_import.source_id
+                               ORDER BY created_at DESC,rowid DESC LIMIT 1
+                           )) AS page_count
                    FROM sources AS source
                    LEFT JOIN source_pdf_state AS state ON state.source_id=source.id
+                   LEFT JOIN pdf_imports AS current_import
+                     ON current_import.id=state.current_import_id
+                    AND current_import.source_id=state.source_id
                    WHERE source.notebook_id=?
                      AND NOT EXISTS (SELECT 1 FROM source_trash WHERE source_id=source.id)
                    ORDER BY source.updated_at DESC,source.id""",
                 (notebook_id,),
             ).fetchall()
-            result: list[tuple[Source, SourcePdfState | None]] = []
+            result: list[tuple[Source, SourcePdfState | None, int | None]] = []
             for row in rows:
                 state = None
                 if row["state_source_id"] is not None:
@@ -162,7 +174,7 @@ class PersistenceStore:
                         int(row["revision"]),
                         row["state_updated_at"],
                     )
-                result.append((_source(row), state))
+                result.append((_source(row), state, row["page_count"]))
             return tuple(result)
 
     def create_pdf_acquisition(
