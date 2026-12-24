@@ -738,6 +738,139 @@ it("cancels the review-waiting replacement and keeps the original file available
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
+it.each(["close details", "select another row"])("updates the collapsed replacement after you %s", async (navigation) => {
+  vi.useFakeTimers();
+  const original = { ...failedImport, filename: "original.pdf", state: "ready" };
+  const replacement = { ...original, id: "replacement", filename: "replacement.pdf", state: "pending", is_current: false, is_pending: true };
+  vi.mocked(listNotebookSources).mockResolvedValue([
+    { ...source, pending_import_id: replacement.id, page_count: 3 }, { ...sourceB, page_count: 7 },
+  ]);
+  vi.mocked(listPdfImports).mockImplementation(async (_, id) => id === source.id ? [original, replacement] : [
+    { ...original, id: sourceB.current_import_id, source_id: sourceB.id },
+  ]);
+  await act(async () => { render(<App />); });
+  const actions = screen.getByRole("button", { name: `File actions for ${source.display_name}` });
+  const otherActions = screen.getByRole("button", { name: `File actions for ${sourceB.display_name}` });
+  const row = within(actions.closest("li")!);
+  await act(async () => { fireEvent.click(actions); });
+  expect(row.getByRole("button", { name: "Cancel processing" })).toBeTruthy();
+  await act(async () => { fireEvent.click(navigation === "close details" ? actions : otherActions); });
+  expect(actions.getAttribute("aria-expanded")).toBe("false");
+  expect(row.getByText("Replacement pending")).toBeTruthy();
+  expect(row.getByText("3")).toBeTruthy();
+
+  vi.mocked(listNotebookSources).mockResolvedValue([
+    { ...source, current_import_id: replacement.id, page_count: 12 }, { ...sourceB, page_count: 99 },
+  ]);
+  await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+  expect(row.queryByText("Replacement pending")).toBeNull();
+  expect(row.getByText("12")).toBeTruthy();
+  expect(actions.getAttribute("aria-expanded")).toBe("false");
+  expect(otherActions.getAttribute("aria-expanded")).toBe(String(navigation === "select another row"));
+  expect(within(otherActions.closest("li")!).getByText("7")).toBeTruthy();
+  expect(listNotebookSources).toHaveBeenCalledTimes(2);
+  await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
+  expect(listNotebookSources).toHaveBeenCalledTimes(2);
+  await act(async () => { fireEvent.click(row.getByRole("button", { name: source.display_name })); });
+  expect(screen.getByRole("dialog").textContent).toBe("replacement page 1");
+});
+
+it("fills the page count of a new current import after its details close", async () => {
+  vi.useFakeTimers();
+  vi.mocked(listNotebookSources).mockResolvedValue([{ ...source, page_count: null }]);
+  vi.mocked(listPdfImports).mockResolvedValue([{ ...failedImport, state: "pending" }]);
+  await act(async () => { render(<App />); });
+  const actions = screen.getByRole("button", { name: `File actions for ${source.display_name}` });
+  const row = within(actions.closest("li")!);
+  await act(async () => { fireEvent.click(actions); });
+  expect(row.getByText("Current saved PDF · Processing")).toBeTruthy();
+  await act(async () => { fireEvent.click(actions); });
+  expect(row.queryByText("Replacement pending")).toBeNull();
+  expect(row.getByText("—")).toBeTruthy();
+
+  vi.mocked(listNotebookSources).mockResolvedValue([{ ...source, page_count: 8 }]);
+  await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+  expect(row.getByText("8")).toBeTruthy();
+  expect(actions.getAttribute("aria-expanded")).toBe("false");
+});
+
+it("stops refreshing a failed current import that never got a page count", async () => {
+  vi.useFakeTimers();
+  vi.mocked(listNotebookSources).mockResolvedValue([{ ...source, page_count: null }]);
+  vi.mocked(listPdfImports).mockResolvedValue([{ ...failedImport, state: "pending" }]);
+  await act(async () => { render(<App />); });
+  const actions = screen.getByRole("button", { name: `File actions for ${source.display_name}` });
+  await act(async () => { fireEvent.click(actions); });
+  expect(screen.getByRole("button", { name: "Cancel processing" })).toBeTruthy();
+  await act(async () => { fireEvent.click(actions); });
+  vi.mocked(listPdfImports).mockResolvedValue([failedImport]);
+  await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+  expect(listNotebookSources).toHaveBeenCalledTimes(2);
+  expect(listPdfImports).toHaveBeenCalledTimes(2);
+  await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+  expect(listNotebookSources).toHaveBeenCalledTimes(2);
+  expect(listPdfImports).toHaveBeenCalledTimes(2);
+});
+
+it("does not overlap a held Library poll or replay it after a notebook round trip", async () => {
+  vi.useFakeTimers();
+  const other = { ...notebook, id: "other", title: "Another notebook" };
+  const pendingRow = { ...source, pending_import_id: "replacement", page_count: 3 };
+  const publishedRow = { ...source, current_import_id: "replacement", page_count: 12 };
+  let fieldRows: Awaited<ReturnType<typeof listNotebookSources>> = [pendingRow];
+  vi.mocked(listNotebooks).mockResolvedValue([notebook, other]);
+  vi.mocked(listNotebookSources).mockImplementation(async (_, id) => id === notebook.id ? fieldRows : [
+    { ...sourceB, notebook_id: other.id, page_count: 7 },
+  ]);
+  await act(async () => { render(<App />); });
+  expect(screen.getByText("Replacement pending")).toBeTruthy();
+  let finish!: (items: Awaited<ReturnType<typeof listNotebookSources>>) => void;
+  vi.mocked(listNotebookSources).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+  expect(finish).toBeTypeOf("function");
+  expect(listNotebookSources).toHaveBeenCalledTimes(2);
+
+  chooseNotebook(other.title);
+  await act(async () => {});
+  expect(screen.getByRole("button", { name: sourceB.display_name })).toBeTruthy();
+  fieldRows = [publishedRow];
+  chooseNotebook(notebook.title);
+  await act(async () => {});
+  const actions = screen.getByRole("button", { name: `File actions for ${source.display_name}` });
+  const row = within(actions.closest("li")!);
+  expect(row.getByText("12")).toBeTruthy();
+  await act(async () => { finish([pendingRow]); });
+  expect(row.getByText("12")).toBeTruthy();
+  expect(row.queryByText("Replacement pending")).toBeNull();
+  expect(listNotebookSources).toHaveBeenCalledTimes(4);
+});
+
+it("does not let a held Library poll overwrite a newer refresh in the same notebook", async () => {
+  vi.useFakeTimers();
+  const pendingRow = { ...source, pending_import_id: "replacement", page_count: 3 };
+  const publishedRow = { ...source, current_import_id: "replacement", page_count: 12 };
+  vi.mocked(listNotebookSources).mockResolvedValue([pendingRow, sourceB]);
+  vi.mocked(trashSource).mockResolvedValue({ source_id: sourceB.id, purge_deadline_at: notebook.updated_at });
+  await act(async () => { render(<App />); });
+  const otherActions = screen.getByRole("button", { name: `File actions for ${sourceB.display_name}` });
+  fireEvent.click(otherActions);
+  await act(async () => {});
+  let finish!: (items: Awaited<ReturnType<typeof listNotebookSources>>) => void;
+  vi.mocked(listNotebookSources).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+  expect(finish).toBeTypeOf("function");
+
+  vi.mocked(listNotebookSources).mockResolvedValue([publishedRow]);
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Move source to trash" })); });
+  expect(trashSource).toHaveBeenCalledWith(connection, sourceB.id);
+  const row = within(screen.getByRole("button", { name: `File actions for ${source.display_name}` }).closest("li")!);
+  expect(row.getByText("12")).toBeTruthy();
+  await act(async () => { finish([pendingRow, sourceB]); });
+  expect(row.getByText("12")).toBeTruthy();
+  expect(row.queryByText("Replacement pending")).toBeNull();
+  expect(otherActions.isConnected).toBe(false);
+});
+
 it("does not let a pre-cancellation import poll restore the replacement or its pending badge", async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   const pending = { ...failedImport, id: "replacement", filename: "replacement.pdf", state: "pending", is_current: false, is_pending: true };
