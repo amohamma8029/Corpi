@@ -143,6 +143,7 @@ class PersistenceStore:
             rows = connection.execute(
                 """SELECT source.*, state.current_import_id,state.pending_import_id,
                           current_import.display_filename AS current_import_filename,
+                          (current_import.state = 'pending') AS current_import_processing,
                           (SELECT NULLIF(COUNT(*), 0)
                            FROM extraction_pages
                            WHERE extraction_version_id=(
@@ -167,6 +168,11 @@ class PersistenceStore:
                     current_import_id=row["current_import_id"],
                     pending_import_id=row["pending_import_id"],
                     current_import_filename=row["current_import_filename"],
+                    current_import_processing=(
+                        None
+                        if row["current_import_processing"] is None
+                        else bool(row["current_import_processing"])
+                    ),
                     page_count=row["page_count"],
                 )
                 for row in rows

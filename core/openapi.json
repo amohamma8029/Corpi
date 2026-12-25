@@ -4644,6 +4644,18 @@
             "title": "Current Import Filename",
             "description": "Original filename of the current saved PDF import, if there is one."
           },
+          "current_import_processing": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Import Processing",
+            "description": "Whether the current saved PDF import is pending, including review."
+          },
           "page_count": {
             "anyOf": [
               {

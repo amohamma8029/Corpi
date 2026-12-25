@@ -36,6 +36,10 @@ class SourcePayload(BaseModel):
         default=None,
         description="Original filename of the current saved PDF import, if there is one.",
     )
+    current_import_processing: bool | None = Field(
+        default=None,
+        description="Whether the current saved PDF import is pending, including review.",
+    )
     page_count: int | None = Field(
         default=None,
         description="Page total from the latest extraction of the current PDF import, if known.",
@@ -110,6 +114,7 @@ def list_sources(notebook_id: str, request: Request) -> list[SourcePayload]:
                 current_import_id=summary.current_import_id,
                 pending_import_id=summary.pending_import_id,
                 current_import_filename=summary.current_import_filename,
+                current_import_processing=summary.current_import_processing,
                 page_count=summary.page_count,
             )
         )
