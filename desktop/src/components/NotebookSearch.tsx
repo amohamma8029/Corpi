@@ -1,6 +1,6 @@
 import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
-  getNotebookSearchState, searchNotebook, type CoreConnection, type NotebookSearchResponse,
+  CoreApiError, getNotebookSearchState, searchNotebook, type CoreConnection, type NotebookSearchResponse,
   type NotebookSearchResult,
 } from "../api/client";
 import { Button, PageTab } from "../workspace/ui";
@@ -9,6 +9,7 @@ import { modelName } from "./modelNames";
 
 type SearchMode = NotebookSearchResponse["mode"];
 const SEARCH_PAUSE_MS = 350;
+const MAX_MEANING_BUSY_RETRIES = 60;
 const SEARCH_CHANGED = "Search data changed. Search again for current results.";
 const searchModes = [
   { value: "meaning", label: "Meaning" },
@@ -211,7 +212,7 @@ export function NotebookSearch({
     if (session) session.searched = true;
     setBusy(true);
     try {
-      const result = await searchNotebook(connection, notebookId, value, searchMode, searchController.signal);
+      const result = await searchWithBusyRetry(connection, notebookId, value, searchMode, searchController.signal);
       if (current !== request.current) return;
       if (result.notebook_id !== notebookId || result.mode !== searchMode) {
         throw new Error("The search response does not match this notebook and mode.");
@@ -340,6 +341,36 @@ export function NotebookSearch({
       </div>
     </div>
   </section>;
+}
+
+async function searchWithBusyRetry(
+  connection: CoreConnection, notebookId: string, query: string, mode: SearchMode, signal: AbortSignal,
+) {
+  let delay = 500;
+  for (let retries = 0; ; retries++) {
+    signal.throwIfAborted();
+    try {
+      return await searchNotebook(connection, notebookId, query, mode, signal);
+    } catch (cause) {
+      if (mode !== "meaning" || !(cause instanceof CoreApiError) || cause.status !== 503
+        || cause.code !== "search_busy" || retries === MAX_MEANING_BUSY_RETRIES) throw cause;
+    }
+    // Aborting the HTTP request doesn't free the core's Meaning slot. Give it
+    // up to about two minutes to finish, while keeping edits and navigation cancellable.
+    await new Promise<void>((resolve, reject) => {
+      signal.throwIfAborted();
+      const cancel = () => {
+        window.clearTimeout(retry);
+        reject(signal.reason);
+      };
+      const retry = window.setTimeout(() => {
+        signal.removeEventListener("abort", cancel);
+        resolve();
+      }, delay);
+      signal.addEventListener("abort", cancel, { once: true });
+    });
+    delay = Math.min(delay * 2, 2000);
+  }
 }
 
 function searchSummary(response: NotebookSearchResponse) {
