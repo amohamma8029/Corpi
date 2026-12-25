@@ -346,13 +346,16 @@ export function App() {
               const sameImport = updated.current_import_id === source.current_import_id;
               const currentId = selected ? source.current_import_id : updated.current_import_id;
               const pendingId = selected ? source.pending_import_id : updated.pending_import_id;
+              const currentFilename = selected && !sameImport ? source.current_import_filename : updated.current_import_filename;
               const pageCount = selected && !sameImport ? source.page_count : updated.page_count;
               const pageCountRefresh = (pageCount != null || currentId !== source.current_import_id || source.pageCountRefresh === "once"
                 || stoppedProcessing.has(source.id)) ? "checked" : source.pageCountRefresh;
-              if (currentId === source.current_import_id && pendingId === source.pending_import_id && source.page_count === pageCount
+              if (currentId === source.current_import_id && pendingId === source.pending_import_id
+                && source.current_import_filename === currentFilename && source.page_count === pageCount
                 && source.pageCountRefresh === pageCountRefresh) return source;
               changed = true;
-              return { ...source, current_import_id: currentId, pending_import_id: pendingId, page_count: pageCount, pageCountRefresh };
+              return { ...source, current_import_id: currentId, pending_import_id: pendingId,
+                current_import_filename: currentFilename, page_count: pageCount, pageCountRefresh };
             });
             return changed ? next : current;
           });
@@ -463,6 +466,7 @@ export function App() {
     setSavedFiles({ items, error: null });
     const currentImport = items.find(item => item.is_current);
     const currentId = currentImport?.id ?? null;
+    const currentFilename = currentImport?.filename ?? null;
     const pendingId = items.find(item => item.is_pending)?.id ?? null;
     setSources(current => {
       const source = current.find(item => item.id === sourceId);
@@ -474,9 +478,10 @@ export function App() {
         if (currentImport.state === "pending") pageCountRefresh = "processing";
         else if (pageCountRefresh === "processing" || (!pageCountRefresh && currentImport.state === "ready")) pageCountRefresh = "once";
       }
-      if (sameImport && source.pending_import_id === pendingId && source.pageCountRefresh === pageCountRefresh) return current;
+      if (sameImport && source.pending_import_id === pendingId && source.current_import_filename === currentFilename
+        && source.pageCountRefresh === pageCountRefresh) return current;
       return current.map(item => item === source ? { ...source, page_count: pageCount, current_import_id: currentId,
-        pending_import_id: pendingId, pageCountRefresh } : item);
+        current_import_filename: currentFilename, pending_import_id: pendingId, pageCountRefresh } : item);
     });
   }
 
@@ -763,10 +768,11 @@ export function App() {
     const source = sources.find(item => item.id === sourceId);
     if (!source) return;
     const entry = reading[selectedNotebookId]?.find(item => item.importId === importId);
+    const currentFilename = source.current_import_id === importId ? source.current_import_filename : null;
     ++viewerRequest.current;
     setViewerOpener(opener);
     setViewerPage(page);
-    setViewerImport({ source_id: sourceId, id: importId, filename: entry?.filename ?? source.display_name });
+    setViewerImport({ source_id: sourceId, id: importId, filename: currentFilename ?? entry?.filename ?? source.display_name });
   }
 
   const notebookForm = <NotebookForm title={notebookTitle} onTitle={setNotebookTitle} onSubmit={submitNotebook}

@@ -883,6 +883,7 @@ def test_changed_replace_stays_pending_until_processing_publication(app_client) 
     assert len(sources) == 1
     assert sources[0]["current_import_id"] == first["import_id"]
     assert sources[0]["pending_import_id"] == second.json()["import_id"]
+    assert sources[0]["current_import_filename"] == "version-one.pdf"
     assert sources[0]["page_count"] == 1
 
     publish_pdf_extraction(store, extraction, passage)
@@ -896,7 +897,10 @@ def test_changed_replace_stays_pending_until_processing_publication(app_client) 
         new_readiness.source_version_id
         == store.load_pdf_import(second.json()["import_id"]).source_version_id
     )
-    assert client.get(sources_url, headers=auth_headers()).json()[0]["page_count"] == 2
+    published = client.get(sources_url, headers=auth_headers()).json()[0]
+    assert published["display_name"] == "version-one.pdf"
+    assert published["current_import_filename"] == "updated.pdf"
+    assert published["page_count"] == 2
 
     # Legacy extraction records can lack page evidence. A newer record with the
     # same timestamp wins by insertion order and cannot borrow an older count.

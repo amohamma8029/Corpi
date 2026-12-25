@@ -32,6 +32,10 @@ class SourcePayload(BaseModel):
     updated_at: str
     current_import_id: str | None
     pending_import_id: str | None
+    current_import_filename: str | None = Field(
+        default=None,
+        description="Original filename of the current saved PDF import, if there is one.",
+    )
     page_count: int | None = Field(
         default=None,
         description="Page total from the latest extraction of the current PDF import, if known.",
@@ -94,7 +98,8 @@ def list_sources(notebook_id: str, request: Request) -> list[SourcePayload]:
     except (PersistenceError, ValueError) as error:
         raise HTTPException(status_code=404, detail="notebook does not exist") from error
     result: list[SourcePayload] = []
-    for source, state, page_count in store.list_notebook_sources(notebook_id):
+    for summary in store.list_notebook_sources(notebook_id):
+        source = summary.source
         result.append(
             SourcePayload(
                 id=source.id,
@@ -102,9 +107,10 @@ def list_sources(notebook_id: str, request: Request) -> list[SourcePayload]:
                 display_name=source.display_name,
                 created_at=source.created_at,
                 updated_at=source.updated_at,
-                current_import_id=None if state is None else state.current_import_id,
-                pending_import_id=None if state is None else state.pending_import_id,
-                page_count=page_count,
+                current_import_id=summary.current_import_id,
+                pending_import_id=summary.pending_import_id,
+                current_import_filename=summary.current_import_filename,
+                page_count=summary.page_count,
             )
         )
     return result

@@ -178,7 +178,7 @@ export function Library({ sources, selected, details, onSelect, onRead, history,
     {preview ? <div className="library-preview">
       <Suspense fallback={<p role="status">Loading preview…</p>}>
         <PdfViewer key={previewId} inline sourceId={preview.id} importId={previewId}
-          filename={preview.display_name} renderedPagePixelLimit={pixelLimit} loadBytes={loadPreview}
+          filename={preview.current_import_filename ?? preview.display_name} renderedPagePixelLimit={pixelLimit} loadBytes={loadPreview}
           onOpenReader={(page, opener) => onRead(preview.id, previewId, page, opener)}
           onClose={() => {
             eye.current?.focus();

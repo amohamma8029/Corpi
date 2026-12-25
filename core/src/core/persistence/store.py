@@ -38,6 +38,7 @@ from core.persistence.models import (
     ManagedFileRemoval,
     ModelCallUsage,
     Notebook,
+    NotebookSourceSummary,
     Passage,
     PdfAcquisition,
     PdfImport,
@@ -135,16 +136,13 @@ class PersistenceStore:
                 for row in connection.execute("SELECT * FROM notebooks ORDER BY updated_at DESC,id")
             )
 
-    def list_notebook_sources(
-        self, notebook_id: str
-    ) -> tuple[tuple[Source, SourcePdfState | None, int | None], ...]:
-        """List active sources with PDF state and the current import's known page total."""
+    def list_notebook_sources(self, notebook_id: str) -> tuple[NotebookSourceSummary, ...]:
+        """List active sources with their saved PDF pointers and current file metadata."""
         validate_id(notebook_id)
         with self.database.connect() as connection:
             rows = connection.execute(
-                """SELECT source.*, state.source_id AS state_source_id,
-                          state.current_import_id,state.pending_import_id,
-                          state.revision,state.updated_at AS state_updated_at,
+                """SELECT source.*, state.current_import_id,state.pending_import_id,
+                          current_import.display_filename AS current_import_filename,
                           (SELECT NULLIF(COUNT(*), 0)
                            FROM extraction_pages
                            WHERE extraction_version_id=(
@@ -163,19 +161,16 @@ class PersistenceStore:
                    ORDER BY source.updated_at DESC,source.id""",
                 (notebook_id,),
             ).fetchall()
-            result: list[tuple[Source, SourcePdfState | None, int | None]] = []
-            for row in rows:
-                state = None
-                if row["state_source_id"] is not None:
-                    state = SourcePdfState(
-                        row["state_source_id"],
-                        row["current_import_id"],
-                        row["pending_import_id"],
-                        int(row["revision"]),
-                        row["state_updated_at"],
-                    )
-                result.append((_source(row), state, row["page_count"]))
-            return tuple(result)
+            return tuple(
+                NotebookSourceSummary(
+                    source=_source(row),
+                    current_import_id=row["current_import_id"],
+                    pending_import_id=row["pending_import_id"],
+                    current_import_filename=row["current_import_filename"],
+                    page_count=row["page_count"],
+                )
+                for row in rows
+            )
 
     def create_pdf_acquisition(
         self,
