@@ -1,10 +1,13 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
-import { getNotebookSearchState, searchNotebook, type NotebookSearchResponse, type NotebookSearchResult } from "../api/client";
+import { CoreApiError, getNotebookSearchState, searchNotebook, type NotebookSearchResponse, type NotebookSearchResult } from "../api/client";
 import { NotebookSearch, type NotebookSearchSession } from "./NotebookSearch";
 
-vi.mock("../api/client", () => ({ searchNotebook: vi.fn(), getNotebookSearchState: vi.fn() }));
+vi.mock("../api/client", async (loadActual) => ({
+  ...await loadActual<typeof import("../api/client")>(),
+  searchNotebook: vi.fn(), getNotebookSearchState: vi.fn(),
+}));
 const connection = { base_url: "http://127.0.0.1:1234", token: "test-only" };
 const result: NotebookSearchResult = {
   source_id: "source", source_version_id: "saved-version", index_version_id: "index",
@@ -186,6 +189,98 @@ it("cancels the previous query and waits for composition before automatically se
   await act(async () => finish({ ...response, results: [{ ...result, filename: "older.pdf" }] }));
   expect(screen.getByRole("button", { name: "Open original.pdf, page 2" })).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Open older.pdf, page 2" })).toBeNull();
+});
+
+const searchBusy = new CoreApiError("/notebooks/one/search", 503, {
+  detail: { code: "search_busy", message: "Another meaning search is running. Please retry shortly." },
+});
+
+it.each(["one", "two"])("automatically finishes the latest Meaning search in notebook %s after a held search", async (notebookId) => {
+  vi.useFakeTimers();
+  const original = { ...response, results: [{ ...result, filename: "superseded.pdf" }] };
+  const latest = { ...response, notebook_id: notebookId, results: [{ ...result, filename: "latest.pdf" }] };
+  let completeOriginal: (() => void) | undefined;
+  let busyRejections = 0;
+  vi.mocked(searchNotebook).mockImplementation(async (_, id, query) => {
+    if (query === "earlier query") {
+      // The synchronous core keeps running after the client's signal is aborted.
+      return new Promise(resolve => {
+        completeOriginal = () => {
+          completeOriginal = undefined;
+          resolve(original);
+        };
+      });
+    }
+    if (completeOriginal) {
+      ++busyRejections;
+      throw searchBusy;
+    }
+    expect(id).toBe(notebookId);
+    return latest;
+  });
+  vi.mocked(getNotebookSearchState).mockImplementation(async (_, id) => ({ notebook_id: id, revision: response.revision }));
+
+  const onOpen = vi.fn();
+  const view = render(<NotebookSearch connection={connection} notebookId="one" onOpen={onOpen} />);
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: "earlier query" } });
+  await act(async () => { await vi.advanceTimersByTimeAsync(350); });
+  expect(completeOriginal).toBeTypeOf("function");
+  const earlierSignal = vi.mocked(searchNotebook).mock.calls[0][4];
+  view.rerender(<NotebookSearch connection={connection} notebookId={notebookId} onOpen={onOpen} />);
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: "latest query" } });
+  expect(earlierSignal?.aborted).toBe(true);
+  await act(async () => { await vi.advanceTimersByTimeAsync(350); });
+  expect(busyRejections).toBe(1);
+
+  await act(async () => {
+    completeOriginal!();
+    await vi.advanceTimersByTimeAsync(0);
+  });
+  await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
+  expect(screen.queryByRole("button", { name: "Open latest.pdf, page 2" })).not.toBeNull();
+  expect(screen.queryByRole("button", { name: "Open superseded.pdf, page 2" })).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(searchNotebook).toHaveBeenCalledTimes(3);
+});
+
+it("cancels a busy Meaning retry when the user switches to Words", async () => {
+  vi.useFakeTimers();
+  vi.mocked(searchNotebook).mockRejectedValueOnce(searchBusy).mockResolvedValue({ ...response, mode: "words" });
+  render(<NotebookSearch connection={connection} notebookId="one" onOpen={() => {}} />);
+  submit();
+  await act(async () => {});
+  selectMode("words");
+  await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+  expect(vi.mocked(searchNotebook).mock.calls.map(call => call[3])).toEqual(["meaning", "words"]);
+  expect(screen.getByRole("button", { name: "Open original.pdf, page 2" })).toBeTruthy();
+});
+
+it("shows a persistent busy error after a bounded number of Meaning retries", async () => {
+  vi.useFakeTimers();
+  vi.mocked(searchNotebook).mockRejectedValue(searchBusy);
+  render(<NotebookSearch connection={connection} notebookId="one" onOpen={() => {}} />);
+  submit();
+  await act(async () => { await vi.advanceTimersByTimeAsync(180000); });
+  expect(vi.mocked(searchNotebook).mock.calls.length).toBeGreaterThan(1);
+  expect(vi.mocked(searchNotebook).mock.calls.length).toBeLessThan(100);
+  expect(screen.getByRole("alert").textContent).toBe(searchBusy.message);
+  const requests = vi.mocked(searchNotebook).mock.calls.length;
+  await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+  expect(searchNotebook).toHaveBeenCalledTimes(requests);
+});
+
+it.each([
+  { mode: "meaning", cause: new CoreApiError("/search", 503, { detail: { code: "worker_unavailable", message: searchBusy.message } }) },
+  { mode: "words", cause: searchBusy },
+] as const)("does not retry a $mode request on $cause.code", async ({ mode, cause }) => {
+  vi.useFakeTimers();
+  vi.mocked(searchNotebook).mockRejectedValue(cause);
+  render(<NotebookSearch connection={connection} notebookId="one" onOpen={() => {}} />);
+  if (mode === "words") selectMode(mode);
+  submit();
+  await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+  expect(screen.getByRole("alert").textContent).toBe(cause.message);
+  expect(searchNotebook).toHaveBeenCalledTimes(1);
 });
 
 it("shows a local worker error and permits another explicit search", async () => {
