@@ -50,7 +50,7 @@ const PdfViewer = lazy(() =>
 type CoreStatus = "connecting" | "ok" | "error";
 type ImportIntent = "add" | "replace";
 type SavedFiles = { items: PdfImport[] | null; error: string | null };
-type LibrarySource = NotebookSource & { pageCountRefresh?: "processing" | "once" | "checked" };
+type LibrarySource = NotebookSource & { needsPageCountCheck?: boolean };
 
 const PROCESSING_REFRESH_MS = 2000;
 
@@ -307,7 +307,7 @@ export function App() {
     if (visit.id !== selectedNotebookId) return;
     const rowsToRefresh = new Map(sources.filter(source =>
       (source.id !== selectedSourceId && source.pending_import_id) ||
-      (source.page_count == null && (source.pageCountRefresh === "processing" || source.pageCountRefresh === "once")))
+      (source.page_count == null && (source.current_import_processing || source.needsPageCountCheck)))
       .map(source => [source.id, source]));
     if (!rowsToRefresh.size) return;
     let cancelled = false;
@@ -321,17 +321,8 @@ export function App() {
         const request = notebookRequest.current;
         const isCurrent = () => sameView() && request === notebookRequest.current;
         try {
-          // A first import occupies the current slot while processing. If its page
-          // count is still unknown, check whether processing actually stopped.
-          const stoppedProcessing = new Set<string>();
-          for (const source of rowsToRefresh.values()) {
-            if (source.id === selectedSourceId || source.pageCountRefresh !== "processing" || source.page_count != null) continue;
-            const files = await listPdfImports(connection, source.id).catch(() => null);
-            if (!isCurrent()) return;
-            if (files && !files.some(file => file.id === source.current_import_id && !file.trashed && file.state === "pending")) {
-              stoppedProcessing.add(source.id);
-            }
-          }
+          // The summary returns page evidence and processing state together
+          // for all current imports, including first imports on a fresh visit.
           const items = await listNotebookSources(connection, visit.id);
           if (!isCurrent()) return;
           const byId = new Map(items.filter(item => item.notebook_id === visit.id).map(item => [item.id, item]));
@@ -343,19 +334,19 @@ export function App() {
               const updated = byId.get(source.id);
               if (!updated) return source;
               const selected = source.id === selectedSourceId;
-              const sameImport = updated.current_import_id === source.current_import_id;
+              const useUpdatedCurrent = !selected || updated.current_import_id === source.current_import_id;
               const currentId = selected ? source.current_import_id : updated.current_import_id;
               const pendingId = selected ? source.pending_import_id : updated.pending_import_id;
-              const currentFilename = selected && !sameImport ? source.current_import_filename : updated.current_import_filename;
-              const pageCount = selected && !sameImport ? source.page_count : updated.page_count;
-              const pageCountRefresh = (pageCount != null || currentId !== source.current_import_id || source.pageCountRefresh === "once"
-                || stoppedProcessing.has(source.id)) ? "checked" : source.pageCountRefresh;
+              const currentFilename = useUpdatedCurrent ? updated.current_import_filename : source.current_import_filename;
+              const currentProcessing = useUpdatedCurrent ? updated.current_import_processing : source.current_import_processing;
+              const pageCount = useUpdatedCurrent ? updated.page_count : source.page_count;
               if (currentId === source.current_import_id && pendingId === source.pending_import_id
                 && source.current_import_filename === currentFilename && source.page_count === pageCount
-                && source.pageCountRefresh === pageCountRefresh) return source;
+                && source.current_import_processing === currentProcessing && !source.needsPageCountCheck) return source;
               changed = true;
               return { ...source, current_import_id: currentId, pending_import_id: pendingId,
-                current_import_filename: currentFilename, page_count: pageCount, pageCountRefresh };
+                current_import_filename: currentFilename, current_import_processing: currentProcessing,
+                page_count: pageCount, needsPageCountCheck: false };
             });
             return changed ? next : current;
           });
@@ -416,15 +407,7 @@ export function App() {
       const remembered = saved?.source_id ?? (selectionSourceRef.current || notebookSources.current.get(notebookId) || "");
       const nextSelected = items.some((item) => item.id === remembered) ? remembered : "";
       const unchangedSource = nextSelected && selectionSourceRef.current === nextSelected;
-      setSources(current => {
-        const byId = new Map(current.map(item => [item.id, item]));
-        return items.map(item => {
-          const prior = byId.get(item.id);
-          const pageCountRefresh = item.current_import_id && saved?.outcome_kind === "created" && item.current_import_id === saved.import_id
-            ? "processing" : prior && prior.current_import_id === item.current_import_id ? prior.pageCountRefresh : undefined;
-          return { ...item, pageCountRefresh };
-        });
-      });
+      setSources(items);
       selectSource(nextSelected);
       if (report) setStorage(report);
       setSavedAcquisitions(attempts.filter((item) => item.notebook_id === notebookId && !cancelledAcquisitions.current.has(item.id)));
@@ -467,21 +450,23 @@ export function App() {
     const currentImport = items.find(item => item.is_current);
     const currentId = currentImport?.id ?? null;
     const currentFilename = currentImport?.filename ?? null;
+    const currentProcessing = currentImport ? currentImport.state === "pending" : null;
     const pendingId = items.find(item => item.is_pending)?.id ?? null;
     setSources(current => {
       const source = current.find(item => item.id === sourceId);
       if (!source) return current;
       const sameImport = source.current_import_id === currentId;
       const pageCount = sameImport ? source.page_count : null;
-      let pageCountRefresh = sameImport ? source.pageCountRefresh : undefined;
-      if (currentImport && pageCount == null) {
-        if (currentImport.state === "pending") pageCountRefresh = "processing";
-        else if (pageCountRefresh === "processing" || (!pageCountRefresh && currentImport.state === "ready")) pageCountRefresh = "once";
-      }
+      // A detail read can see completion or a new current import before the
+      // summary does. Give the summary one last read for that import's pages.
+      const finishedProcessing = sameImport && (source.current_import_processing || source.needsPageCountCheck);
+      const newlyReady = currentImport?.state === "ready" && (!sameImport || source.current_import_processing == null);
+      const needsPageCountCheck = pageCount == null && currentProcessing === false && Boolean(finishedProcessing || newlyReady);
       if (sameImport && source.pending_import_id === pendingId && source.current_import_filename === currentFilename
-        && source.pageCountRefresh === pageCountRefresh) return current;
+        && source.current_import_processing === currentProcessing && Boolean(source.needsPageCountCheck) === needsPageCountCheck) return current;
       return current.map(item => item === source ? { ...source, page_count: pageCount, current_import_id: currentId,
-        current_import_filename: currentFilename, pending_import_id: pendingId, pageCountRefresh } : item);
+        current_import_filename: currentFilename, current_import_processing: currentProcessing,
+        pending_import_id: pendingId, needsPageCountCheck } : item);
     });
   }
 

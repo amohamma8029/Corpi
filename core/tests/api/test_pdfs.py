@@ -315,6 +315,7 @@ def test_pdf_upload_persists_verified_original_and_duplicate_add_is_noop(app_cli
     assert repeated["source_id"] == saved["source_id"]
     sources = client.get(f"/notebooks/{notebook_id}/sources", headers=auth_headers())
     assert len(sources.json()) == 1
+    assert sources.json()[0]["current_import_processing"] is True
     assert store.load_pdf_acquisition(saved["id"]).outcome_import_id == saved["import_id"]
     with database.connect() as connection:
         assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == 1
@@ -326,6 +327,9 @@ def test_pdf_upload_persists_verified_original_and_duplicate_add_is_noop(app_cli
     )
     assert cancelled.status_code == 200, cancelled.text
     assert store.load_pdf_import(saved["import_id"]).state == "failed"
+    row = client.get(f"/notebooks/{notebook_id}/sources", headers=auth_headers()).json()[0]
+    assert row["page_count"] is None
+    assert row["current_import_processing"] is False
     retried = client.post(
         f"/sources/{saved['source_id']}/imports/{saved['import_id']}/retry",
         headers=auth_headers(),
@@ -333,6 +337,8 @@ def test_pdf_upload_persists_verified_original_and_duplicate_add_is_noop(app_cli
     assert retried.status_code == 200, retried.text
     assert retried.json()["status"] == "queued"
     assert store.load_pdf_import(saved["import_id"]).state == "pending"
+    row = client.get(f"/notebooks/{notebook_id}/sources", headers=auth_headers()).json()[0]
+    assert row["current_import_processing"] is True
     opened = client.get(
         f"/sources/{saved['source_id']}/imports/{saved['import_id']}/pdf",
         headers=auth_headers(),

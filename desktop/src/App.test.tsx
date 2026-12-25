@@ -895,9 +895,43 @@ it("fills the page count of a new current import after its details close", async
   expect(actions.getAttribute("aria-expanded")).toBe("false");
 });
 
+it("refreshes and sorts first-import page counts after reopening without opening details", async () => {
+  vi.useFakeTimers();
+  const processing = { ...source, page_count: null, current_import_processing: true };
+  const processingB = { ...processing, id: sourceB.id, display_name: sourceB.display_name, current_import_id: "import-2" };
+  const known = { ...source, id: "source-3", display_name: "Counted file", current_import_id: "import-3",
+    page_count: 2, current_import_processing: false };
+  vi.mocked(listNotebookSources).mockResolvedValue([processing, processingB, known]);
+  await act(async () => { render(<App />); });
+  const order = screen.getByRole("combobox", { name: /Sort files/ });
+  fireEvent.change(order, { target: { value: "pages:true" } });
+  const files = () => within(screen.getByRole("list", { name: "Notebook PDFs" })).getAllByRole("listitem");
+  expect(files()[0].textContent).toContain(known.display_name);
+  const row = (name: string) => within(screen.getByRole("button", { name }).closest("li")!);
+  expect(row(source.display_name).getByText("—")).toBeTruthy();
+  expect(row(sourceB.display_name).getByText("—")).toBeTruthy();
+
+  await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+  vi.mocked(listNotebookSources).mockResolvedValue([
+    { ...processing, page_count: 8 }, // Page evidence can arrive while a partial import still awaits review.
+    { ...processingB, current_import_processing: false }, // Terminal failure can leave no page evidence.
+    known,
+  ]);
+  await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+  expect(row(source.display_name).queryByText("8")).not.toBeNull();
+  expect(files()[0].textContent).toContain(source.display_name);
+  expect(files()[2].textContent).toContain(sourceB.display_name);
+  expect(row(sourceB.display_name).getByText("—")).toBeTruthy();
+  expect(listNotebookSources).toHaveBeenCalledTimes(3);
+  expect(listPdfImports).not.toHaveBeenCalled();
+  expect(getExtraction).not.toHaveBeenCalled();
+  await act(async () => { await vi.advanceTimersByTimeAsync(12000); });
+  expect(listNotebookSources).toHaveBeenCalledTimes(3);
+});
+
 it("stops refreshing a failed current import that never got a page count", async () => {
   vi.useFakeTimers();
-  vi.mocked(listNotebookSources).mockResolvedValue([{ ...source, page_count: null }]);
+  vi.mocked(listNotebookSources).mockResolvedValue([{ ...source, page_count: null, current_import_processing: true }]);
   vi.mocked(listPdfImports).mockResolvedValue([{ ...failedImport, state: "pending" }]);
   await act(async () => { render(<App />); });
   const actions = screen.getByRole("button", { name: `File actions for ${source.display_name}` });
@@ -905,12 +939,13 @@ it("stops refreshing a failed current import that never got a page count", async
   expect(screen.getByRole("button", { name: "Cancel processing" })).toBeTruthy();
   await act(async () => { fireEvent.click(actions); });
   vi.mocked(listPdfImports).mockResolvedValue([failedImport]);
+  vi.mocked(listNotebookSources).mockResolvedValue([{ ...source, page_count: null, current_import_processing: false }]);
   await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
   expect(listNotebookSources).toHaveBeenCalledTimes(2);
-  expect(listPdfImports).toHaveBeenCalledTimes(2);
+  expect(listPdfImports).toHaveBeenCalledTimes(1);
   await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
   expect(listNotebookSources).toHaveBeenCalledTimes(2);
-  expect(listPdfImports).toHaveBeenCalledTimes(2);
+  expect(listPdfImports).toHaveBeenCalledTimes(1);
 });
 
 it("does not overlap a held Library poll or replay it after a notebook round trip", async () => {
