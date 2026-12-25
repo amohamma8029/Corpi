@@ -338,6 +338,43 @@ it("sorts known page totals first and resumes only the painted version in its ow
   expect(screen.getByRole("dialog").textContent).toBe("replacement page 1");
 });
 
+it.each(["Library row", "inline preview"])("labels a published replacement by its saved filename from the %s", async (opener) => {
+  vi.useFakeTimers();
+  const pending = { ...source, display_name: "old.pdf", current_import_filename: "old.pdf", pending_import_id: "updated" };
+  const published = { ...pending, current_import_id: "updated", current_import_filename: "updated.pdf",
+    pending_import_id: null, page_count: 8 };
+  vi.mocked(listNotebookSources).mockResolvedValue([pending]);
+  await act(async () => { render(<App />); });
+  expect(screen.getByText("Replacement pending")).toBeTruthy();
+
+  vi.mocked(listNotebookSources).mockResolvedValue([published]);
+  await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+  vi.useRealTimers();
+  expect(screen.queryByText("Replacement pending")).toBeNull();
+  expect(listPdfImports).not.toHaveBeenCalled();
+  const control = opener === "inline preview"
+    ? screen.getByRole("button", { name: "Preview old.pdf" })
+    : screen.getByRole("button", { name: "old.pdf" });
+  fireEvent.click(control);
+  await screen.findByRole("dialog");
+  const firstReader = vi.mocked(PdfViewer).mock.calls.at(-1)![0];
+  expect(firstReader.importId).toBe("updated");
+  expect(firstReader.filename).toBe("updated.pdf");
+  if (opener === "inline preview") {
+    expect(firstReader.inline).toBe(true);
+    act(() => firstReader.onOpenReader!(3, control));
+  }
+  const reader = vi.mocked(PdfViewer).mock.calls.at(-1)![0];
+  expect(reader.inline).toBeFalsy();
+  expect(reader.importId).toBe("updated");
+  expect(reader.filename).toBe("updated.pdf");
+  const page = opener === "inline preview" ? 3 : 1;
+  expect(reader.initialPage).toBe(page);
+  act(() => reader.onPageChange!(page, 8));
+  act(() => reader.onClose());
+  expect(screen.getByRole("button", { name: `Resume updated.pdf, page ${page} of 8` })).toBeTruthy();
+});
+
 it("restores complete and partial attempts with the correct recovery controls", async () => {
   vi.mocked(listPdfAcquisitions).mockResolvedValue([
     savedAttempt,
