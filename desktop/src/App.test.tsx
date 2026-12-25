@@ -1074,7 +1074,9 @@ it.each([
   fireEvent.change(input, { target: { value: "rainfall" } });
   fireEvent.click(screen.getByRole("button", { name: "Search" }));
   expect((await screen.findByRole("list", { name: "Search results" })).textContent).toContain(searchResult.text);
-  expect(searchNotebook).toHaveBeenCalledWith(connection, notebook.id, "rainfall", mode, expect.any(AbortSignal));
+  const request = vi.mocked(searchNotebook).mock.calls[0];
+  expect(request.slice(0, 4)).toEqual([connection, notebook.id, "rainfall", mode]);
+  expect(request[4]).toEqual(mode === "words" ? expect.any(AbortSignal) : undefined);
   if (action === "trash") vi.mocked(listNotebookSources).mockResolvedValue([]);
   fireEvent.click(screen.getByRole("button", { name: "Browse files" }));
   fireEvent.click(screen.getByRole("button", { name: action === "trash" ? "Move source to trash" : "Review Again" }));

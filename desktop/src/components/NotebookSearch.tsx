@@ -11,6 +11,7 @@ type SearchMode = NotebookSearchResponse["mode"];
 const SEARCH_PAUSE_MS = 350;
 const MAX_MEANING_BUSY_RETRIES = 60;
 const SEARCH_CHANGED = "Search data changed. Search again for current results.";
+const activeMeaningSearches = new WeakMap<CoreConnection, Set<() => void>>();
 const searchModes = [
   { value: "meaning", label: "Meaning" },
   { value: "words", label: "Words" },
@@ -346,17 +347,17 @@ export function NotebookSearch({
 async function searchWithBusyRetry(
   connection: CoreConnection, notebookId: string, query: string, mode: SearchMode, signal: AbortSignal,
 ) {
+  if (mode === "words") return searchNotebook(connection, notebookId, query, mode, signal);
   let delay = 500;
   for (let retries = 0; ; retries++) {
-    signal.throwIfAborted();
     try {
-      return await searchNotebook(connection, notebookId, query, mode, signal);
+      return await requestMeaningSearch(connection, notebookId, query, signal);
     } catch (cause) {
-      if (mode !== "meaning" || !(cause instanceof CoreApiError) || cause.status !== 503
+      if (!(cause instanceof CoreApiError) || cause.status !== 503
         || cause.code !== "search_busy" || retries === MAX_MEANING_BUSY_RETRIES) throw cause;
     }
-    // Aborting the HTTP request doesn't free the core's Meaning slot. Give it
-    // up to about two minutes to finish, while keeping edits and navigation cancellable.
+    // Another caller can hold the core slot. Retry that response for at most
+    // about two minutes, independently of waiting for our own request.
     await new Promise<void>((resolve, reject) => {
       signal.throwIfAborted();
       const cancel = () => {
@@ -370,6 +371,41 @@ async function searchWithBusyRetry(
       signal.addEventListener("abort", cancel, { once: true });
     });
     delay = Math.min(delay * 2, 2000);
+  }
+}
+
+async function requestMeaningSearch(
+  connection: CoreConnection, notebookId: string, query: string, signal: AbortSignal,
+) {
+  let active = activeMeaningSearches.get(connection);
+  while (active) {
+    const waiters = active;
+    await new Promise<void>((resolve, reject) => {
+      signal.throwIfAborted();
+      const cancel = () => {
+        waiters.delete(resume);
+        reject(signal.reason);
+      };
+      const resume = () => {
+        signal.removeEventListener("abort", cancel);
+        resolve();
+      };
+      waiters.add(resume);
+      signal.addEventListener("abort", cancel, { once: true });
+    });
+    active = activeMeaningSearches.get(connection);
+  }
+
+  signal.throwIfAborted();
+  const waiters = new Set<() => void>();
+  activeMeaningSearches.set(connection, waiters);
+  try {
+    // An aborted fetch doesn't free the core's slot. Keep the transport open
+    // through completion; the view still cancels queued work and ignores stale results.
+    return await searchNotebook(connection, notebookId, query, "meaning");
+  } finally {
+    activeMeaningSearches.delete(connection);
+    for (const resume of waiters) resume();
   }
 }
 
