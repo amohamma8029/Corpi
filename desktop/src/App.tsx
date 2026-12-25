@@ -128,7 +128,7 @@ export function App() {
     setReading(all => {
       const prior = all[selectedNotebookId] ?? [];
       const entry = { sourceId, importId, page, pages, filename };
-      const next: Reading[] = [entry, ...prior.filter(item => item.sourceId !== sourceId)];
+      const next: Reading[] = [entry, ...prior.filter(item => item.importId !== importId)];
       if (next[3]?.thumbnail) next[3] = { ...next[3], thumbnail: undefined };
       return { ...all, [selectedNotebookId]: next };
     });
