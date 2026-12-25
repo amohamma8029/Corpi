@@ -338,6 +338,70 @@ it("sorts known page totals first and resumes only the painted version in its ow
   expect(screen.getByRole("dialog").textContent).toBe("replacement page 1");
 });
 
+it("keeps separate reading positions for a source's earlier and current saved PDFs", { timeout: 15000 }, async () => {
+  const other = { ...notebook, id: "other", title: "Another notebook" };
+  const earlier = { ...failedImport, filename: "old.pdf", state: "ready" };
+  const updated = { ...earlier, id: "updated", filename: "updated.pdf", source_version_id: "version-2" };
+  const firstRow = { ...source, display_name: "old.pdf", current_import_filename: earlier.filename };
+  const secondRow = { ...sourceB, current_import_id: "second" };
+  const thirdRow = { ...source, id: "source-3", display_name: "Third source", current_import_id: "third" };
+  let rows: Awaited<ReturnType<typeof listNotebookSources>> = [firstRow, secondRow, thirdRow];
+  vi.mocked(listNotebooks).mockResolvedValue([notebook, other]);
+  vi.mocked(listNotebookSources).mockImplementation(async (_, id) => id === notebook.id ? rows : []);
+  await act(async () => { render(<App />); });
+
+  async function read(label: string, importId: string, page: number, pages: number) {
+    fireEvent.click(screen.getByRole("button", { name: label }));
+    await screen.findByRole("dialog");
+    const reader = vi.mocked(PdfViewer).mock.calls.at(-1)![0];
+    expect(reader.importId).toBe(importId);
+    act(() => reader.onPageChange!(page, pages));
+    act(() => reader.onClose());
+  }
+
+  await read(thirdRow.display_name, thirdRow.current_import_id, 3, 7);
+  await read(firstRow.display_name, earlier.id, 4, 8);
+  await read(secondRow.display_name, secondRow.current_import_id, 2, 5);
+  chooseNotebook(other.title);
+  await screen.findByText("Add your first PDF");
+  expect(screen.queryByRole("region", { name: "Continue reading" })).toBeNull();
+  rows = [{ ...firstRow, current_import_id: updated.id, current_import_filename: updated.filename }, secondRow, thirdRow];
+  chooseNotebook(notebook.title);
+  await screen.findByRole("button", { name: firstRow.display_name });
+  await read(firstRow.display_name, updated.id, 6, 12);
+
+  const shelf = within(screen.getByRole("region", { name: "Continue reading" }));
+  const olderCard = "Resume old.pdf, page 4 of 8, earlier version";
+  const currentCard = "Resume updated.pdf, page 6 of 12";
+  expect(shelf.queryByRole("button", { name: olderCard })).not.toBeNull();
+  expect(shelf.getByRole("button", { name: currentCard })).toBeTruthy();
+  expect(shelf.getAllByRole("button")).toHaveLength(3);
+  expect(shelf.queryByRole("button", { name: /Resume Third source/ })).toBeNull();
+  fireEvent.change(screen.getByRole("combobox", { name: /Sort files/ }), { target: { value: "opened:true" } });
+  const files = within(screen.getByRole("list", { name: "Notebook PDFs" })).getAllByRole("listitem");
+  expect(files[0].textContent).toContain(firstRow.display_name);
+  expect(files[1].textContent).toContain(secondRow.display_name);
+
+  fireEvent.click(shelf.getByRole("button", { name: olderCard }));
+  expect(screen.getByRole("dialog").textContent).toBe(`${earlier.id} page 4`);
+  act(() => vi.mocked(PdfViewer).mock.calls.at(-1)![0].onClose());
+  fireEvent.click(shelf.getByRole("button", { name: currentCard }));
+  expect(screen.getByRole("dialog").textContent).toBe(`${updated.id} page 6`);
+  act(() => vi.mocked(PdfViewer).mock.calls.at(-1)![0].onClose());
+
+  const previous = { ...earlier, is_current: false };
+  vi.mocked(listPdfImports).mockResolvedValue([updated, previous]);
+  await expandFile(firstRow.display_name);
+  const history = within(await screen.findByTestId(`pdf-import-${earlier.id}`));
+  vi.mocked(listPdfImports).mockResolvedValue([updated, { ...previous, trashed: true }]);
+  vi.mocked(trashPdfImport).mockResolvedValue({ import_id: earlier.id, source_id: source.id, purge_deadline_at: notebook.updated_at });
+  fireEvent.click(history.getByRole("button", { name: "Remove earlier import" }));
+  await history.findByText("In trash; retained for 30 days");
+  expect(shelf.queryByRole("button", { name: olderCard })).toBeNull();
+  expect(shelf.getByRole("button", { name: currentCard })).toBeTruthy();
+  expect(shelf.getByRole("button", { name: /Resume Third source/ })).toBeTruthy();
+});
+
 it.each(["Library row", "inline preview"])("labels a published replacement by its saved filename from the %s", async (opener) => {
   vi.useFakeTimers();
   const pending = { ...source, display_name: "old.pdf", current_import_filename: "old.pdf", pending_import_id: "updated" };

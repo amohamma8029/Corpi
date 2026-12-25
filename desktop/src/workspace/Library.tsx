@@ -113,7 +113,10 @@ export function Library({ sources, selected, details, onSelect, onRead, history,
     load(previewSource!, previewId, signal), [load, previewSource, previewId]);
   const currentImports = new Map(sources.map(s => [s.id, s.current_import_id]));
   const recent = history.filter(entry => currentImports.has(entry.sourceId));
-  const ranks = new Map(recent.map((entry, i) => [entry.sourceId, recent.length - i]));
+  const ranks = new Map<string, number>();
+  recent.forEach((entry, i) => {
+    if (!ranks.has(entry.sourceId)) ranks.set(entry.sourceId, recent.length - i);
+  });
   const counts = new Map(recent.map(entry => [entry.importId, entry.pages]));
   const pages = (source: NotebookSource) => counts.get(source.current_import_id ?? "") ?? source.page_count;
   const sorted = [...sources].sort((a, b) => {
