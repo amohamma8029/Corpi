@@ -32,6 +32,8 @@ from core.questions.retrieval import (
     _retrieval_slots,
     _retrieval_waiters,
     _run_retrieval,
+    _validation_slots,
+    _validation_waiters,
     fuse_question_hits,
 )
 from core.questions.selection import ReadyQuestionPdf, SelectedPdf
@@ -1028,6 +1030,148 @@ def test_stop_is_not_blocked_by_selection_validation(store, original, monkeypatc
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(task, 1)
+        finally:
+            release.set()
+
+    asyncio.run(scenario())
+
+
+def test_stop_is_not_blocked_by_generation_metadata(store, original, monkeypatch):
+    questions, conversation, attempt, _, owner = start_question(store, original)
+    service = QuestionRetrieval(questions, FakeQueries(store))
+    original_metadata = service._generation_metadata
+    blocked = threading.Event()
+    release = threading.Event()
+
+    def wrapped(*args, **kwargs):
+        blocked.set()
+        assert release.wait(5)
+        return original_metadata(*args, **kwargs)
+
+    monkeypatch.setattr(service, "_generation_metadata", wrapped)
+
+    async def scenario():
+        task = asyncio.create_task(
+            service.retrieve(
+                conversation.notebook_id,
+                conversation.id,
+                attempt.id,
+                owner_instance_id=owner,
+                query="rainfall",
+            )
+        )
+        try:
+            assert await asyncio.to_thread(blocked.wait, 2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 1)
+        finally:
+            release.set()
+
+    asyncio.run(scenario())
+
+
+def test_repeated_cancellation_bounds_initial_validation_workers(store, original):
+    questions, conversation, attempt, _, owner = start_question(store, original)
+    service = QuestionRetrieval(questions, FakeQueries(store))
+
+    def new_task():
+        return asyncio.create_task(
+            service.retrieve(
+                conversation.notebook_id,
+                conversation.id,
+                attempt.id,
+                owner_instance_id=owner,
+                query="rainfall",
+            )
+        )
+
+    async def scenario():
+        slots = threading.BoundedSemaphore(2)
+        slots.acquire()
+        slots.acquire()
+        _validation_slots.set(slots)
+        _validation_waiters.set(threading.BoundedSemaphore(4))
+        first = [new_task() for _ in range(2)]
+        await asyncio.sleep(0.2)
+        for task in first:
+            task.cancel()
+        rest = [new_task() for _ in range(5)]
+        await asyncio.sleep(0.2)
+        busy = []
+        for task in rest:
+            if not task.done():
+                continue
+            error = task.exception()
+            if isinstance(error, SearchFailure) and error.code == "search_busy":
+                busy.append(task)
+        assert len(busy) == 3
+        slots.release()
+        slots.release()
+        results = await asyncio.gather(*first, *rest, return_exceptions=True)
+        assert sum(not isinstance(result, BaseException) for result in results) == 2
+
+    asyncio.run(scenario())
+
+
+def test_repeated_cancellation_bounds_final_validation_workers(store, original, monkeypatch):
+    questions, conversation, attempt, _, owner = start_question(store, original)
+    service = QuestionRetrieval(questions, FakeQueries(store))
+    original_load = questions.load_retrieval_selection
+    first_blocked = threading.Event()
+    second_blocked = threading.Event()
+    release = threading.Event()
+    lock = threading.Lock()
+    calls = 0
+
+    def wrapped(*args, **kwargs):
+        nonlocal calls
+        with lock:
+            calls += 1
+            call = calls
+        if call == 2:
+            first_blocked.set()
+            assert release.wait(5)
+        elif call == 4:
+            second_blocked.set()
+            assert release.wait(5)
+        return original_load(*args, **kwargs)
+
+    monkeypatch.setattr(questions, "load_retrieval_selection", wrapped)
+
+    def new_task():
+        return asyncio.create_task(
+            service.retrieve(
+                conversation.notebook_id,
+                conversation.id,
+                attempt.id,
+                owner_instance_id=owner,
+                query="rainfall",
+            )
+        )
+
+    async def scenario():
+        _validation_slots.set(threading.BoundedSemaphore(2))
+        _validation_waiters.set(threading.BoundedSemaphore(4))
+        first = new_task()
+        try:
+            assert await asyncio.to_thread(first_blocked.wait, 2)
+            second = new_task()
+            assert await asyncio.to_thread(second_blocked.wait, 2)
+            rest = [new_task() for _ in range(5)]
+            await asyncio.sleep(0.3)
+            busy = []
+            for task in rest:
+                if not task.done():
+                    continue
+                error = task.exception()
+                if isinstance(error, SearchFailure) and error.code == "search_busy":
+                    busy.append(task)
+            assert len(busy) == 1
+            for task in (first, second, *rest):
+                task.cancel()
+            release.set()
+            await asyncio.gather(first, second, *rest, return_exceptions=True)
         finally:
             release.set()
 
