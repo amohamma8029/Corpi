@@ -27,6 +27,7 @@ from core.questions.retrieval import (
     GenerationGroup,
     QuestionRetrieval,
     RetrievalRepresentation,
+    RetrievalResult,
     RetrievalSettings,
     _retrieval_limiter,
     _retrieval_slots,
@@ -1071,9 +1072,26 @@ def test_stop_is_not_blocked_by_generation_metadata(store, original, monkeypatch
     asyncio.run(scenario())
 
 
-def test_repeated_cancellation_bounds_initial_validation_workers(store, original):
+def test_repeated_cancellation_bounds_initial_validation_workers(store, original, monkeypatch):
     questions, conversation, attempt, _, owner = start_question(store, original)
     service = QuestionRetrieval(questions, FakeQueries(store))
+    original_load = questions.load_retrieval_selection
+    blocked = [threading.Event(), threading.Event()]
+    release = threading.Event()
+    lock = threading.Lock()
+    calls = 0
+
+    def wrapped(*args, **kwargs):
+        nonlocal calls
+        with lock:
+            calls += 1
+            call = calls
+        if call <= len(blocked):
+            blocked[call - 1].set()
+            assert release.wait(5), "test did not release a blocked initial validation"
+        return original_load(*args, **kwargs)
+
+    monkeypatch.setattr(questions, "load_retrieval_selection", wrapped)
 
     def new_task():
         return asyncio.create_task(
@@ -1087,29 +1105,35 @@ def test_repeated_cancellation_bounds_initial_validation_workers(store, original
         )
 
     async def scenario():
-        slots = threading.BoundedSemaphore(2)
-        slots.acquire()
-        slots.acquire()
-        _validation_slots.set(slots)
+        _validation_slots.set(threading.BoundedSemaphore(2))
         _validation_waiters.set(threading.BoundedSemaphore(4))
         first = [new_task() for _ in range(2)]
-        await asyncio.sleep(0.2)
-        for task in first:
-            task.cancel()
-        rest = [new_task() for _ in range(5)]
-        await asyncio.sleep(0.2)
-        busy = []
-        for task in rest:
-            if not task.done():
-                continue
-            error = task.exception()
-            if isinstance(error, SearchFailure) and error.code == "search_busy":
-                busy.append(task)
-        assert len(busy) == 3
-        slots.release()
-        slots.release()
-        results = await asyncio.gather(*first, *rest, return_exceptions=True)
-        assert sum(not isinstance(result, BaseException) for result in results) == 2
+        rest: list[asyncio.Task[RetrievalResult]] = []
+        try:
+            for event in blocked:
+                assert await asyncio.to_thread(event.wait, 2)
+            for task in first:
+                task.cancel()
+            cancelled = await asyncio.wait_for(asyncio.gather(*first, return_exceptions=True), 1)
+            assert all(isinstance(result, asyncio.CancelledError) for result in cancelled)
+            rest = [new_task() for _ in range(5)]
+            done, pending = await asyncio.wait(rest, timeout=5, return_when=asyncio.FIRST_COMPLETED)
+            assert len(done) == 1 and len(pending) == 4, (done, pending)
+            busy = next(iter(done))
+            error = busy.exception()
+            assert isinstance(error, SearchFailure) and error.code == "search_busy"
+            with lock:
+                assert calls == 2, calls
+            release.set()
+            resumed = [task for task in rest if task is not busy]
+            results = await asyncio.wait_for(asyncio.gather(*resumed, return_exceptions=True), 10)
+            assert all(isinstance(result, RetrievalResult) for result in results), results
+        finally:
+            release.set()
+            for task in [*first, *rest]:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*first, *rest, return_exceptions=True)
 
     asyncio.run(scenario())
 
@@ -1131,10 +1155,10 @@ def test_repeated_cancellation_bounds_final_validation_workers(store, original, 
             call = calls
         if call == 2:
             first_blocked.set()
-            assert release.wait(5)
+            assert release.wait(5), "test did not release the first blocked final validation"
         elif call == 4:
             second_blocked.set()
-            assert release.wait(5)
+            assert release.wait(5), "test did not release the second blocked final validation"
         return original_load(*args, **kwargs)
 
     monkeypatch.setattr(questions, "load_retrieval_selection", wrapped)
@@ -1154,26 +1178,39 @@ def test_repeated_cancellation_bounds_final_validation_workers(store, original, 
         _validation_slots.set(threading.BoundedSemaphore(2))
         _validation_waiters.set(threading.BoundedSemaphore(4))
         first = new_task()
+        second: asyncio.Task[RetrievalResult] | None = None
+        rest: list[asyncio.Task[RetrievalResult]] = []
         try:
             assert await asyncio.to_thread(first_blocked.wait, 2)
             second = new_task()
             assert await asyncio.to_thread(second_blocked.wait, 2)
+            first.cancel()
+            second.cancel()
+            cancelled = await asyncio.wait_for(
+                asyncio.gather(first, second, return_exceptions=True), 1
+            )
+            assert all(isinstance(result, asyncio.CancelledError) for result in cancelled)
             rest = [new_task() for _ in range(5)]
-            await asyncio.sleep(0.3)
-            busy = []
-            for task in rest:
-                if not task.done():
-                    continue
-                error = task.exception()
-                if isinstance(error, SearchFailure) and error.code == "search_busy":
-                    busy.append(task)
-            assert len(busy) == 1
-            for task in (first, second, *rest):
-                task.cancel()
+            done, pending = await asyncio.wait(rest, timeout=5, return_when=asyncio.FIRST_COMPLETED)
+            assert len(done) == 1 and len(pending) == 4, (done, pending)
+            busy = next(iter(done))
+            error = busy.exception()
+            assert isinstance(error, SearchFailure) and error.code == "search_busy"
+            with lock:
+                assert calls == 4, calls
             release.set()
-            await asyncio.gather(first, second, *rest, return_exceptions=True)
+            resumed = [task for task in rest if task is not busy]
+            results = await asyncio.wait_for(asyncio.gather(*resumed, return_exceptions=True), 10)
+            assert all(isinstance(result, RetrievalResult) for result in results), results
         finally:
             release.set()
+            for task in [first, second, *rest]:
+                if task is not None and not task.done():
+                    task.cancel()
+            await asyncio.gather(
+                *(task for task in [first, second, *rest] if task is not None),
+                return_exceptions=True,
+            )
 
     asyncio.run(scenario())
 
