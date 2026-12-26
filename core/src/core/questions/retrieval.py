@@ -38,6 +38,12 @@ _retrieval_slots = RunVar[threading.BoundedSemaphore | None](
 _retrieval_waiters = RunVar[threading.BoundedSemaphore | None](
     "question_retrieval_waiters", default=None
 )
+_validation_slots = RunVar[threading.BoundedSemaphore | None](
+    "question_validation_slots", default=None
+)
+_validation_waiters = RunVar[threading.BoundedSemaphore | None](
+    "question_validation_waiters", default=None
+)
 
 
 class _RetrievalStopped(Exception):
@@ -82,6 +88,35 @@ async def _run_retrieval[Result](
                 waiters.release()
 
     return await anyio.to_thread.run_sync(run_limited, limiter=limiter, abandon_on_cancel=True)
+
+
+async def _run_validation[Result](operation: Callable[[], Result]) -> Result:
+    """Run a read-only validation off the event loop under a bounded gate."""
+    slots = _validation_slots.get()
+    if slots is None:
+        slots = threading.BoundedSemaphore(2)
+        _validation_slots.set(slots)
+    waiters = _validation_waiters.get()
+    if waiters is None:
+        waiters = threading.BoundedSemaphore(4)
+        _validation_waiters.set(waiters)
+
+    def run_limited() -> Result:
+        if not waiters.acquire(blocking=False):
+            raise SearchFailure(
+                "search_busy", "Too many validation reads are queued. Please retry.", 503
+            )
+        waiting = True
+        try:
+            with slots:
+                waiters.release()
+                waiting = False
+                return operation()
+        finally:
+            if waiting:
+                waiters.release()
+
+    return await anyio.to_thread.run_sync(run_limited, abandon_on_cancel=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,16 +237,15 @@ class QuestionRetrieval:
         """Return fused candidates for one running attempt, or no result if invalidated."""
         if not query.strip() or len(query) > 8192:
             raise ValueError("invalid_search_query")
-        attempt, selection = await anyio.to_thread.run_sync(
+        attempt, selection = await _run_validation(
             lambda: self.questions.load_retrieval_selection(
                 notebook_id,
                 conversation_id,
                 attempt_id,
                 owner_instance_id=owner_instance_id,
-            ),
-            abandon_on_cancel=True,
+            )
         )
-        manifest_id, groups = self._generation_metadata(selection)
+        manifest_id, groups = await _run_validation(lambda: self._generation_metadata(selection))
         stop_event = threading.Event()
         try:
             keyword_hits, meaning_hits = await self._search_both(
@@ -226,14 +260,13 @@ class QuestionRetrieval:
             stop_event.set()
             raise
         candidates = fuse_question_hits(keyword_hits, meaning_hits)
-        current, current_selection = await anyio.to_thread.run_sync(
+        current, current_selection = await _run_validation(
             lambda: self.questions.load_retrieval_selection(
                 notebook_id,
                 conversation_id,
                 attempt_id,
                 owner_instance_id=owner_instance_id,
-            ),
-            abandon_on_cancel=True,
+            )
         )
         same_selection = _selection_identity(current_selection) == _selection_identity(selection)
         if current.id != attempt.id or not same_selection:
