@@ -501,6 +501,13 @@ export function App() {
     void refreshExtractionFor(sourceId);
   }
 
+  function invalidateNotebookSearch(notebookId: string) {
+    // A successful write also invalidates the saved result when the user is in another notebook.
+    const session = searchSessions.current.get(notebookId);
+    if (session) session.result = null;
+    if (currentNotebook.current.id === notebookId) setSearchInvalidation(value => value + 1);
+  }
+
   async function updateReview(decision: "confirmed" | "declined" | "reopen") {
     if (!connection || !extraction?.extraction_id || !extraction.review || reviewAction.current !== null || processingAction.current !== null) return;
     // A review write owns this view until it settles. Older reads and actions
@@ -508,7 +515,6 @@ export function App() {
     const action = ++extractionRequest.current;
     reviewAction.current = action;
     setReviewBusy(true);
-    setSearchInvalidation(value => value + 1);
     const notebookId = currentNotebook.current.id;
     const targetId = extraction.extraction_id;
     const sourceId = extraction.source_id;
@@ -516,8 +522,8 @@ export function App() {
       const review: ExtractionReview = decision === "reopen"
         ? await reopenExtractionReview(connection, targetId)
         : await decideExtractionReview(connection, targetId, { decision, generation: extraction.review.generation });
+      invalidateNotebookSearch(notebookId);
       if (currentNotebook.current.id !== notebookId) return;
-      setSearchInvalidation(value => value + 1);
       if (reviewAction.current !== action || selectionSourceRef.current !== sourceId) {
         // A fresh visit could have read the former review before this write committed.
         if (selectionSourceRef.current === sourceId) void refreshExtractionFor(sourceId);
@@ -650,12 +656,11 @@ export function App() {
     processingAction.current = action;
     ++extractionRequest.current;
     setProcessingBusy(true);
-    setSearchInvalidation(value => value + 1);
     try {
       await trashPdfImport(connection, sourceId, item.id);
+      invalidateNotebookSearch(notebookId);
       setReading(all => ({ ...all, [notebookId]: (all[notebookId] ?? []).filter(entry => entry.importId !== item.id) }));
       if (currentNotebook.current.id !== notebookId) return;
-      setSearchInvalidation(value => value + 1);
       if (processingAction.current !== action || selectionSourceRef.current !== sourceId) {
         refreshSelectedSource(sourceId);
         return;
@@ -683,12 +688,11 @@ export function App() {
     processingAction.current = action;
     ++extractionRequest.current;
     setProcessingBusy(true);
-    if (kind === "cancel") setSearchInvalidation(value => value + 1);
     const sourceId = item.source_id;
     try {
       await (kind === "cancel" ? cancelPdfProcessing : retryPdfProcessing)(connection, sourceId, item.id);
+      if (kind === "cancel") invalidateNotebookSearch(notebookId);
       if (currentNotebook.current.id !== notebookId) return;
-      if (kind === "cancel") setSearchInvalidation(value => value + 1);
       if (processingAction.current !== action || selectionSourceRef.current !== sourceId) {
         refreshSelectedSource(sourceId);
         return;
@@ -712,16 +716,15 @@ export function App() {
     if (!connection || !selectedNotebookId) return;
     const visit = currentNotebook.current;
     ++searchOpenerRequest.current;
-    setSearchInvalidation(value => value + 1);
     try {
       await trashSource(connection, sourceId);
+      invalidateNotebookSearch(visit.id);
       setReading(all => ({ ...all, [visit.id]: (all[visit.id] ?? []).filter(entry => entry.sourceId !== sourceId) }));
       // A write may finish after visiting another notebook. If the user has
       // already returned to A, read under the new visit rather than replaying
       // the old visit's state. Search and focus in B are independent.
       if (currentNotebook.current.id === visit.id) {
         ++searchOpenerRequest.current;
-        setSearchInvalidation(value => value + 1);
         setViewerImport((item) => item?.source_id === sourceId ? null : item);
         await refreshNotebook(visit.id);
       }
