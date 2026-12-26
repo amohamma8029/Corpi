@@ -1088,6 +1088,182 @@ it.each([
   expect(searchNotebook).toHaveBeenCalledTimes(1);
 });
 
+const searchMutations = [
+  { control: "Confirm", api: decideExtractionReview, args: [partialExtraction.extraction_id, { decision: "confirmed", generation: 1 }] },
+  { control: "Cancel processing", api: cancelPdfProcessing, args: [source.id, "replacement"] },
+  { control: "Remove earlier import", api: trashPdfImport, args: [source.id, searchResult.import_id] },
+  { control: "Move source to trash", api: trashSource, args: [source.id] },
+];
+const searchModes = ["words", "meaning"] as const;
+const searchRevision = "a".repeat(64);
+
+function holdSearchWrite() {
+  let succeed!: () => void;
+  let fail!: (error: Error) => void;
+  const pending = new Promise<void>((resolve, reject) => {
+    succeed = resolve;
+    fail = reject;
+  });
+  return { pending, succeed, fail };
+}
+
+async function searchForRainfall(mode: typeof searchModes[number]) {
+  const input = screen.getByRole("searchbox");
+  setSearchMode(mode);
+  await act(async () => {
+    fireEvent.change(input, { target: { value: "rainfall" } });
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+  });
+  return input;
+}
+
+it.each(searchModes.flatMap(mode => searchMutations.map(mutation => ({ ...mutation, mode }))))(
+  "preserves $mode passages until $control succeeds",
+  async ({ mode, control, api, args }) => {
+    const current = { ...failedImport, state: "ready" };
+    const replacement = { ...failedImport, id: "replacement", state: "pending", is_current: false, is_pending: true };
+    const earlier = { ...current, id: "original-import", source_version_id: "old-version", filename: "old.pdf", is_current: false };
+    vi.mocked(listNotebookSources).mockResolvedValue([{ ...source, pending_import_id: replacement.id }]);
+    vi.mocked(listPdfImports).mockResolvedValue([current, replacement, earlier]);
+    vi.mocked(getExtraction).mockResolvedValue(partialExtraction);
+    vi.mocked(searchNotebook).mockResolvedValue({
+      notebook_id: notebook.id, mode, revision: searchRevision, ready_sources: 1, results: [searchResult],
+    });
+    let write = holdSearchWrite();
+    vi.mocked(decideExtractionReview).mockImplementation(async () => {
+      await write.pending;
+      return { state: "confirmed", generation: 1, decided_at: notebook.updated_at };
+    });
+    vi.mocked(cancelPdfProcessing).mockImplementation(async () => {
+      await write.pending;
+      return { status: "cancelled", job_id: null };
+    });
+    vi.mocked(trashPdfImport).mockImplementation(async () => {
+      await write.pending;
+      return { source_id: source.id, import_id: earlier.id, purge_deadline_at: notebook.updated_at };
+    });
+    vi.mocked(trashSource).mockImplementation(async () => {
+      await write.pending;
+      return { source_id: source.id, purge_deadline_at: notebook.updated_at };
+    });
+
+    await act(async () => { render(<App />); });
+    await expandFile();
+    await screen.findByRole("button", { name: control });
+    const input = await searchForRainfall(mode);
+    const resultName = { name: "Open old.pdf, page 2" };
+    expect(screen.getByRole("button", resultName)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Browse files" }));
+    fireEvent.click(screen.getByRole("button", { name: control }));
+    expect(api).toHaveBeenNthCalledWith(1, connection, ...args);
+    await act(async () => write.fail(new Error("Write rejected")));
+    expect(screen.getByRole("alert").textContent).toBe("Write rejected");
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Show passages" })));
+    expect(screen.queryByText(/Search data changed/)).toBeNull();
+    expect(screen.getByRole("button", resultName)).toBeTruthy();
+
+    write = holdSearchWrite();
+    fireEvent.click(screen.getByRole("button", { name: "Browse files" }));
+    fireEvent.click(screen.getByRole("button", { name: control }));
+    expect(api).toHaveBeenNthCalledWith(2, connection, ...args);
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Show passages" })));
+    const passage = screen.getByRole("button", resultName);
+    passage.focus();
+    expect(document.activeElement).toBe(passage);
+
+    const refresh = control === "Move source to trash" ? listNotebookSources : listPdfImports;
+    if (control !== "Confirm") vi.mocked(refresh).mockRejectedValueOnce(new Error("Refresh rejected"));
+    await act(async () => write.succeed());
+    if (control !== "Confirm") expect(screen.getByRole("alert").textContent).toBe("Refresh rejected");
+    else expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText(/Search data changed/)).toBeTruthy();
+    expect(screen.queryByRole("button", resultName)).toBeNull();
+    expect(input).toHaveProperty("value", "rainfall");
+    expect(input.closest(".notebook-search")?.getAttribute("data-mode")).toBe(mode);
+    expect(document.activeElement).toBe(input);
+    expect(searchNotebook).toHaveBeenCalledTimes(1);
+  },
+);
+
+it.each(["failed", "successful"])("keeps notebook searches separate during a %s trash write", async (outcome) => {
+  const other = { ...notebook, id: "other-notebook", title: "Other notebook" };
+  const otherResult = { ...searchResult, filename: "other.pdf" };
+  vi.mocked(listNotebooks).mockResolvedValue([notebook, other]);
+  vi.mocked(listNotebookSources).mockImplementation(async (_, id) => id === notebook.id ? [source] : []);
+  vi.mocked(searchNotebook).mockImplementation(async (_, id, _query, mode) => ({
+    notebook_id: id, mode, revision: searchRevision, ready_sources: 1,
+    results: [id === notebook.id ? searchResult : otherResult],
+  }));
+  const write = holdSearchWrite();
+  vi.mocked(trashSource).mockImplementation(async () => {
+    await write.pending;
+    return { source_id: source.id, purge_deadline_at: notebook.updated_at };
+  });
+
+  await act(async () => { render(<App />); });
+  await expandFile();
+  await searchForRainfall("words");
+  expect(screen.getByRole("button", { name: "Open old.pdf, page 2" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Browse files" }));
+  fireEvent.click(screen.getByRole("button", { name: "Move source to trash" }));
+  expect(trashSource).toHaveBeenCalledWith(connection, source.id);
+
+  chooseNotebook(other.title);
+  await screen.findByRole("heading", { name: "Add your first PDF" });
+  await searchForRainfall("meaning");
+  const otherPassage = screen.getByRole("button", { name: "Open other.pdf, page 2" });
+  otherPassage.focus();
+  await act(async () => {
+    if (outcome === "failed") write.fail(new Error("Trash rejected"));
+    else write.succeed();
+  });
+  expect(document.activeElement).toBe(otherPassage);
+  expect(screen.getByRole("button", { name: "Open other.pdf, page 2" })).toBe(otherPassage);
+  expect(screen.queryByRole("alert")).toBeNull();
+
+  chooseNotebook(notebook.title);
+  const showPassages = await screen.findByRole("button", { name: "Show passages" });
+  await act(async () => fireEvent.click(showPassages));
+  expect(screen.queryByRole("button", { name: "Open other.pdf, page 2" })).toBeNull();
+  const originalPassage = screen.queryByRole("button", { name: "Open old.pdf, page 2" });
+  if (outcome === "failed") expect(originalPassage).toBeTruthy();
+  else expect(originalPassage).toBeNull();
+  expect(screen.getByRole("searchbox")).toHaveProperty("value", "rainfall");
+  expect(searchNotebook).toHaveBeenCalledTimes(2);
+});
+
+it("does not restore a changed search revision after a failed trash write", async () => {
+  vi.mocked(listNotebookSources).mockResolvedValue([source]);
+  vi.mocked(searchNotebook).mockResolvedValue({
+    notebook_id: notebook.id, mode: "words", revision: searchRevision, ready_sources: 1, results: [searchResult],
+  });
+  const write = holdSearchWrite();
+  vi.mocked(trashSource).mockImplementation(async () => {
+    await write.pending;
+    return { source_id: source.id, purge_deadline_at: notebook.updated_at };
+  });
+  await act(async () => { render(<App />); });
+  await expandFile();
+  const input = await searchForRainfall("words");
+  const resultName = { name: "Open old.pdf, page 2" };
+  expect(screen.getByRole("button", resultName)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Browse files" }));
+  fireEvent.click(screen.getByRole("button", { name: "Move source to trash" }));
+  expect(trashSource).toHaveBeenCalledWith(connection, source.id);
+  vi.mocked(getNotebookSearchState).mockClear();
+  vi.mocked(getNotebookSearchState).mockResolvedValue({ notebook_id: notebook.id, revision: "b".repeat(64) });
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Show passages" })));
+  expect(getNotebookSearchState).toHaveBeenCalledWith(connection, notebook.id, expect.any(AbortSignal));
+  expect(screen.getByText(/Search data changed/)).toBeTruthy();
+  expect(screen.queryByRole("button", resultName)).toBeNull();
+
+  await act(async () => write.fail(new Error("Trash rejected")));
+  expect(screen.getByRole("alert").textContent).toBe("Trash rejected");
+  expect(screen.getByText(/Search data changed/)).toBeTruthy();
+  expect(screen.queryByRole("button", resultName)).toBeNull();
+  expect(input).toHaveProperty("value", "rainfall");
+});
+
 it("opens a search result's saved import and exact page, not the currently selected PDF", async () => {
   vi.mocked(listNotebookSources).mockResolvedValue([source]);
   vi.mocked(listPdfImports).mockResolvedValue([{ ...failedImport, id: "original-import", filename: "old.pdf", source_version_id: "old-version", state: "ready", is_current: false }]);
