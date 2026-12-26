@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { PdfViewer } from "./PdfViewer";
 
-vi.mock("../api/client", () => ({ coreBinary: async () => new Uint8Array([37, 80, 68, 70]) }));
+const loadBytes = async () => new Uint8Array([37, 80, 68, 70]);
 vi.mock("pdfjs-dist/legacy/build/pdf.worker.mjs?worker", () => ({
   default: class { terminate() {} },
 }));
@@ -49,7 +49,7 @@ it("keeps the canvas usable after a page error and clears the error when another
     close: { configurable: true, value: function (this: HTMLDialogElement) { this.open = false; } },
   });
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({} as CanvasRenderingContext2D);
-  render(<PdfViewer connection={{ base_url: "http://127.0.0.1:9", token: "test-token" }}
+  render(<PdfViewer loadBytes={loadBytes}
     sourceId="source" importId="import" filename="two-pages.pdf" renderedPagePixelLimit={20_000_000}
     onClose={() => {}} />);
   expect((await screen.findByRole("alert")).textContent).toContain("Page one cannot render");
@@ -67,6 +67,13 @@ it("keeps the canvas usable after a page error and clears the error when another
   fireEvent.click(screen.getByRole("button", { name: "Next page" }));
   await waitFor(() => expect(page.getAttribute("aria-busy")).toBe("false"));
   expect(screen.queryByRole("alert")).toBeNull();
+  const input = screen.getByRole("spinbutton", { name: "Page number" });
+  fireEvent.change(input, { target: { value: "1" } });
+  expect(screen.getByLabelText("Page 2")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Go" }));
+  expect(await screen.findByLabelText("Page 1")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+  await waitFor(() => expect(page.getAttribute("aria-busy")).toBe("false"));
   expect(document.querySelector("canvas")!.parentElement).toBe(surface);
   expect(document.querySelector("canvas")!.dataset.ready).toBe("true");
   expect(canvas.width).toBe(0);
@@ -79,7 +86,7 @@ it("opens the exact initial citation page rather than page one", async () => {
     close: { configurable: true, value: function (this: HTMLDialogElement) { this.open = false; } },
   });
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({} as CanvasRenderingContext2D);
-  render(<PdfViewer connection={{ base_url: "http://127.0.0.1:9", token: "test-token" }}
+  render(<PdfViewer loadBytes={loadBytes}
     sourceId="source" importId="original-import" filename="two-pages.pdf" initialPage={2}
     renderedPagePixelLimit={20_000_000} onClose={() => {}} />);
   await waitFor(() => expect((screen.getByRole("spinbutton", { name: "Page number" }) as HTMLInputElement).value).toBe("2"));
@@ -91,7 +98,7 @@ it("rejects a citation outside the saved PDF instead of silently opening another
     showModal: { configurable: true, value: function (this: HTMLDialogElement) { this.open = true; } },
     close: { configurable: true, value: function (this: HTMLDialogElement) { this.open = false; } },
   });
-  render(<PdfViewer connection={{ base_url: "http://127.0.0.1:9", token: "test-token" }}
+  render(<PdfViewer loadBytes={loadBytes}
     sourceId="source" importId="original-import" filename="two-pages.pdf" initialPage={3}
     renderedPagePixelLimit={20_000_000} onClose={() => {}} />);
   expect((await screen.findByRole("alert")).textContent).toContain("outside this PDF");

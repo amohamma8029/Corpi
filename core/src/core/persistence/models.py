@@ -444,6 +444,16 @@ class SourcePdfState:
 
 
 @dataclass(frozen=True, slots=True)
+class NotebookSourceSummary:
+    source: Source
+    current_import_id: str | None
+    pending_import_id: str | None
+    current_import_filename: str | None
+    current_import_processing: bool | None
+    page_count: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class PdfImportTrash:
     import_id: str
     source_id: str

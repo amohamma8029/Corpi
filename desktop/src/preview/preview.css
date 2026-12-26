@@ -1,0 +1,10 @@
+.preview-library__model > p {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--color-muted);
+}
+.preview-library__passages { min-height: 0; max-height: 55%; overflow: auto; }
+.preview-library__passages h2 { margin: 0.3rem 0; font-size: 1rem; }
+.preview-library__passages li { padding: 0.55rem 0; }
+.preview-library__passages p { margin: 0.25rem 0; overflow-wrap: anywhere; }
+.preview-library__passages .workspace-caption { padding: 0; }

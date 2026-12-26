@@ -38,6 +38,7 @@ from core.persistence.models import (
     ManagedFileRemoval,
     ModelCallUsage,
     Notebook,
+    NotebookSourceSummary,
     Passage,
     PdfAcquisition,
     PdfImport,
@@ -135,35 +136,47 @@ class PersistenceStore:
                 for row in connection.execute("SELECT * FROM notebooks ORDER BY updated_at DESC,id")
             )
 
-    def list_notebook_sources(
-        self, notebook_id: str
-    ) -> tuple[tuple[Source, SourcePdfState | None], ...]:
+    def list_notebook_sources(self, notebook_id: str) -> tuple[NotebookSourceSummary, ...]:
+        """List active sources with their saved PDF pointers and current file metadata."""
         validate_id(notebook_id)
         with self.database.connect() as connection:
             rows = connection.execute(
-                """SELECT source.*, state.source_id AS state_source_id,
-                          state.current_import_id,state.pending_import_id,
-                          state.revision,state.updated_at AS state_updated_at
+                """SELECT source.*, state.current_import_id,state.pending_import_id,
+                          current_import.display_filename AS current_import_filename,
+                          (current_import.state = 'pending') AS current_import_processing,
+                          (SELECT NULLIF(COUNT(*), 0)
+                           FROM extraction_pages
+                           WHERE extraction_version_id=(
+                               SELECT id FROM extraction_versions
+                               WHERE source_version_id=current_import.source_version_id
+                                 AND source_id=current_import.source_id
+                               ORDER BY created_at DESC,rowid DESC LIMIT 1
+                           )) AS page_count
                    FROM sources AS source
                    LEFT JOIN source_pdf_state AS state ON state.source_id=source.id
+                   LEFT JOIN pdf_imports AS current_import
+                     ON current_import.id=state.current_import_id
+                    AND current_import.source_id=state.source_id
                    WHERE source.notebook_id=?
                      AND NOT EXISTS (SELECT 1 FROM source_trash WHERE source_id=source.id)
                    ORDER BY source.updated_at DESC,source.id""",
                 (notebook_id,),
             ).fetchall()
-            result: list[tuple[Source, SourcePdfState | None]] = []
-            for row in rows:
-                state = None
-                if row["state_source_id"] is not None:
-                    state = SourcePdfState(
-                        row["state_source_id"],
-                        row["current_import_id"],
-                        row["pending_import_id"],
-                        int(row["revision"]),
-                        row["state_updated_at"],
-                    )
-                result.append((_source(row), state))
-            return tuple(result)
+            return tuple(
+                NotebookSourceSummary(
+                    source=_source(row),
+                    current_import_id=row["current_import_id"],
+                    pending_import_id=row["pending_import_id"],
+                    current_import_filename=row["current_import_filename"],
+                    current_import_processing=(
+                        None
+                        if row["current_import_processing"] is None
+                        else bool(row["current_import_processing"])
+                    ),
+                    page_count=row["page_count"],
+                )
+                for row in rows
+            )
 
     def create_pdf_acquisition(
         self,

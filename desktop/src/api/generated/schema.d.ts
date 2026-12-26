@@ -1572,6 +1572,21 @@ export interface components {
             current_import_id: string | null;
             /** Pending Import Id */
             pending_import_id: string | null;
+            /**
+             * Current Import Filename
+             * @description Original filename of the current saved PDF import, if there is one.
+             */
+            current_import_filename?: string | null;
+            /**
+             * Current Import Processing
+             * @description Whether the current saved PDF import is pending, including review.
+             */
+            current_import_processing?: boolean | null;
+            /**
+             * Page Count
+             * @description Page total from the latest extraction of the current PDF import, if known.
+             */
+            page_count?: number | null;
         };
         /** SourceSearchProgress */
         SourceSearchProgress: {

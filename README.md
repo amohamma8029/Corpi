@@ -74,17 +74,22 @@ With mise activated, `node`, `pnpm`, `just`, `uv`, and `cargo` resolve to the pi
 
 ## Notebooks and PDF originals
 
-Create or open a notebook, then add one PDF at a time. Corpi copies the bytes into the user's
+Create or open a notebook, then add one PDF at a time. To create another notebook, open the
+notebook chooser at the top left and choose **New notebook**. Corpi copies PDF bytes into the user's
 app-data directory; moving the selected file later doesn't change the saved original. Replacing a
-PDF keeps the previous current file available until the new version is ready. The Files section
-opens the exact saved import, including older history. Identical current/pending PDFs in one
-notebook reuse their source entry, and healthy physical originals can be shared across notebooks.
+PDF keeps the previous current file available until the new version is ready. In **Library**,
+click the filename to read it, the eye to preview it, or the three dots to see **Saved files**,
+including older versions. **Continue reading** remembers the last page you read in up to three
+recent PDFs per notebook for this session. Each card opens the saved version you read. Identical
+current/pending PDFs in one notebook reuse their source entry, and healthy physical originals can
+be shared across notebooks.
 
-Unfinished imports reappear when their notebook is reopened. Complete saved input offers Retry;
-an interrupted partial upload asks you to select the PDF again for the same attempt. Cancel
-discards the unfinished attempt. The PDF viewer keeps keyboard focus inside while open and
-returns it to the Open button on close; Escape also closes it. A failed open shows a wrapping error
-message while retaining the original file.
+Unfinished imports reappear when their notebook is reopened. Open the **Needs attention** bell
+beside the notebook title. Use **Re-import** to select an interrupted upload again or **Retry**
+when the complete file was saved. **Cancel import** discards the unfinished attempt. The PDF reader
+keeps keyboard focus inside while open and returns it to the opening control on close; Escape also closes
+it. To jump to a page, enter its number and press Enter or choose **Go**.
+A failed open shows an error message while retaining the original file.
 
 The core enforces a configurable **25,000,000-byte** starting upload limit, a **120-second** total
 transfer deadline, and a **30-second** no-bytes deadline. Only one incoming PDF transfer runs per
@@ -109,12 +114,13 @@ Environment overrides are read by the core at startup:
 Original-PDF import, viewing, extraction, and readability review are implemented. Complete
 extraction queues local search automatically; partial PDFs require confirmation of the usable
 pages. A source becomes ready after both word and meaning-search data pass their publication
-checks. The Files section keeps the saved original accessible throughout processing.
+checks. **Saved files** keeps the original accessible throughout processing.
 
 ### Local search setup
 
-Open **Local search** in the notebook panel and choose **Download English, French and Arabic
-search**. New notebooks use the pinned Bekko A8M quint8 AVX2 model (about 140.6 MB).
+In **Library**, open **Search options** in the search bar and choose **Download** beside
+**Local model**. New notebooks use the pinned Bekko A8M quint8 AVX2 model (about 140.6 MB).
+To download a different model without changing the notebook, open **Other model downloads**.
 Existing notebooks keep their saved model choices. Fast English search, all-MiniLM-L6-v2
 (about 23.7 MB), and multilingual E5 small (about 135.4 MB) remain available.
 
@@ -124,10 +130,11 @@ Corpi verifies the pinned file sizes and hashes before installing a model. Noteb
 one installed copy per model, and installed-model inference runs locally without a download.
 A missing model leaves search waiting while other PDF extraction can proceed.
 
-Use **Search this notebook** to find passages in its ready documents. **Meaning** finds related
+Type in **Find passages in PDFs** to search the notebook's ready documents. Search starts after a
+short pause or when you press Enter. **Browse files** keeps your query. Under **Search options**, **Meaning** finds related
 wording using the notebook's installed model; **Words** finds word matches without loading a
-model. Submit the search explicitly. Search in the same language as the document; cross-language
-retrieval is not a first-release guarantee. A result's **Open PDF · page …** button opens its
+model. Search in the same language as the document; cross-language
+retrieval is not a first-release guarantee. A result's page tab (such as **p.2**) opens its
 exact saved PDF version and citation page, including when a replacement is still preparing.
 Results show the actual saved filename, current/previous saved version, and indexing model.
 The replacement's filename never substitutes for the original result's file.
@@ -138,7 +145,7 @@ Your query text stays in place; submit it again for current results. These check
 inference, download a model, or automatically repeat a search. A pending replacement or model
 choice alone keeps eligible existing search available.
 
-The Files section offers **Cancel search preparation** and, for eligible stopped work,
+Open a PDF's file actions in **Library** to find **Cancel search preparation** and, for eligible stopped work,
 **Resume search preparation**. Resume keeps already prepared chunks, saved settings, attempt
 limits and time charges. It does not grant a fresh allowance. Exhausted work cannot be resumed.
 Cancellation remains stopped after restarting the app; non-cancelled interrupted work recovers
@@ -572,6 +579,19 @@ Run from the repository root:
 | `just schema-check` | Verify the committed OpenAPI schema still matches the live core routes. |
 
 Core setup is `uv sync` inside `core/`; desktop setup is `pnpm install` inside `desktop/`. On macOS, set `UV_PYTHON` as shown above before syncing or launching the core.
+
+### Preview the notebook workspace
+
+Run `pnpm --dir desktop dev --host 127.0.0.1 --port 1421`, then open
+<http://127.0.0.1:1421/workspace-preview.html>. The preview uses the shared workspace
+and PDF reader with fictional notebooks. To try importing without leaving a draft,
+choose **Import sample PDF** from the paperclip. It adds a fictional PDF to Library.
+Open Notes beside Chat to save a response or return to its original conversation.
+Use the paperclip to attach a PDF to your next message. Opening a citation leaves
+the draft unchanged. **Copy answer** writes the answer to your clipboard when
+you click it. If the browser blocks copying, use the shortcut on the selected text.
+The preview does not start the core or use a provider. Refreshing resets notebooks,
+conversations, drafts, notes, and imported samples. The preview is not included in the desktop build.
 
 ### Verify local changes
 

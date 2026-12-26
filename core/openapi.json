@@ -4631,6 +4631,42 @@
               }
             ],
             "title": "Pending Import Id"
+          },
+          "current_import_filename": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Import Filename",
+            "description": "Original filename of the current saved PDF import, if there is one."
+          },
+          "current_import_processing": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Import Processing",
+            "description": "Whether the current saved PDF import is pending, including review."
+          },
+          "page_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Page Count",
+            "description": "Page total from the latest extraction of the current PDF import, if known."
           }
         },
         "type": "object",
