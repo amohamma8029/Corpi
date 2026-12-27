@@ -28,7 +28,7 @@ from core.providers.errors import (
     ProviderFailure,
 )
 from core.providers.gemini import GeminiClient
-from core.providers.protocol import JSONSchema, ProviderCallResult
+from core.providers.protocol import JSONSchema, ProviderCallResult, ProviderModelInfo
 
 PROVIDER_ID = "google-gemini"
 PROVIDER_LABEL = "Google Gemini"
@@ -146,7 +146,7 @@ class ProviderService:
             return fallback
         client = self._client_factory(api_key)
         try:
-            discovered = await client.list_models(
+            discovered = await client.list_model_metadata(
                 timeout_seconds=30,
                 attempts=1,
                 deadline_seconds=30,
@@ -157,7 +157,7 @@ class ProviderService:
         if not discovered:
             fallback["warning"] = "The provider returned no text-generation models."
             return fallback
-        self._store.replace_provider_model_catalog(PROVIDER_ID, discovered)
+        self._store.replace_provider_model_catalog_info(PROVIDER_ID, discovered)
         catalog = list(self._catalog(settings))
         return {
             "generation_models": catalog,
@@ -458,11 +458,28 @@ class ProviderService:
                 status=409,
             )
 
+    def model_token_limits(self, model: str) -> ProviderModelInfo | None:
+        for info in self._store.list_provider_model_catalog_info(PROVIDER_ID):
+            if info.model_id == model:
+                return info
+        return None
+
+    def call_budget_defaults(self, call_type: str) -> tuple[str, int, int]:
+        if call_type not in CALL_TYPES:
+            raise ValueError("unsupported model call type")
+        settings = self._load_or_default()
+        return (
+            self._model_for(call_type),
+            self._default_output(call_type, settings),
+            settings.safety_margin_tokens,
+        )
+
     async def count_input_tokens(
         self,
         *,
         instructions: str,
         input_text: str,
+        schema: JSONSchema | None = None,
         model: str | None = None,
     ) -> int:
         settings = self._load_or_default()
@@ -481,15 +498,18 @@ class ProviderService:
             )
         timeout_seconds, _, deadline_seconds = self._policy(settings, "settings_test")
         client = self._client_factory(api_key)
-        count = await client.count_tokens(
-            model=model or settings.generation_model,
-            instructions=instructions,
-            input_text=input_text,
-            timeout_seconds=timeout_seconds,
-            attempts=1,
-            deadline_seconds=deadline_seconds,
-        )
-        return count + settings.safety_margin_tokens
+        try:
+            return await client.count_tokens(
+                model=model or settings.generation_model,
+                instructions=instructions,
+                input_text=input_text,
+                schema=schema,
+                timeout_seconds=timeout_seconds,
+                attempts=1,
+                deadline_seconds=deadline_seconds,
+            )
+        except ProviderCancelled:
+            raise asyncio.CancelledError from None
 
     def _load_or_default(self) -> ProviderSettings:
         settings = self._store.load_provider_settings(PROVIDER_ID)

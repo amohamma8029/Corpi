@@ -1127,6 +1127,7 @@ def test_count_tokens_uses_generation_model_and_requires_a_key(
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen["path"] = request.url.path
+        seen["body"] = json.loads(request.content)
         return httpx.Response(200, json={"totalTokens": 12})
 
     service = configured_service(store, handler)
@@ -1134,8 +1135,57 @@ def test_count_tokens_uses_generation_model_and_requires_a_key(
         service.count_input_tokens(
             instructions="Use evidence.",
             input_text="Question",
+            schema={"type": "object", "required": ["answer"]},
         )
     )
 
-    assert count == 12 + 512
+    assert count == 12
     assert seen["path"] == f"/v1beta/models/{DEFAULT_GENERATION_MODEL}:countTokens"
+    text = seen["body"]["contents"][0]["parts"][0]["text"]
+    assert "Use evidence." in text
+    assert "Question" in text
+    assert '{"required":["answer"],"type":"object"}' in text
+
+
+def test_available_models_persists_limits_and_call_budget_defaults(
+    store: PersistenceStore,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "models": [
+                    {
+                        "name": f"models/{DEFAULT_GENERATION_MODEL}",
+                        "supportedGenerationMethods": ["generateContent"],
+                        "inputTokenLimit": 1000000,
+                        "outputTokenLimit": 65536,
+                    },
+                    {
+                        "name": f"models/{DEFAULT_CHECKER_MODEL}",
+                        "supportedGenerationMethods": ["generateContent"],
+                        "inputTokenLimit": 500000,
+                        "outputTokenLimit": 32768,
+                    },
+                ]
+            },
+        )
+
+    service = configured_service(store, handler)
+    catalog = asyncio.run(service.available_models())
+
+    assert catalog["discovered"] is True
+    generation = service.model_token_limits(DEFAULT_GENERATION_MODEL)
+    assert generation is not None
+    assert (generation.input_token_limit, generation.output_token_limit) == (1000000, 65536)
+    checker = service.model_token_limits(DEFAULT_CHECKER_MODEL)
+    assert checker is not None
+    assert (checker.input_token_limit, checker.output_token_limit) == (500000, 32768)
+    assert service.model_token_limits("unknown-model") is None
+    assert service.call_budget_defaults("generation") == (
+        DEFAULT_GENERATION_MODEL,
+        1024,
+        512,
+    )
+    assert service.call_budget_defaults("summary") == (DEFAULT_CHECKER_MODEL, 512, 512)
+    assert service.call_budget_defaults("support_check") == (DEFAULT_CHECKER_MODEL, 512, 512)

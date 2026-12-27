@@ -10,6 +10,7 @@ from core.persistence.models import (
     utc_timestamp,
 )
 from core.persistence.store import PersistenceStore
+from core.providers.protocol import ProviderModelInfo
 
 
 def make_settings(**changes) -> ProviderSettings:
@@ -196,6 +197,25 @@ def test_provider_model_catalog_replaces_and_lists(store: PersistenceStore) -> N
         ["gemini-10-experimental"],
     ) == ("gemini-10-experimental",)
     assert store.list_provider_model_catalog("google-gemini") == ("gemini-10-experimental",)
+
+
+def test_provider_model_catalog_stores_token_limits(store: PersistenceStore) -> None:
+    saved = store.replace_provider_model_catalog_info(
+        "google-gemini",
+        (
+            ProviderModelInfo("gemini-3.8-flash", 1000000, 65536),
+            ProviderModelInfo("gemini-3.5-flash-lite"),
+        ),
+    )
+    assert saved == (
+        ProviderModelInfo("gemini-3.5-flash-lite"),
+        ProviderModelInfo("gemini-3.8-flash", 1000000, 65536),
+    )
+    assert store.list_provider_model_catalog_info("google-gemini") == saved
+    assert store.list_provider_model_catalog("google-gemini") == (
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+    )
 
 
 def test_provider_model_catalog_can_be_recorded_before_settings(
