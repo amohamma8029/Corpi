@@ -142,13 +142,21 @@ export async function coreRequest<T>(
   path: string,
   init?: RequestInit,
 ): Promise<T> {
+  return (await (await coreResponse(connection, path, init)).json()) as T;
+}
+
+export async function coreResponse(
+  connection: CoreConnection,
+  path: string,
+  init?: RequestInit,
+): Promise<Response> {
   const headers = new Headers(init?.headers);
   headers.set("Authorization", `Bearer ${connection.token}`);
   const response = await fetch(`${connection.base_url}${path}`, { ...init, headers });
   if (!response.ok) {
     throw new CoreApiError(path, response.status, await response.json().catch(() => undefined));
   }
-  return (await response.json()) as T;
+  return response;
 }
 
 export async function coreBinary(
@@ -156,12 +164,7 @@ export async function coreBinary(
   path: string,
   signal?: AbortSignal,
 ): Promise<Uint8Array> {
-  const headers = new Headers();
-  headers.set("Authorization", `Bearer ${connection.token}`);
-  const response = await fetch(`${connection.base_url}${path}`, { headers, signal });
-  if (!response.ok) {
-    throw new CoreApiError(path, response.status, await response.json().catch(() => undefined));
-  }
+  const response = await coreResponse(connection, path, { signal });
   const buffer = await response.arrayBuffer();
   return new Uint8Array(buffer);
 }
