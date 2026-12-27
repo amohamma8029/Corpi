@@ -842,10 +842,11 @@ async function openNotifications() {
   fireEvent.click(await screen.findByRole("button", { name: /^Needs attention \(/ }));
 }
 
-function setSearchMode(mode: string) {
-  fireEvent.click(screen.getByRole("button", { name: "Search options" }));
-  fireEvent.click(screen.getByRole("radio", { name: mode === "words" ? "Words" : "Meaning" }));
-  fireEvent.click(screen.getByRole("button", { name: "Close search options" }));
+function setSearchMode(mode: string, search: Pick<typeof screen, "getByRole"> = screen) {
+  fireEvent.click(search.getByRole("button", { name: "Search options" }));
+  const options = within(search.getByRole("region", { name: "Search options" }));
+  fireEvent.click(options.getByRole("radio", { name: mode === "words" ? "Words" : "Meaning" }));
+  fireEvent.click(options.getByRole("button", { name: "Close search options" }));
 }
 
 it("sorts known page totals first and resumes only the painted version in its own notebook", { timeout: 15000 }, async () => {
@@ -1652,12 +1653,13 @@ function holdSearchWrite() {
   return { pending, succeed, fail };
 }
 
-async function searchForRainfall(mode: typeof searchModes[number]) {
-  const input = screen.getByRole("searchbox");
-  setSearchMode(mode);
+async function searchForRainfall(mode: typeof searchModes[number], search: Pick<typeof screen, "getByRole"> = screen) {
+  const input = search.getByRole("searchbox");
+  const toolbar = within(input.closest("form")!);
+  setSearchMode(mode, search);
   await act(async () => {
     fireEvent.change(input, { target: { value: "rainfall" } });
-    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    fireEvent.click(toolbar.getByRole("button", { name: "Search" }));
   });
   return input;
 }
@@ -1693,26 +1695,30 @@ it.each(searchModes.flatMap(mode => searchMutations.map(mutation => ({ ...mutati
     });
 
     await act(async () => { render(<App />); });
-    await expandFile();
-    await screen.findByRole("button", { name: control });
-    const input = await searchForRainfall(mode);
+    const search = within(screen.getByRole("region", { name: "Notebook search" }));
+    const files = within(search.getByRole("list", { name: "Notebook PDFs" }));
+    const sourceActions = { name: `File actions for ${source.display_name}` };
+    await act(async () => fireEvent.click(files.getByRole("button", sourceActions)));
+    const details = within(search.getByRole("region", sourceActions));
+    const input = await searchForRainfall(mode, search);
+    const passages = within(document.getElementById("notebook-search-passages")!);
     const resultName = { name: "Open old.pdf, page 2" };
-    expect(screen.getByRole("button", resultName)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Browse files" }));
-    fireEvent.click(screen.getByRole("button", { name: control }));
+    expect(passages.getByRole("button", resultName)).toBeTruthy();
+    fireEvent.click(search.getByRole("button", { name: "Browse files" }));
+    await act(async () => fireEvent.click(details.getByRole("button", { name: control })));
     expect(api).toHaveBeenNthCalledWith(1, connection, ...args);
     await act(async () => write.fail(new Error("Write rejected")));
     expect(screen.getByRole("alert").textContent).toBe("Write rejected");
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Show passages" })));
-    expect(screen.queryByText(/Search data changed/)).toBeNull();
-    expect(screen.getByRole("button", resultName)).toBeTruthy();
+    await act(async () => fireEvent.click(search.getByRole("button", { name: "Show passages" })));
+    expect(passages.getByRole("status").textContent).not.toMatch(/Search data changed/);
+    expect(passages.getByRole("button", resultName)).toBeTruthy();
 
     write = holdSearchWrite();
-    fireEvent.click(screen.getByRole("button", { name: "Browse files" }));
-    fireEvent.click(screen.getByRole("button", { name: control }));
+    fireEvent.click(search.getByRole("button", { name: "Browse files" }));
+    await act(async () => fireEvent.click(details.getByRole("button", { name: control })));
     expect(api).toHaveBeenNthCalledWith(2, connection, ...args);
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Show passages" })));
-    const passage = screen.getByRole("button", resultName);
+    await act(async () => fireEvent.click(search.getByRole("button", { name: "Show passages" })));
+    const passage = passages.getByRole("button", resultName);
     passage.focus();
     expect(document.activeElement).toBe(passage);
 
@@ -1721,8 +1727,8 @@ it.each(searchModes.flatMap(mode => searchMutations.map(mutation => ({ ...mutati
     await act(async () => write.succeed());
     if (control !== "Confirm") expect(screen.getByRole("alert").textContent).toBe("Refresh rejected");
     else expect(screen.queryByRole("alert")).toBeNull();
-    expect(screen.getByText(/Search data changed/)).toBeTruthy();
-    expect(screen.queryByRole("button", resultName)).toBeNull();
+    expect(passages.getByRole("status").textContent).toMatch(/Search data changed/);
+    expect(passages.queryByRole("button", resultName)).toBeNull();
     expect(input).toHaveProperty("value", "rainfall");
     expect(input.closest(".notebook-search")?.getAttribute("data-mode")).toBe(mode);
     expect(document.activeElement).toBe(input);
