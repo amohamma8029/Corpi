@@ -8,6 +8,9 @@ import { NotebookSearch, type NotebookSearchSession } from "./components/Noteboo
 import { NotebookForm, Workspace, type WorkspaceView } from "./workspace/Workspace";
 import { IndexGroup, PdfGlyph, SourceState } from "./workspace/SourceIndex";
 import { Button, Icon } from "./workspace/ui";
+import { NotebookChat } from "./chat/NotebookChat";
+import { useNotebookChat } from "./chat/useNotebookChat";
+import type { ConversationAddress } from "./api/questions";
 
 import {
   cancelPdfAcquisition,
@@ -107,11 +110,14 @@ export function App() {
   const reviewAction = useRef<number | null>(null);
   const importsRequest = useRef(0);
   const processingAction = useRef<number | null>(null);
-  const nextIntentRef = useRef<{ visit: { id: string }; intent: ImportIntent; sourceId?: string; acquisitionId?: string } | null>(null);
+  const nextIntentRef = useRef<{
+    visit: { id: string }; intent: ImportIntent; sourceId?: string; acquisitionId?: string; chatAddress?: ConversationAddress;
+  } | null>(null);
   const uploadControllerRef = useRef<AbortController | null>(null);
   const acquisitionIdRef = useRef("");
   const uploadOperation = useRef<object | null>(null);
   const cancelledAcquisitions = useRef(new Set<string>());
+  const chat = useNotebookChat(connection, currentNotebook, selectedNotebookId, view === "chat", sources, searchInvalidation);
   const loadPdf = useCallback((source: string, file: string, signal: AbortSignal) => {
     if (!connection) return Promise.reject(new Error("No notebook connection."));
     const sourceId = encodeURIComponent(source);
@@ -545,9 +551,9 @@ export function App() {
     }
   }
 
-  function choosePdf(intent: ImportIntent, sourceId?: string, acquisitionId?: string) {
+  function choosePdf(intent: ImportIntent, sourceId?: string, acquisitionId?: string, chatAddress?: ConversationAddress) {
     if (!selectedNotebookId || uploading) return;
-    nextIntentRef.current = { visit: currentNotebook.current, intent, sourceId, acquisitionId };
+    nextIntentRef.current = { visit: currentNotebook.current, intent, sourceId, acquisitionId, chatAddress };
     fileInputRef.current?.click();
   }
 
@@ -558,10 +564,10 @@ export function App() {
     const choice = nextIntentRef.current;
     nextIntentRef.current = null;
     if (choice && choice.visit !== currentNotebook.current) return;
-    await importPdf(file, choice?.intent ?? "add", choice?.sourceId, choice?.acquisitionId);
+    await importPdf(file, choice?.intent ?? "add", choice?.sourceId, choice?.acquisitionId, choice?.chatAddress);
   }
 
-  async function importPdf(file: File, intent: ImportIntent, targetSourceId?: string, resumeId?: string) {
+  async function importPdf(file: File, intent: ImportIntent, targetSourceId?: string, resumeId?: string, chatAddress?: ConversationAddress) {
     if (!connection || uploadOperation.current) return;
     const visit = currentNotebook.current;
     const operation = {};
@@ -585,6 +591,10 @@ export function App() {
       const saved = await uploadPdf(connection, action.id, file, controller.signal);
       if (currentNotebook.current === visit && uploadOperation.current === operation) rememberAcquisition(saved);
       await refreshNotebook(visit.id, currentNotebook.current === visit ? saved : undefined);
+      if (saved.state === "completed" && saved.source_id && chatAddress?.notebookId === saved.notebook_id
+        && currentNotebook.current === visit && uploadOperation.current === operation) {
+        chat.attachImported(chatAddress, saved.source_id);
+      }
     } catch (cause) {
       if (currentNotebook.current !== visit || uploadOperation.current !== operation) return;
       if (!controller.signal.aborted) setError(messageFor(cause));
@@ -921,6 +931,7 @@ export function App() {
     <>
       <Workspace notebooks={notebooks} notebookId={selectedNotebookId} onNotebookChange={switchNotebook}
         switchingDisabled={uploading} view={view} onViewChange={changeView} settingsAvailable={Boolean(connection)}
+        chatAvailable={Boolean(connection && selectedNotebookId)}
         notifications={<Notifications key={selectedNotebookId} count={issues.length}>
           <ul className="ruled-list">
             {issues.map(({ item }) => <ImportProblem key={item.id} missing={item.requires_upload}
@@ -958,6 +969,8 @@ export function App() {
             {library}
           </NotebookSearch> : library}
         </section>
+        {connection && selectedNotebookId ? <NotebookChat key={selectedNotebookId} chat={chat} active={view === "chat"}
+          onImport={uploading ? undefined : address => choosePdf("add", undefined, undefined, address)} /> : null}
         {connection ? <section className="workspace-page" hidden={view !== "settings"}>
           <SettingsPage connection={connection} storage={storage} />
         </section> : null}

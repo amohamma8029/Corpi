@@ -22,6 +22,8 @@
     "composer notes" auto / minmax(0, 1fr) min(40%, clamp(19.375rem, 30vw, 26.25rem));
 }
 
+.notebook-chat[hidden] { display: none; }
+
 .notebook-chat__header {
   grid-area: heading;
   display: flex;
@@ -152,6 +154,7 @@
 .notebook-chat__bottom { grid-area: composer; min-width: 0; padding: 14px var(--chat-inset) var(--chat-bottom); }
 .chat-status { margin: 0.25rem 0; color: var(--color-muted); font-size: 0.85rem; }
 .chat-status--notice { padding-inline-start: 0.55rem; border-inline-start: 2px solid var(--color-warning); color: var(--color-warning); }
+.chat-create { flex-wrap: wrap; margin-block-start: 0.5rem; }
 .chat-composer {
   position: relative;
   display: grid;

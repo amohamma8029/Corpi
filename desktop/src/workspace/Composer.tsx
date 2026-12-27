@@ -17,7 +17,7 @@ export interface AttachmentPicker {
   importLabel?: string;
 }
 
-export function Composer({ draft, onDraftChange, attachments, models, waiting, onSend, onStop, editor }: {
+export function Composer({ draft, onDraftChange, attachments, models, waiting, onSend, onStop, editor, sendDisabled }: {
   draft: string;
   onDraftChange: (draft: string) => void;
   attachments: AttachmentPicker;
@@ -26,6 +26,7 @@ export function Composer({ draft, onDraftChange, attachments, models, waiting, o
   onSend: () => void;
   onStop: () => void;
   editor: RefObject<HTMLTextAreaElement | null>;
+  sendDisabled?: boolean;
 }) {
   const id = useId();
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -35,7 +36,7 @@ export function Composer({ draft, onDraftChange, attachments, models, waiting, o
   const unready = attachments.selected.find((source) => source.status !== "ready");
   const choices = attachments.sources.filter((source) => source.status !== "unavailable");
   const hasText = Boolean(draft.trim());
-  const canSend = !waiting && hasText && !unready;
+  const canSend = !waiting && hasText && !unready && !sendDisabled;
 
   useLayoutEffect(() => {
     const field = editor.current;
@@ -100,7 +101,7 @@ export function Composer({ draft, onDraftChange, attachments, models, waiting, o
               const remove = neighbor?.querySelector<HTMLButtonElement>("button");
               if (remove) remove.focus();
               else editor.current?.focus({ preventScroll: true });
-                attachments.onSelectionChange(source.id, false);
+              attachments.onSelectionChange(source.id, false);
             }}>
             <Icon name="close" />
           </Button>
