@@ -402,7 +402,13 @@ def test_pack_evidence_deduplicates_only_within_a_source_version():
     )
 
     assert [item.chunk_id for item in selected] == ["c1", "c5"]
-    assert [mapping.passage_id for mapping in selected[0].mappings] == ["p1", "p2", "p4"]
+    assert [mapping.retrieval_chunk_id for mapping in selected[0].mappings] == [
+        "c1",
+        "c2",
+        "c3",
+        "c4",
+    ]
+    assert [mapping.passage_id for mapping in selected[0].mappings] == ["p1", "p1", "p2", "p4"]
     assert omitted == ("c2", "c3", "c4")
     assert reason is None
 
@@ -463,20 +469,88 @@ def test_pack_evidence_preserves_new_passage_range_coverage():
         token_estimator=lambda text: 1,
     )
 
-    assert selected == (
-        disjoint_first,
-        disjoint_second,
-        overlap_first,
-        overlap_second,
-    )
-    assert [item.mappings for item in selected] == [
-        disjoint_first.mappings,
-        disjoint_second.mappings,
-        overlap_first.mappings,
-        overlap_second.mappings,
-    ]
+    assert [item.chunk_id for item in selected] == ["c1", "c2", "c3", "c4"]
+    assert [mapping.retrieval_chunk_id for mapping in selected[0].mappings] == ["c1", "c6"]
+    assert selected[1].mappings == disjoint_second.mappings
+    assert [mapping.retrieval_chunk_id for mapping in selected[2].mappings] == ["c3", "c5"]
+    assert selected[3].mappings == overlap_second.mappings
     assert omitted == ("c5", "c6")
     assert reason is None
+
+
+def test_pack_evidence_recalculates_cap_after_merging_mappings():
+    def word_tokens(text: str) -> int:
+        return len(text.split())
+
+    first = candidate(
+        "alpha beta",
+        chunk_id="c1",
+        passage_id="p1",
+        start_offset=0,
+        end_offset=20,
+    )
+    duplicate = candidate(
+        "alpha beta",
+        chunk_id="c2",
+        passage_id="p2",
+        start_offset=0,
+        end_offset=20,
+    )
+    exact_limit = word_tokens(format_evidence_block(1, first))
+    selected, omitted, reason = pack_evidence(
+        (first, duplicate),
+        token_limit=exact_limit,
+        token_estimator=word_tokens,
+    )
+    assert selected == (first,)
+    assert omitted == ("c2",)
+    assert reason is None
+    assert (
+        sum(word_tokens(format_evidence_block(i, item)) for i, item in enumerate(selected, 1))
+        <= exact_limit
+    )
+
+    first = candidate(
+        "alpha beta gamma",
+        chunk_id="c1",
+        passage_id="p1",
+        start_offset=0,
+        end_offset=30,
+    )
+    duplicate = candidate(
+        "alpha beta gamma",
+        chunk_id="c2",
+        passage_id="p2",
+        start_offset=0,
+        end_offset=30,
+    )
+    lower = candidate(
+        "tail",
+        chunk_id="c3",
+        passage_id="p3",
+        start_offset=0,
+        end_offset=4,
+    )
+    first_cost = word_tokens(format_evidence_block(1, first))
+    merged = replace(first, mappings=(*first.mappings, *duplicate.mappings))
+    merged_cost = word_tokens(format_evidence_block(1, merged))
+    lower_cost = word_tokens(format_evidence_block(2, lower))
+    delta = merged_cost - first_cost
+    assert delta >= 1
+    near_limit = merged_cost + lower_cost - 1
+    assert first_cost + lower_cost <= near_limit
+    selected, omitted, reason = pack_evidence(
+        (first, duplicate, lower),
+        token_limit=near_limit,
+        token_estimator=word_tokens,
+    )
+    assert selected == (merged,)
+    assert omitted == ("c2", "c3")
+    assert reason is None
+    assert (
+        sum(word_tokens(format_evidence_block(i, item)) for i, item in enumerate(selected, 1))
+        <= near_limit
+    )
 
 
 def test_pack_evidence_uses_starting_8000_cap_and_skips_continue():
@@ -668,6 +742,192 @@ async def test_assemble_handoff_keeps_mappings_when_deduplicating_text(store, or
         },
     ]
     assert packed.input_text.count("Rainfall evidence") == 1
+
+
+@async_test
+async def test_assemble_handoff_preserves_covered_slice_mappings(store, original):
+    questions, notebook, conversation, attempt, _ = accept_for_checking(store, original)
+    assert questions.begin_attempt(
+        notebook,
+        conversation.id,
+        attempt.id,
+        owner_instance_id=attempt.owner_instance_id,
+    )
+    provider = configured_provider(store, context_limit=10_000)
+    service = QuestionContextService(questions, provider)
+    first = candidate(
+        "alpha beta",
+        chunk_id="c1",
+        passage_id="p1",
+        start_offset=0,
+        end_offset=50,
+    )
+    covered_by_one = candidate(
+        "beta",
+        chunk_id="c2",
+        passage_id="p1",
+        start_offset=20,
+        end_offset=30,
+    )
+    second = candidate(
+        "gamma delta",
+        chunk_id="c3",
+        passage_id="p1",
+        start_offset=50,
+        end_offset=100,
+    )
+    covered_by_union = candidate(
+        "beta gamma",
+        chunk_id="c4",
+        passage_id="p1",
+        start_offset=20,
+        end_offset=70,
+    )
+
+    packed = await service.assemble(
+        notebook,
+        conversation.id,
+        attempt.id,
+        owner_instance_id=attempt.owner_instance_id,
+        question_text="What was recorded?",
+        retrieval=retrieval_result((first, covered_by_one, second, covered_by_union)),
+        instructions="Answer using the evidence.",
+    )
+
+    assert [item.text for item in packed.evidence] == ["alpha beta", "gamma delta"]
+    assert packed.omitted_candidate_ids == ("c2", "c4")
+    mappings = [
+        mapping for evidence in packed.payload()["evidence"] for mapping in evidence["mappings"]
+    ]
+    assert {
+        (
+            mapping["chunk_id"],
+            mapping["passage_id"],
+            mapping["start_offset"],
+            mapping["end_offset"],
+        )
+        for mapping in mappings
+    } == {
+        ("c1", "p1", 0, 50),
+        ("c2", "p1", 20, 30),
+        ("c3", "p1", 50, 100),
+        ("c4", "p1", 20, 70),
+    }
+    assert "beta gamma" not in packed.input_text
+
+
+@async_test
+async def test_assemble_enforces_source_cap_after_mapping_merge_with_generous_model(
+    store, original
+):
+    provider = configured_provider(
+        store,
+        context_limit=1_000_000,
+        token_counter=lambda text: 1,
+    )
+
+    def word_tokens(text: str) -> int:
+        return len(text.split())
+
+    questions, notebook, conversation, attempt, _ = accept_for_checking(store, original)
+    assert questions.begin_attempt(
+        notebook,
+        conversation.id,
+        attempt.id,
+        owner_instance_id=attempt.owner_instance_id,
+    )
+    first = candidate(
+        "alpha beta",
+        chunk_id="c1",
+        passage_id="p1",
+        start_offset=0,
+        end_offset=20,
+    )
+    duplicate = candidate(
+        "alpha beta",
+        chunk_id="c2",
+        passage_id="p2",
+        start_offset=0,
+        end_offset=20,
+    )
+    exact_limit = word_tokens(format_evidence_block(1, first))
+    exact = await QuestionContextService(
+        questions,
+        provider,
+        source_token_limit=exact_limit,
+        token_estimator=word_tokens,
+    ).assemble(
+        notebook,
+        conversation.id,
+        attempt.id,
+        owner_instance_id=attempt.owner_instance_id,
+        question_text="What was recorded?",
+        retrieval=retrieval_result((first, duplicate)),
+        instructions="Answer using the evidence.",
+    )
+    assert exact.budget.fits is True
+    assert exact.evidence == (first,)
+    assert exact.omitted_candidate_ids == ("c2",)
+    assert (
+        sum(word_tokens(format_evidence_block(i, item)) for i, item in enumerate(exact.evidence, 1))
+        <= exact_limit
+    )
+
+    questions, notebook, conversation, attempt, _ = accept_for_checking(store, original)
+    assert questions.begin_attempt(
+        notebook,
+        conversation.id,
+        attempt.id,
+        owner_instance_id=attempt.owner_instance_id,
+    )
+    first = candidate(
+        "alpha beta gamma",
+        chunk_id="c1",
+        passage_id="p1",
+        start_offset=0,
+        end_offset=30,
+    )
+    duplicate = candidate(
+        "alpha beta gamma",
+        chunk_id="c2",
+        passage_id="p2",
+        start_offset=0,
+        end_offset=30,
+    )
+    lower = candidate(
+        "tail",
+        chunk_id="c3",
+        passage_id="p3",
+        start_offset=0,
+        end_offset=4,
+    )
+    first_cost = word_tokens(format_evidence_block(1, first))
+    merged = replace(first, mappings=(*first.mappings, *duplicate.mappings))
+    merged_cost = word_tokens(format_evidence_block(1, merged))
+    lower_cost = word_tokens(format_evidence_block(2, lower))
+    assert merged_cost > first_cost
+    near_limit = merged_cost + lower_cost - 1
+    near = await QuestionContextService(
+        questions,
+        provider,
+        source_token_limit=near_limit,
+        token_estimator=word_tokens,
+    ).assemble(
+        notebook,
+        conversation.id,
+        attempt.id,
+        owner_instance_id=attempt.owner_instance_id,
+        question_text="What was recorded?",
+        retrieval=retrieval_result((first, duplicate, lower)),
+        instructions="Answer using the evidence.",
+    )
+    assert near.budget.fits is True
+    assert near.evidence == (merged,)
+    assert near.omitted_candidate_ids == ("c2", "c3")
+    assert (
+        sum(word_tokens(format_evidence_block(i, item)) for i, item in enumerate(near.evidence, 1))
+        <= near_limit
+    )
 
 
 @async_test
