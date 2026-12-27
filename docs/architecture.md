@@ -756,6 +756,15 @@ Every part of the selected context must retain its passage and version reference
 If the request still does not fit after choosing context and reducing history, show a clear limit
 error. Do not silently truncate more text.
 
+The internal context handoff to generation (`PackedContext`, schema version 1) carries the selected
+evidence with its source-version, chunk and citation-passage mappings, omitted candidate IDs and an
+empty-evidence reason, recent verbatim messages, the structured conversation state, the saved
+follow-up context ID and recent history answer IDs, deterministic request input, retrieval settings
+identities, and the request budget report. The shared budget check reports the selected call type
+and model, raw input tokens including the response schema, output allowance, safety margin, model
+context and output limits, total required tokens and fit status. It fails with `budget_exceeded`,
+`model_limit_unknown` or `token_count_failed` instead of truncating the request.
+
 #### Response format and answer coverage
 
 Require a fixed, versioned response template containing `schema_version`, the answer, supporting

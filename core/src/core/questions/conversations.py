@@ -403,10 +403,12 @@ class ConversationStore:
         validate_id(attempt_id)
         _validate_attempt_owner(owner_instance_id)
         with self._persistence._transaction() as connection:
-            row = _require_attempt(connection, notebook_id, conversation_id, attempt_id)
-            if row["status"] != "running" or row["owner_instance_id"] != owner_instance_id:
+            row = self._admit_running_question(
+                connection, notebook_id, conversation_id, attempt_id, owner_instance_id
+            )
+            if row is None:
                 return None
-            return save_follow_up_context(
+            saved = save_follow_up_context(
                 connection,
                 row,
                 through_ordinal=through_ordinal,
@@ -415,6 +417,57 @@ class ConversationStore:
                 history_answer_ids=history_answer_ids,
                 reused_context_id=reused_context_id,
             )
+            connection.execute(
+                "UPDATE qa_attempts SET history_context_id=? WHERE id=?",
+                (saved.id, attempt_id),
+            )
+            return saved
+
+    def admit_context_summary(
+        self,
+        connection: sqlite3.Connection,
+        notebook_id: str,
+        conversation_id: str,
+        attempt_id: str,
+        *,
+        owner_instance_id: str,
+    ) -> bool:
+        """Admit a paid summary call only while the attempt and selection stay eligible."""
+        return (
+            self._admit_running_question(
+                connection, notebook_id, conversation_id, attempt_id, owner_instance_id
+            )
+            is not None
+        )
+
+    def _admit_running_question(
+        self,
+        connection: sqlite3.Connection,
+        notebook_id: str,
+        conversation_id: str,
+        attempt_id: str,
+        owner_instance_id: str,
+    ) -> sqlite3.Row | None:
+        _validate_conversation_ids(notebook_id, conversation_id)
+        validate_id(attempt_id)
+        _validate_attempt_owner(owner_instance_id)
+        row = _require_attempt(connection, notebook_id, conversation_id, attempt_id)
+        if row["status"] != "running" or row["owner_instance_id"] != owner_instance_id:
+            return None
+        if has_unavailable_history(connection, row):
+            _set_attempt_status(connection, attempt_id, "interrupted", "history_unavailable")
+            return None
+        selection = _attempt_sources(connection, attempt_id)
+        if not _versions_are_current(connection, row, selection):
+            _set_attempt_status(connection, attempt_id, "interrupted", "source_changed")
+            return None
+        if not saved_question_indexes_are_available(connection, selection):
+            _set_attempt_status(connection, attempt_id, "interrupted", "saved_index_unavailable")
+            return None
+        if not saved_question_indexes_have_search_rows(connection, selection):
+            _set_attempt_status(connection, attempt_id, "interrupted", "saved_index_unavailable")
+            return None
+        return row
 
     def begin_attempt(
         self,

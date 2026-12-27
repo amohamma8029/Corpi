@@ -60,6 +60,7 @@ from core.persistence.models import (
     validate_sha256,
     validate_utc_timestamp,
 )
+from core.providers.protocol import ProviderModelInfo
 from core.questions.retention import require_pdf_not_used_by_saved_work
 
 
@@ -3463,6 +3464,11 @@ class PersistenceStore:
         self, usage: ModelCallUsage, *, admit: Callable[[sqlite3.Connection], bool]
     ) -> ModelCallUsage | None: ...
 
+    def check_admission(self, admit: Callable[[sqlite3.Connection], bool]) -> bool:
+        """Run an admission guard without creating another usage receipt."""
+        with self._transaction() as connection:
+            return admit(connection)
+
     def record_model_call_usage(
         self,
         usage: ModelCallUsage,
@@ -3650,10 +3656,60 @@ class PersistenceStore:
             )
             return self._provider_model_catalog(connection, provider_id)
 
+    def replace_provider_model_catalog_info(
+        self,
+        provider_id: str,
+        models: Sequence[ProviderModelInfo],
+    ) -> tuple[ProviderModelInfo, ...]:
+        provider_id = _required_text(provider_id, "provider id")
+        cleaned: dict[str, ProviderModelInfo] = {}
+        for model in models:
+            model_id = _required_text(model.model_id, "model id")
+            if len(model_id) > 200:
+                raise ValueError("model id is too long")
+            for value, label in (
+                (model.input_token_limit, "input token limit"),
+                (model.output_token_limit, "output token limit"),
+            ):
+                if value is not None and (
+                    not isinstance(value, int) or isinstance(value, bool) or value <= 0
+                ):
+                    raise ValueError(f"{label} must be a positive integer or null")
+            cleaned[model_id] = ProviderModelInfo(
+                model_id, model.input_token_limit, model.output_token_limit
+            )
+        timestamp = utc_timestamp()
+        with self._transaction() as connection:
+            connection.execute(
+                "DELETE FROM provider_model_catalog WHERE provider_id=?",
+                (provider_id,),
+            )
+            connection.executemany(
+                """INSERT INTO provider_model_catalog(
+                       provider_id,model_id,discovered_at,input_token_limit,output_token_limit
+                   ) VALUES(?,?,?,?,?)""",
+                (
+                    (
+                        provider_id,
+                        model_id,
+                        timestamp,
+                        model.input_token_limit,
+                        model.output_token_limit,
+                    )
+                    for model_id, model in sorted(cleaned.items())
+                ),
+            )
+            return self._provider_model_catalog_info(connection, provider_id)
+
     def list_provider_model_catalog(self, provider_id: str) -> tuple[str, ...]:
         provider_id = _required_text(provider_id, "provider id")
         with self.database.connect() as connection:
             return self._provider_model_catalog(connection, provider_id)
+
+    def list_provider_model_catalog_info(self, provider_id: str) -> tuple[ProviderModelInfo, ...]:
+        provider_id = _required_text(provider_id, "provider id")
+        with self.database.connect() as connection:
+            return self._provider_model_catalog_info(connection, provider_id)
 
     @staticmethod
     def _provider_model_catalog(
@@ -3664,6 +3720,25 @@ class PersistenceStore:
             row["model_id"]
             for row in connection.execute(
                 """SELECT model_id FROM provider_model_catalog
+                   WHERE provider_id=? ORDER BY model_id""",
+                (provider_id,),
+            )
+        )
+
+    @staticmethod
+    def _provider_model_catalog_info(
+        connection: sqlite3.Connection,
+        provider_id: str,
+    ) -> tuple[ProviderModelInfo, ...]:
+        return tuple(
+            ProviderModelInfo(
+                row["model_id"],
+                row["input_token_limit"],
+                row["output_token_limit"],
+            )
+            for row in connection.execute(
+                """SELECT model_id,input_token_limit,output_token_limit
+                   FROM provider_model_catalog
                    WHERE provider_id=? ORDER BY model_id""",
                 (provider_id,),
             )

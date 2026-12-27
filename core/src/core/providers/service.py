@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
@@ -28,7 +28,7 @@ from core.providers.errors import (
     ProviderFailure,
 )
 from core.providers.gemini import GeminiClient
-from core.providers.protocol import JSONSchema, ProviderCallResult
+from core.providers.protocol import JSONSchema, ProviderCallResult, ProviderModelInfo
 
 PROVIDER_ID = "google-gemini"
 PROVIDER_LABEL = "Google Gemini"
@@ -146,7 +146,7 @@ class ProviderService:
             return fallback
         client = self._client_factory(api_key)
         try:
-            discovered = await client.list_models(
+            discovered = await client.list_model_metadata(
                 timeout_seconds=30,
                 attempts=1,
                 deadline_seconds=30,
@@ -157,7 +157,7 @@ class ProviderService:
         if not discovered:
             fallback["warning"] = "The provider returned no text-generation models."
             return fallback
-        self._store.replace_provider_model_catalog(PROVIDER_ID, discovered)
+        self._store.replace_provider_model_catalog_info(PROVIDER_ID, discovered)
         catalog = list(self._catalog(settings))
         return {
             "generation_models": catalog,
@@ -278,12 +278,18 @@ class ProviderService:
         instructions: str,
         input_text: str,
         schema: JSONSchema | None = None,
+        model: str | None = None,
         max_output_tokens: int | None = None,
         parent_request_id: str | None = None,
         admit: Callable[[sqlite3.Connection], bool] | None = None,
+        recheck_admission: bool = False,
     ) -> ProviderCallResult:
         if call_type not in CALL_TYPES:
             raise ValueError("unsupported model call type")
+        if recheck_admission and admit is None:
+            raise ValueError("admission rechecks require an admission guard")
+        if model is not None and (not isinstance(model, str) or not model.strip()):
+            raise ValueError("model must not be empty")
         settings = self._load_or_default()
         if not settings.free_tier_acknowledged:
             raise ProviderFailure(
@@ -302,9 +308,13 @@ class ProviderService:
             parent_request_id = parent_request_id.strip()
             if not parent_request_id or len(parent_request_id) > 200:
                 raise ValueError("parent request id is invalid")
-        model = self._model_for(call_type)
+        model = self._model_for(call_type) if model is None else model.strip()
         timeout_seconds, attempts, deadline_seconds = self._policy(settings, call_type)
-        output_limit = max_output_tokens or self._default_output(call_type, settings)
+        output_limit = (
+            self._default_output(call_type, settings)
+            if max_output_tokens is None
+            else max_output_tokens
+        )
         request_id = new_id()
         usage_id = new_id()
         started_at = utc_timestamp()
@@ -327,13 +337,27 @@ class ProviderService:
             finished_at=None,
             created_at=started_at,
         )
+        before_retry: Callable[[], Awaitable[None]] | None = None
         if admit is None:
             self._store.record_model_call_usage(usage)
         else:
             await self._record_admitted_call(usage, admit)
-            # The first-generation guard covers one send. Transport retries need
-            # their own durable recheck and a known-unprocessed prior outcome.
-            attempts = 1
+            if recheck_admission:
+
+                async def check_retry_admission() -> None:
+                    admitted = await _write_usage(partial(self._store.check_admission, admit))
+                    if not admitted:
+                        raise ProviderFailure(
+                            "question_call_not_admitted",
+                            "The question no longer owns this provider call.",
+                            status=409,
+                        )
+
+                before_retry = check_retry_admission
+            else:
+                # The first-generation guard covers one send. Transport retries need
+                # their own durable recheck and a known-unprocessed prior outcome.
+                attempts = 1
         try:
             client = self._client_factory(api_key)
             result = await client.generate(
@@ -346,6 +370,7 @@ class ProviderService:
                 attempts=attempts,
                 deadline_seconds=deadline_seconds,
                 request_id=request_id,
+                before_retry=before_retry,
             )
         except ProviderCleanupCancelled as stopped:
             if stopped.result is not None:
@@ -458,11 +483,28 @@ class ProviderService:
                 status=409,
             )
 
+    def model_token_limits(self, model: str) -> ProviderModelInfo | None:
+        for info in self._store.list_provider_model_catalog_info(PROVIDER_ID):
+            if info.model_id == model:
+                return info
+        return None
+
+    def call_budget_defaults(self, call_type: str) -> tuple[str, int, int]:
+        if call_type not in CALL_TYPES:
+            raise ValueError("unsupported model call type")
+        settings = self._load_or_default()
+        return (
+            self._model_for(call_type),
+            self._default_output(call_type, settings),
+            settings.safety_margin_tokens,
+        )
+
     async def count_input_tokens(
         self,
         *,
         instructions: str,
         input_text: str,
+        schema: JSONSchema | None = None,
         model: str | None = None,
     ) -> int:
         settings = self._load_or_default()
@@ -481,15 +523,18 @@ class ProviderService:
             )
         timeout_seconds, _, deadline_seconds = self._policy(settings, "settings_test")
         client = self._client_factory(api_key)
-        count = await client.count_tokens(
-            model=model or settings.generation_model,
-            instructions=instructions,
-            input_text=input_text,
-            timeout_seconds=timeout_seconds,
-            attempts=1,
-            deadline_seconds=deadline_seconds,
-        )
-        return count + settings.safety_margin_tokens
+        try:
+            return await client.count_tokens(
+                model=model or settings.generation_model,
+                instructions=instructions,
+                input_text=input_text,
+                schema=schema,
+                timeout_seconds=timeout_seconds,
+                attempts=1,
+                deadline_seconds=deadline_seconds,
+            )
+        except ProviderCancelled:
+            raise asyncio.CancelledError from None
 
     def _load_or_default(self) -> ProviderSettings:
         settings = self._store.load_provider_settings(PROVIDER_ID)
