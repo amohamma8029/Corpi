@@ -14,7 +14,7 @@ from core.providers.errors import ProviderFailure
 from core.providers.protocol import JSONSchema
 from core.providers.service import ProviderService
 from core.questions.answers import CheckedAnswer
-from core.questions.budget import RequestBudget
+from core.questions.budget import BudgetReport, RequestBudget
 from core.questions.check_failures import CitationCheckFailure
 from core.questions.citations import SavedPassageRef, SavedPdfPassage
 from core.questions.context import CONTEXT_SCHEMA_VERSION, PackedContext, QuestionContextService
@@ -38,7 +38,7 @@ SUPPORT_LABELS = (
     "conflicting",
 )
 VALIDATED_SUPPORT_LABELS = ("fully_supported", "partially_supported", "conflicting")
-NO_ANSWER_TEXT = "The selected sources do not answer the question."
+NO_ANSWER_TEXT = "I couldn't find enough evidence to give a checked answer."
 
 REASON_MALFORMED_CITATION = "malformed_citation"
 REASON_PASSAGE_NOT_FOUND = "passage_not_found"
@@ -882,7 +882,9 @@ class QuestionAnswerService:
             call_type="generation",
             should_stop=should_stop,
         )
-        return await self.answer_packed(question, packed, should_stop=should_stop)
+        return await self._answer_with_budget(
+            question, packed, packed.budget.require_fit(), should_stop=should_stop
+        )
 
     async def answer_packed(
         self,
@@ -892,6 +894,18 @@ class QuestionAnswerService:
         should_stop: Callable[[], bool] = lambda: False,
     ) -> CheckedAnswer:
         self._check_stop(should_stop)
+        self._validate_packed(question, packed)
+        packed.budget.require_fit()
+        budget = await self.budget.require_fit(
+            "generation",
+            instructions=packed.instructions,
+            input_text=packed.input_text,
+            schema=CANDIDATE_ANSWER_JSON_SCHEMA,
+        )
+        self._check_stop(should_stop)
+        return await self._answer_with_budget(question, packed, budget, should_stop=should_stop)
+
+    def _validate_packed(self, question: RunningQuestion, packed: PackedContext) -> None:
         if packed.schema_version != CONTEXT_SCHEMA_VERSION:
             raise QuestionAnswerError(
                 "context_version_unsupported",
@@ -906,8 +920,23 @@ class QuestionAnswerService:
                 "context_attempt_mismatch",
                 "The packed context does not belong to this question attempt.",
             )
-        budget = packed.budget.require_fit()
-        candidate = await self._generate_candidate(question, packed, budget.model, should_stop)
+        if packed.budget.call_type != "generation":
+            raise QuestionAnswerError(
+                "context_budget_invalid",
+                "The packed request budget does not describe generation.",
+            )
+
+    async def _answer_with_budget(
+        self,
+        question: RunningQuestion,
+        packed: PackedContext,
+        budget: BudgetReport,
+        *,
+        should_stop: Callable[[], bool],
+    ) -> CheckedAnswer:
+        self._check_stop(should_stop)
+        self._validate_packed(question, packed)
+        candidate = await self._generate_candidate(question, packed, budget, should_stop)
         self._check_stop(should_stop)
         if not await question.begin_checking():
             raise QuestionNotRetrievable("question_not_running")
@@ -932,7 +961,7 @@ class QuestionAnswerService:
         self,
         question: RunningQuestion,
         packed: PackedContext,
-        model: str,
+        budget: BudgetReport,
         should_stop: Callable[[], bool],
     ) -> CandidateAnswer:
         try:
@@ -944,8 +973,8 @@ class QuestionAnswerService:
                 history_answer_ids=packed.history_answer_ids,
                 history_context_id=packed.history_context_id,
                 schema=CANDIDATE_ANSWER_JSON_SCHEMA,
-                model=model,
-                max_output_tokens=packed.budget.output_allowance_tokens,
+                model=budget.model,
+                max_output_tokens=budget.output_allowance_tokens,
             )
         except ProviderFailure as error:
             if error.code == "question_call_not_admitted":
@@ -1034,8 +1063,7 @@ class QuestionAnswerService:
                 passages=passages,
             )
             reference_checks.append((claim, reason, resolved))
-        results: list[_ClaimCheck] = []
-        for claim, reason, resolved in reference_checks:
+        for claim, reason, _ in reference_checks:
             if reason is not None:
                 await self._record_failure(
                     question,
@@ -1046,6 +1074,10 @@ class QuestionAnswerService:
                     claim.citations,
                     should_stop=should_stop,
                 )
+        self._check_stop(should_stop)
+        results: list[_ClaimCheck] = []
+        for claim, reason, resolved in reference_checks:
+            if reason is not None:
                 results.append(_ClaimCheck(claim, None, False, reason))
                 continue
             support = await self._check_claim_support(

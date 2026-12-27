@@ -694,7 +694,7 @@ def test_generation_receipt_and_stop_share_admission_order(store, original, monk
                 == result.citations[0].passage_id
             )
         if outcome == "unavailable":
-            return httpx.Response(503, json={})
+            return httpx.Response(503, headers={"retry-after": "0"}, json={})
         assert questions.stop_attempt(notebook, conversation.id, attempt.id).status == "stopped"
         return httpx.Response(
             200,
@@ -769,7 +769,9 @@ def test_generation_receipt_and_stop_share_admission_order(store, original, monk
         with pytest.raises(ProviderFailure) as rejected:
             await send()
         assert rejected.value.code == "question_call_not_admitted"
-        assert len(sends) == len(store.list_model_call_usage()) == 1
+        expected_sends = 2 if outcome == "unavailable" else 1
+        assert len(sends) == expected_sends
+        assert len(store.list_model_call_usage()) == 1
 
     async def run_with_default_pool_occupied():
         limiter = anyio.to_thread.current_default_thread_limiter()
