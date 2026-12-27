@@ -384,6 +384,37 @@ def _record_mapping_coverage(
             covered_ranges.setdefault(key, []).append((mapping.start_offset, mapping.end_offset))
 
 
+def _mapping_container_index(
+    selected: Sequence[RetrievalCandidate],
+    candidate: RetrievalCandidate,
+) -> int | None:
+    candidate_keys = {
+        (candidate.source_version_id, mapping.passage_id) for mapping in candidate.mappings
+    }
+    for index, existing in enumerate(selected):
+        if existing.source_version_id != candidate.source_version_id:
+            continue
+        if any(
+            (candidate.source_version_id, mapping.passage_id) in candidate_keys
+            for mapping in existing.mappings
+        ):
+            return index
+    return 0 if selected else None
+
+
+def _merge_candidate_mappings(
+    existing: RetrievalCandidate,
+    candidate: RetrievalCandidate,
+) -> RetrievalCandidate:
+    merged = list(existing.mappings)
+    changed = False
+    for mapping in candidate.mappings:
+        if mapping not in merged:
+            merged.append(mapping)
+            changed = True
+    return replace(existing, mappings=tuple(merged)) if changed else existing
+
+
 def pack_evidence(
     candidates: Sequence[RetrievalCandidate],
     *,
@@ -400,33 +431,37 @@ def pack_evidence(
     used = 0
     for candidate in candidates:
         source_key = candidate.source_version_id
-        if candidate.mappings and not _mappings_add_text(candidate, covered_ranges, covered_whole):
+        normalized = _normalize_overlap(candidate.text)
+        overlap_index = next(
+            (
+                index
+                for existing, index in seen_text.get(source_key, ())
+                if normalized and normalized in existing
+            ),
+            None,
+        )
+        source_covered = bool(candidate.mappings) and not _mappings_add_text(
+            candidate, covered_ranges, covered_whole
+        )
+        if source_covered or overlap_index is not None:
+            target_index = (
+                overlap_index
+                if overlap_index is not None
+                else _mapping_container_index(selected, candidate)
+            )
+            if target_index is not None and candidate.mappings:
+                existing_candidate = selected[target_index]
+                merged_candidate = _merge_candidate_mappings(existing_candidate, candidate)
+                if merged_candidate is not existing_candidate:
+                    old_block = format_evidence_block(target_index + 1, existing_candidate)
+                    new_block = format_evidence_block(target_index + 1, merged_candidate)
+                    delta = token_estimator(new_block) - token_estimator(old_block)
+                    if used + delta <= token_limit:
+                        selected[target_index] = merged_candidate
+                        used += delta
+                        _record_mapping_coverage(candidate, covered_ranges, covered_whole)
             omitted.append(candidate.chunk_id)
             continue
-        normalized = _normalize_overlap(candidate.text)
-        if normalized:
-            overlap_index = next(
-                (
-                    index
-                    for existing, index in seen_text.get(source_key, ())
-                    if normalized in existing
-                ),
-                None,
-            )
-            if overlap_index is not None:
-                if candidate.mappings:
-                    existing_candidate = selected[overlap_index]
-                    merged = list(existing_candidate.mappings)
-                    if any(mapping not in merged for mapping in candidate.mappings):
-                        for mapping in candidate.mappings:
-                            if mapping not in merged:
-                                merged.append(mapping)
-                        selected[overlap_index] = replace(
-                            existing_candidate, mappings=tuple(merged)
-                        )
-                        _record_mapping_coverage(candidate, covered_ranges, covered_whole)
-                omitted.append(candidate.chunk_id)
-                continue
         block = format_evidence_block(len(selected) + 1, candidate)
         cost = token_estimator(block)
         if used + cost > token_limit:
