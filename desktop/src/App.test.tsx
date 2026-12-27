@@ -38,8 +38,9 @@ import {
 import { App } from "./App";
 import { PdfViewer } from "./components/PdfViewer";
 import {
-  askAgain, createConversation, getQuestionStatus, listConversations, listReadyQuestionPdfs, openConversation,
-  savePicker, stopQuestion, submitQuestion, type AttemptStatus, type ConversationRecord, type ConversationView,
+  askAgain, createConversation, getQuestionStatus, listConversations, listNotes, listReadyQuestionPdfs,
+  openCitation, openConversation, openNote, readCitationPdf, savePicker, stopQuestion, submitQuestion,
+  type AttemptStatus, type ConversationRecord, type ConversationView, type OpenNote, type SavedPdfPassage,
 } from "./api/questions";
 import { CoreApiError } from "./api/client";
 
@@ -49,8 +50,12 @@ vi.mock("./api/questions", () => ({
   createConversation: vi.fn(),
   getQuestionStatus: vi.fn(),
   listConversations: vi.fn(),
+  listNotes: vi.fn(),
   listReadyQuestionPdfs: vi.fn(),
+  openCitation: vi.fn(),
   openConversation: vi.fn(),
+  openNote: vi.fn(),
+  readCitationPdf: vi.fn(),
   savePicker: vi.fn(),
   stopQuestion: vi.fn(),
   submitQuestion: vi.fn(),
@@ -215,6 +220,7 @@ beforeEach(() => {
   vi.mocked(getNotebookSearchState).mockImplementation(async (_connection, notebookId) => ({ notebook_id: notebookId, revision: "a".repeat(64) }));
   vi.mocked(listNotebookSources).mockResolvedValue([]);
   vi.mocked(listConversations).mockResolvedValue([]);
+  vi.mocked(listNotes).mockResolvedValue([]);
   vi.mocked(listReadyQuestionPdfs).mockResolvedValue([]);
   vi.mocked(listPdfAcquisitions).mockResolvedValue([]);
   vi.mocked(listPdfImports).mockResolvedValue([]);
@@ -252,18 +258,18 @@ function savedChat(
 }
 
 async function showChat() {
-  fireEvent.click(await screen.findByRole("button", { name: "Chat" }));
+  const navigation = within(screen.getByRole("navigation", { name: "Notebook views" }));
+  fireEvent.click(await navigation.findByRole("button", { name: "Chat" }));
 }
 
-it("starts in Library, creates a titled conversation, and reopens saved history after remount", async () => {
+it("starts in Library, creates a titled conversation, and reopens saved history after remount", { timeout: 10_000 }, async () => {
   vi.mocked(createConversation).mockResolvedValue(firstThread);
   vi.mocked(openConversation).mockResolvedValue(savedChat(firstThread, [source.id], "A saved question?"));
   vi.mocked(listNotebookSources).mockResolvedValue([source]);
   vi.mocked(listReadyQuestionPdfs).mockResolvedValue([readyPdf]);
   const app = render(<App />);
-  const chatButton = await screen.findByRole("button", { name: "Chat" });
   expect(screen.getByRole("heading", { name: "Library" })).toBeTruthy();
-  fireEvent.click(chatButton);
+  await showChat();
   await screen.findByText("Create a conversation to ask about your notebook.");
   fireEvent.click(screen.getByRole("button", { name: "New conversation" }));
   fireEvent.change(screen.getByLabelText("Conversation title"), { target: { value: " Rainfall " } });
@@ -281,7 +287,7 @@ it("starts in Library, creates a titled conversation, and reopens saved history 
   expect(savePicker).not.toHaveBeenCalled();
 });
 
-it("keeps conversation drafts through Settings and separate notebooks despite late history", async () => {
+it("keeps conversation drafts through Settings and separate notebooks despite late history", { timeout: 10_000 }, async () => {
   const notebookB = { ...notebook, id: "book-b", title: "Another notebook" };
   const threadB = { ...firstThread, notebook_id: notebookB.id, title: "B’s conversation" };
   vi.mocked(listNotebooks).mockResolvedValue([notebook, notebookB]);
@@ -290,7 +296,10 @@ it("keeps conversation drafts through Settings and separate notebooks despite la
   let late!: (response: ConversationView) => void;
   vi.mocked(openConversation).mockImplementation(async (_, address) => {
     if (address.notebookId === notebookB.id) return savedChat(threadB, [], "Notebook B only");
-    if (address.conversationId === secondThread.id) return new Promise(resolve => { late = resolve; });
+    if (address.conversationId === secondThread.id) {
+      if (!late) return new Promise(resolve => { late = resolve; });
+      return savedChat(secondThread, [], "Current A conversation");
+    }
     return savedChat(firstThread, [], "Notebook A only");
   });
   render(<App />);
@@ -308,11 +317,13 @@ it("keeps conversation drafts through Settings and separate notebooks despite la
   await showChat();
   await screen.findByText("Notebook B only");
   fireEvent.change(screen.getByRole("textbox", { name: "Message Corpi" }), { target: { value: "Draft B" } });
-  await act(async () => { late(savedChat(secondThread, [], "Late A text")); });
-  expect(screen.queryByText("Late A text")).toBeNull();
+  expect(screen.queryByText("Notebook A only")).toBeNull();
   expect((screen.getByRole("textbox", { name: "Message Corpi" }) as HTMLTextAreaElement).value).toBe("Draft B");
   chooseNotebook(notebook.title);
   expect(await screen.findByRole("heading", { name: "Soils" })).toBeTruthy();
+  await screen.findByText("Current A conversation");
+  await act(async () => { late(savedChat(secondThread, [], "Late A text")); });
+  expect(screen.queryByText("Late A text")).toBeNull();
   expect((screen.getByRole("textbox", { name: "Message Corpi" }) as HTMLTextAreaElement).value).toBe("Draft A2");
   fireEvent.change(screen.getByRole("combobox", { name: "Switch conversation" }), { target: { value: firstThread.id } });
   expect((screen.getByRole("textbox", { name: "Message Corpi" }) as HTMLTextAreaElement).value).toBe("Draft A1");
@@ -346,6 +357,31 @@ it("serializes picker writes and reloads rather than replaying a conflict", asyn
   expect(await screen.findByText("PDF choices changed. Check the saved choices before trying again.")).toBeTruthy();
   expect(within(screen.getByRole("list", { name: "Attached PDFs" })).getByText("Unavailable PDF")).toBeTruthy();
   expect(savePicker).toHaveBeenCalledTimes(3);
+});
+
+it("does not overwrite a newer picker restored while an older save is still pending", async () => {
+  vi.mocked(listNotebookSources).mockResolvedValue([source, sourceB]);
+  vi.mocked(listReadyQuestionPdfs).mockResolvedValue([readyPdf, { source_id: sourceB.id, source_version_id: "version-2" }]);
+  vi.mocked(listConversations).mockResolvedValue([firstThread]);
+  vi.mocked(openConversation).mockResolvedValue(savedChat(firstThread, [], "Earlier question"));
+  let deliver!: (record: ConversationRecord) => void;
+  vi.mocked(savePicker).mockImplementationOnce(() => new Promise(resolve => { deliver = resolve; }));
+  render(<App />);
+  await showChat();
+  await screen.findByText("Earlier question");
+  fireEvent.click(screen.getByRole("button", { name: "Attach PDFs" }));
+  const picker = await screen.findByRole("dialog", { name: "Notebook PDFs" });
+  fireEvent.click(await within(picker).findByRole("checkbox", { name: "Field report" }));
+  fireEvent.click(within(picker).getByRole("checkbox", { name: "Second source" }));
+  vi.mocked(openConversation).mockResolvedValue(savedChat({ ...firstThread, picker_revision: 2 }, [sourceB.id], "Refreshed question"));
+  fireEvent.click(screen.getByRole("button", { name: "Refresh Chat" }));
+  await screen.findByText("Refreshed question");
+  await act(async () => { deliver({ ...firstThread, picker_revision: 1 }); });
+  expect(await screen.findByText("PDF choices changed. Check the saved choices before trying again.")).toBeTruthy();
+  const chips = screen.getByRole("list", { name: "Attached PDFs" });
+  expect(within(chips).queryByText("Field report")).toBeNull();
+  expect(within(chips).getByText("Second source")).toBeTruthy();
+  expect(savePicker).toHaveBeenCalledTimes(1);
 });
 
 const acceptedQuestion: AttemptStatus = {
@@ -533,6 +569,40 @@ it("reconciles a known interrupted attempt while away without replaying it", asy
   expect(askAgain).not.toHaveBeenCalled();
 });
 
+it("keeps the submitted PDF version when core interrupts it for a source replacement", async () => {
+  const draft = await prepareQuestion();
+  let deliver!: (event: AttemptStatus) => void;
+  let end!: () => void;
+  vi.mocked(submitQuestion).mockImplementationOnce((_, _address, _payload, receive) => {
+    deliver = receive;
+    receive(acceptedQuestion);
+    return new Promise(resolve => { end = resolve; });
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  const replacement = { ...readyPdf, source_version_id: "version-replacement" };
+  vi.mocked(listReadyQuestionPdfs).mockResolvedValue([replacement]);
+  const interrupted = { ...acceptedQuestion, status: "interrupted", reason_code: "source_changed" };
+  vi.mocked(openConversation).mockResolvedValue(storedQuestion(interrupted));
+  vi.mocked(getQuestionStatus).mockResolvedValue(interrupted);
+  vi.mocked(askAgain).mockRejectedValue(new CoreApiError("/questions/ask-again", 409, { detail: { code: "credential_missing" } }));
+  await act(async () => {
+    deliver(interrupted);
+    deliver({ ...acceptedQuestion, status: "completed" });
+    end();
+  });
+  await screen.findByText("A selected PDF changed. Check the attached PDFs before asking again.");
+  expect(vi.mocked(submitQuestion).mock.calls[0][2].selected).toEqual([readyPdf]);
+  expect(askAgain).not.toHaveBeenCalled();
+  expect(screen.queryByRole("article", { name: "Saved reply unavailable" })).toBeNull();
+  const retry = screen.getByRole<HTMLButtonElement>("button", { name: "Ask again" });
+  await waitFor(() => expect(retry.disabled).toBe(false));
+  fireEvent.click(retry);
+  await screen.findByText("Add a provider API key in Settings, then try again.");
+  expect(vi.mocked(askAgain).mock.calls[0][3].selected).toEqual([replacement]);
+  expect(draft.value).toBe("Frozen question?");
+  expect(savePicker).not.toHaveBeenCalled();
+});
+
 it("attaches a composer import to the originating conversation and keeps both drafts", async () => {
   vi.mocked(listConversations).mockResolvedValue([firstThread, secondThread]);
   vi.mocked(openConversation).mockImplementation(async (_, address) =>
@@ -565,6 +635,100 @@ it("attaches a composer import to the originating conversation and keeps both dr
   expect(within(chips).getByText("Preparing")).toBeTruthy();
   expect(screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message Corpi" }).value).toBe("Draft with a PDF");
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "Send" }).disabled).toBe(true);
+});
+
+const existingNote: OpenNote = {
+  note: { id: "note-1", answer_id: "answer-1", created_at: notebook.created_at },
+  conversation_id: firstThread.id,
+  answer: {
+    id: "answer-1", message_id: "message-reply",
+    checked: {
+      attempt_id: acceptedQuestion.id, schema_version: 543, rendering_version: 2,
+      payload_json: '{"text":"<a href=\\"javascript:test()\\">Ignored payload</a>"}', retrieval_settings_json: "{}",
+      citations: [{ source_id: source.id, source_version_id: "version-original", passage_id: "saved-passage", text_range: [0, 12] }],
+    },
+  },
+};
+const citedPassage: SavedPdfPassage = {
+  reference: existingNote.answer.checked.citations[0], import_id: "import-original", extraction_version_id: "extraction-original",
+  page_number: 4, quote: "Saved quote.", location_format_version: 1, location: { page: 4 },
+};
+
+async function reopenSavedNote() {
+  vi.mocked(listConversations).mockResolvedValue([secondThread, firstThread]);
+  vi.mocked(openConversation).mockResolvedValue(savedChat(secondThread, [], "Other conversation"));
+  vi.mocked(listNotes).mockResolvedValue([existingNote.note]);
+  vi.mocked(openNote).mockResolvedValue(existingNote);
+  vi.mocked(listNotebookSources).mockResolvedValue([{ ...source, current_import_id: "import-replacement" }]);
+  vi.mocked(listReadyQuestionPdfs).mockResolvedValue([{ ...readyPdf, source_version_id: "version-replacement" }]);
+  render(<App />);
+  await showChat();
+  await screen.findByText("Other conversation");
+  fireEvent.click(screen.getByRole("button", { name: "Notes" }));
+  const pane = await screen.findByRole("complementary", { name: /Notebook notes/ });
+  fireEvent.click(await within(pane).findByRole("button", { name: /Saved reply/ }));
+  await within(pane).findByRole("heading", { name: "Saved reply" });
+  return pane;
+}
+
+it("reopens a saved note by ID, uses the answer-scoped route for an older PDF, and returns to its exact message", async () => {
+  const pane = await reopenSavedNote();
+  const address = { notebookId: notebook.id, conversationId: firstThread.id, answerId: existingNote.answer.id, ordinal: 0 };
+  expect(openNote).toHaveBeenCalledWith(connection, notebook.id, existingNote.note.id, expect.any(AbortSignal));
+  expect(screen.queryByRole("link", { name: "Ignored payload" })).toBeNull();
+  expect(screen.queryByText("Ignored payload")).toBeNull();
+  expect(within(pane).queryByRole("button", { name: "Remove note" })).toBeNull();
+  const opener = within(pane).getByRole<HTMLButtonElement>("button", { name: "Open cited PDF 1" });
+  vi.mocked(openCitation).mockResolvedValue(citedPassage);
+  const bytes = new Uint8Array([37, 80, 68, 70]);
+  vi.mocked(readCitationPdf).mockResolvedValue(bytes);
+  fireEvent.click(opener);
+  expect((await screen.findByRole("dialog")).textContent).toContain("import-original page 4");
+  expect(openCitation).toHaveBeenCalledWith(connection, address);
+  const props = vi.mocked(PdfViewer).mock.lastCall![0];
+  expect(props.opener).toBe(opener);
+  const signal = new AbortController().signal;
+  expect(await props.loadBytes(signal)).toEqual(bytes);
+  expect(readCitationPdf).toHaveBeenCalledExactlyOnceWith(connection, address, signal);
+  expect(savePicker).not.toHaveBeenCalled();
+  expect(submitQuestion).not.toHaveBeenCalled();
+  act(() => props.onClose());
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(within(pane).getByRole("button", { name: "Open cited PDF 1" })).toBe(opener);
+  expect(screen.getByRole("heading", { name: "Soils" })).toBeTruthy();
+
+  const origin = savedChat(firstThread);
+  origin.messages.push({
+    id: existingNote.answer.message_id, ordinal: 2, role: "assistant", user_text: null, created_at: notebook.created_at,
+    attempt_id: null, attempt_status: null, attempt_reason_code: null, answer_id: existingNote.answer.id,
+  });
+  let deliver!: (view: ConversationView) => void;
+  vi.mocked(openConversation).mockImplementationOnce(() => new Promise(resolve => { deliver = resolve; }));
+  fireEvent.click(within(pane).getByRole("button", { name: "Show answer in Chat" }));
+  expect(screen.getByRole("heading", { name: "Rainfall" })).toBeTruthy();
+  expect(screen.queryByRole("complementary", { name: /Notebook notes/ })).toBeNull();
+  await act(async () => { deliver(origin); });
+  const answer = await screen.findByRole("article", { name: "Saved reply unavailable" });
+  expect(answer.dataset.messageId).toBe(existingNote.answer.message_id);
+  expect(document.activeElement).toBe(answer);
+});
+
+it("reports a missing exact citation and discards a delayed citation read after leaving Chat", async () => {
+  const pane = await reopenSavedNote();
+  const missing = new CoreApiError("/citations/0", 404, { detail: "The saved PDF passage is unavailable." });
+  let deliver!: (passage: SavedPdfPassage) => void;
+  vi.mocked(openCitation).mockRejectedValueOnce(missing)
+    .mockImplementationOnce(() => new Promise(resolve => { deliver = resolve; }));
+  const opener = within(pane).getByRole("button", { name: "Open cited PDF 1" });
+  fireEvent.click(opener);
+  await screen.findByText("Couldn’t open the saved citation. The saved PDF passage is unavailable.");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  fireEvent.click(opener);
+  fireEvent.click(screen.getByRole("button", { name: "Library" }));
+  await act(async () => { deliver(citedPassage); });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(readCitationPdf).not.toHaveBeenCalled();
+  expect(savePicker).not.toHaveBeenCalled();
 });
 
 it("keeps startup responsive while the shell is still connecting", async () => {

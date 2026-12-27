@@ -10,7 +10,8 @@ import { IndexGroup, PdfGlyph, SourceState } from "./workspace/SourceIndex";
 import { Button, Icon } from "./workspace/ui";
 import { NotebookChat } from "./chat/NotebookChat";
 import { useNotebookChat } from "./chat/useNotebookChat";
-import type { ConversationAddress } from "./api/questions";
+import { openCitation, readCitationPdf, type CitationAddress, type ConversationAddress } from "./api/questions";
+import type { Citation } from "./workspace/Conversation";
 
 import {
   cancelPdfAcquisition,
@@ -54,6 +55,7 @@ type CoreStatus = "connecting" | "ok" | "error";
 type ImportIntent = "add" | "replace";
 type SavedFiles = { items: PdfImport[] | null; error: string | null };
 type LibrarySource = NotebookSource & { needsPageCountCheck?: boolean };
+type ViewerImport = Pick<PdfImport, "source_id" | "id" | "filename"> & { citation?: CitationAddress };
 
 const PROCESSING_REFRESH_MS = 2000;
 
@@ -86,7 +88,7 @@ export function App() {
   const [reviewBusy, setReviewBusy] = useState(false);
   const [processingBusy, setProcessingBusy] = useState(false);
   const [uploading, setUploading] = useState(false);
-  const [viewerImport, setViewerImport] = useState<Pick<PdfImport, "source_id" | "id" | "filename"> | null>(null);
+  const [viewerImport, setViewerImport] = useState<ViewerImport | null>(null);
   const [reading, setReading] = useState<Record<string, Reading[]>>({});
   const [orders, setOrders] = useState<Record<string, FileOrder>>({});
   const [viewerPage, setViewerPage] = useState(1);
@@ -126,8 +128,9 @@ export function App() {
   }, [connection]);
   const loadViewerBytes = useCallback((signal: AbortSignal) => {
     if (!viewerImport) return Promise.reject(new Error("No saved PDF is open."));
+    if (connection && viewerImport.citation) return readCitationPdf(connection, viewerImport.citation, signal);
     return loadPdf(viewerImport.source_id, viewerImport.id, signal);
-  }, [loadPdf, viewerImport]);
+  }, [connection, loadPdf, viewerImport]);
   const rememberPage = useCallback((page: number, pages: number) => {
     if (!viewerImport || currentNotebook.current.id !== selectedNotebookId) return;
     const { source_id: sourceId, id: importId, filename } = viewerImport;
@@ -149,7 +152,9 @@ export function App() {
     });
   }, [selectedNotebookId, viewerImport]);
   const readerFallback = useCallback(() =>
-    document.querySelector<HTMLElement>(".workspace-page:not([hidden]) :is(#notebook-search-query, #source-heading)")
+    document.querySelector<HTMLElement>(".notebook-chat:not([hidden]) .chat-notes__search")
+      ?? document.querySelector<HTMLElement>(".notebook-chat:not([hidden]) .chat-composer textarea")
+      ?? document.querySelector<HTMLElement>(".workspace-page:not([hidden]) :is(#notebook-search-query, #source-heading)")
       ?? document.querySelector<HTMLElement>(".workspace-page:not([hidden]) #add-pdf")
       ?? document.getElementById("notebook-select"), []);
 
@@ -191,7 +196,10 @@ export function App() {
   }
 
   function changeView(next: WorkspaceView) {
-    if (next !== view) ++searchOpenerRequest.current;
+    if (next !== view) {
+      ++searchOpenerRequest.current;
+      ++viewerRequest.current;
+    }
     if (selectedNotebookId) notebookViews.current.set(selectedNotebookId, next);
     setView(next);
   }
@@ -762,6 +770,38 @@ export function App() {
     } catch (cause) { if (isCurrent()) setError(messageFor(cause)); }
   }
 
+  async function openSavedCitation(citation: Citation, opener: HTMLButtonElement) {
+    const saved = citation.saved;
+    const visit = currentNotebook.current;
+    if (!connection || !saved || saved.address.notebookId !== visit.id || view !== "chat") return;
+    const request = ++viewerRequest.current;
+    const isCurrent = () => currentNotebook.current === visit && request === viewerRequest.current
+      && opener.isConnected && !opener.closest("[hidden]");
+    try {
+      const passage = await openCitation(connection, saved.address);
+      if (!isCurrent()) return;
+      const actual = passage.reference;
+      const expected = saved.reference;
+      if (actual.source_id !== expected.source_id || actual.source_version_id !== expected.source_version_id
+        || actual.passage_id !== expected.passage_id || actual.text_range?.[0] !== expected.text_range?.[0]
+        || actual.text_range?.[1] !== expected.text_range?.[1] || !passage.import_id
+        || !Number.isSafeInteger(passage.page_number) || passage.page_number < 1) {
+        throw new Error("Core returned a different saved PDF reference.");
+      }
+      // Passage highlighting is separate. For this handoff, start on the saved
+      // page and use the answer-scoped PDF route, even after a replacement.
+      setViewerImport({
+        source_id: actual.source_id, id: passage.import_id, citation: saved.address,
+        filename: sources.find(source => source.id === actual.source_id)?.display_name ?? "Cited PDF",
+      });
+      setViewerPage(passage.page_number);
+      setViewerOpener(opener);
+      setError(null);
+    } catch (cause) {
+      if (isCurrent()) setError(`Couldn’t open the saved citation. ${messageFor(cause)}`);
+    }
+  }
+
   function openFile(sourceId: string, importId: string, page: number, opener: HTMLElement) {
     const source = sources.find(item => item.id === sourceId);
     if (!source) return;
@@ -969,7 +1009,8 @@ export function App() {
             {library}
           </NotebookSearch> : library}
         </section>
-        {connection && selectedNotebookId ? <NotebookChat key={selectedNotebookId} chat={chat} active={view === "chat"}
+        {connection && chat.book?.opened ? <NotebookChat key={selectedNotebookId} chat={chat} connection={connection}
+          notebookId={selectedNotebookId} active={view === "chat"} onCitation={(citation, opener) => void openSavedCitation(citation, opener)}
           onSettings={() => changeView("settings")}
           onImport={uploading ? undefined : address => choosePdf("add", undefined, undefined, address)} /> : null}
         {connection ? <section className="workspace-page" hidden={view !== "settings"}>
