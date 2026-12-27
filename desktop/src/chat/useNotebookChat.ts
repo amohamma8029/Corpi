@@ -119,7 +119,7 @@ function rememberTerminal(thread: Thread, attempt: AttemptStatus) {
 
 export function useNotebookChat(
   connection: CoreConnection | null, currentNotebook: RefObject<NotebookVisit>, notebookId: string,
-  active: boolean, sources: readonly NotebookSource[], sourceRevision: number,
+  active: boolean, sources: readonly NotebookSource[], sourcesKnown: boolean, sourceRevision: number,
 ) {
   // The App owns sessions; entering Library or Settings does not dispose a thread.
   const sessions = useRef(new Map<string, ChatSession>());
@@ -290,11 +290,16 @@ export function useNotebookChat(
     }
   }
 
-  async function changeAttachment(owner: Thread, id: string, selected: boolean) {
-    if (!connection || !owner.saved) return;
+  function changeAttachment(owner: Thread, id: string, selected: boolean) {
+    if (!owner.saved) return;
     const ids = owner.pickerChoices ?? owner.saved.selected_source_ids;
     if (ids.includes(id) === selected) return;
-    owner.pickerChoices = selected ? [...ids, id] : ids.filter(item => item !== id);
+    void saveAttachments(owner, selected ? [...ids, id] : ids.filter(item => item !== id));
+  }
+
+  async function saveAttachments(owner: Thread, ids: string[]) {
+    if (!connection || !owner.saved) return;
+    owner.pickerChoices = ids;
     redraw();
     if (owner.pickerWriting) return;
     owner.pickerWriting = true;
@@ -333,7 +338,7 @@ export function useNotebookChat(
 
   function attachImported(address: ConversationAddress, id: string) {
     const owner = sessions.current.get(address.notebookId)?.threads.get(address.conversationId);
-    if (owner) void changeAttachment(owner, id, true);
+    if (owner) changeAttachment(owner, id, true);
   }
 
   function refresh() {
@@ -354,7 +359,9 @@ export function useNotebookChat(
   }));
   const optionsById = new Map(options.map(source => [source.id, source]));
   const selected = (thread?.pickerChoices ?? thread?.saved?.selected_source_ids ?? []).map(id =>
-    optionsById.get(id) ?? { id, title: "Unavailable PDF", status: "unavailable" } as const);
+    optionsById.get(id) ?? (sourcesKnown
+      ? { id, title: "Unavailable PDF", status: "unavailable" } as const
+      : { id, title: "Notebook PDF", status: "preparing" } as const));
 
   function freezeSelection(owner: Thread) {
     if (!book?.ready || !owner.saved || owner.error || owner.reading || owner.pickerWriting) return null;
@@ -482,7 +489,13 @@ export function useNotebookChat(
       redraw();
     },
     changeAttachment: (id: string, selected: boolean) => {
-      if (thread && currentNotebook.current.id === notebookId) void changeAttachment(thread, id, selected);
+      if (thread && currentNotebook.current.id === notebookId) changeAttachment(thread, id, selected);
+    },
+    removeUnavailable: () => {
+      if (!thread?.saved || currentNotebook.current.id !== notebookId) return;
+      const unavailable = new Set(selected.filter(source => source.status === "unavailable").map(source => source.id));
+      const ids = thread.pickerChoices ?? thread.saved.selected_source_ids;
+      void saveAttachments(thread, ids.filter(id => !unavailable.has(id)));
     },
     changeDraft: (value: string) => {
       if (!thread || currentNotebook.current.id !== notebookId) return;

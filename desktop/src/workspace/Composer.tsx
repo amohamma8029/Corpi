@@ -13,6 +13,7 @@ export interface AttachmentPicker {
   sources: readonly AttachmentSource[];
   selected: readonly AttachmentSource[];
   onSelectionChange: (id: string, selected: boolean) => void;
+  onRemoveUnavailable?: () => void;
   onImport?: () => void;
   importLabel?: string;
 }
@@ -38,6 +39,7 @@ export function Composer({ draft, onDraftChange, attachments, models, waiting, o
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   const unready = attachments.selected.find((source) => source.status !== "ready");
+  const hasMultipleUnavailable = attachments.selected.filter(source => source.status === "unavailable").length > 1;
   const choices = attachments.sources.filter((source) => source.status !== "unavailable");
   const hasText = Boolean(draft.trim());
   const canSend = !waiting && hasText && !unready && !sendDisabled;
@@ -111,6 +113,11 @@ export function Composer({ draft, onDraftChange, attachments, models, waiting, o
           </Button>
         </li>)}
       </ul> : null}
+      {hasMultipleUnavailable && attachments.onRemoveUnavailable ? <Button variant="quiet" size="compact"
+        className="justify-self-start" onClick={() => {
+          editor.current?.focus({ preventScroll: true });
+          attachments.onRemoveUnavailable?.();
+        }}>Remove unavailable PDFs</Button> : null}
       <div className="chat-composer__actions">
         <div ref={picker} onBlur={(event) => {
           if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setPickerOpen(false);
@@ -154,7 +161,8 @@ export function Composer({ draft, onDraftChange, attachments, models, waiting, o
     <p className={unready?.status === "unavailable" && hasText ? "chat-composer__wait" : "visually-hidden"} role="status">
       {unready ? (
         unready.status === "preparing" ? <>Preparing <bdi>{unready.title}</bdi> for search.</>
-          : <>Remove <bdi>{unready.title}</bdi> to send this message.</>
+          : hasMultipleUnavailable && attachments.onRemoveUnavailable ? "Remove the unavailable PDFs to send this message."
+            : <>Remove <bdi>{unready.title}</bdi> to send this message.</>
       ) : attachments.selected.length ? "Attached PDFs are ready." : null}
     </p>
   </>;
