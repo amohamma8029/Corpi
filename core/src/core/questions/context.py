@@ -331,7 +331,8 @@ def format_evidence_block(index: int, candidate: RetrievalCandidate) -> str:
         for mapping in candidate.mappings
     )
     return (
-        f"[Evidence {index} | source_version {candidate.source_version_id} | "
+        f"[Evidence {index} | source {candidate.source_id} | "
+        f"source_version {candidate.source_version_id} | "
         f"chunk {candidate.chunk_id} | passages {mappings}]\n{candidate.text}"
     )
 

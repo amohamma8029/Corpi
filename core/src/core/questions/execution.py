@@ -83,6 +83,7 @@ class RunningQuestion:
         history_answer_ids: Sequence[str] = (),
         history_context_id: str | None = None,
         schema: JSONSchema | None = None,
+        model: str | None = None,
         max_output_tokens: int | None = None,
     ) -> ProviderCallResult:
         """Admit the exact packed inputs and the pending receipt together before sending."""
@@ -101,9 +102,97 @@ class RunningQuestion:
             instructions=instructions,
             input_text=input_text,
             schema=schema,
+            model=model,
             max_output_tokens=max_output_tokens,
             parent_request_id=self.attempt.id,
             admit=admit,
+        )
+
+    async def repair_format_with_provider(
+        self,
+        provider: ProviderService,
+        *,
+        instructions: str,
+        input_text: str,
+        schema: JSONSchema,
+        model: str,
+        max_output_tokens: int,
+    ) -> ProviderCallResult:
+        admit = partial(
+            self._store.admit_format_repair,
+            notebook_id=self.notebook_id,
+            conversation_id=self.attempt.conversation_id,
+            attempt_id=self.attempt.id,
+            owner_instance_id=self.attempt.owner_instance_id,
+        )
+        return await provider.complete(
+            "format_repair",
+            instructions=instructions,
+            input_text=input_text,
+            schema=schema,
+            model=model,
+            max_output_tokens=max_output_tokens,
+            parent_request_id=self.attempt.id,
+            admit=admit,
+            recheck_admission=True,
+        )
+
+    async def check_support_with_provider(
+        self,
+        provider: ProviderService,
+        *,
+        instructions: str,
+        input_text: str,
+        schema: JSONSchema,
+        model: str,
+        max_output_tokens: int,
+    ) -> ProviderCallResult:
+        admit = partial(
+            self._store.admit_support_check,
+            notebook_id=self.notebook_id,
+            conversation_id=self.attempt.conversation_id,
+            attempt_id=self.attempt.id,
+            owner_instance_id=self.attempt.owner_instance_id,
+        )
+        return await provider.complete(
+            "support_check",
+            instructions=instructions,
+            input_text=input_text,
+            schema=schema,
+            model=model,
+            max_output_tokens=max_output_tokens,
+            parent_request_id=self.attempt.id,
+            admit=admit,
+            recheck_admission=True,
+        )
+
+    async def retry_citation_with_provider(
+        self,
+        provider: ProviderService,
+        *,
+        instructions: str,
+        input_text: str,
+        schema: JSONSchema,
+        model: str,
+        max_output_tokens: int,
+    ) -> ProviderCallResult:
+        admit = partial(
+            self._store.admit_citation_retry,
+            notebook_id=self.notebook_id,
+            conversation_id=self.attempt.conversation_id,
+            attempt_id=self.attempt.id,
+            owner_instance_id=self.attempt.owner_instance_id,
+        )
+        return await provider.complete(
+            "citation_retry",
+            instructions=instructions,
+            input_text=input_text,
+            schema=schema,
+            model=model,
+            max_output_tokens=max_output_tokens,
+            parent_request_id=self.attempt.id,
+            admit=admit,
+            recheck_admission=True,
         )
 
     async def load_history(self) -> QuestionHistory:
