@@ -18,24 +18,30 @@ class CitationCheckFailure:
     citations: tuple[SavedPassageRef, ...]
 
 
+def _reference_id(value: str, label: str) -> str:
+    if not isinstance(value, str) or not value or len(value) > 512 or not value.isprintable():
+        raise ValueError(f"{label} must be a bounded printable identifier")
+    return value
+
+
 def save_citation_check_failure(
     connection: sqlite3.Connection, attempt_id: str, failure: CitationCheckFailure
 ) -> None:
     """Store identity and outcome only; attempted references need not have resolved."""
     validate_id(failure.candidate_answer_id)
-    validate_id(failure.claim_id)
+    claim_id = _reference_id(failure.claim_id, "claim id")
     references_json = json.dumps(
         [
             {
-                "source_id": validate_id(citation.source_id),
-                "source_version_id": validate_id(citation.source_version_id),
-                "passage_id": validate_id(citation.passage_id),
+                "source_id": _reference_id(citation.source_id, "source id"),
+                "source_version_id": _reference_id(citation.source_version_id, "source version"),
+                "passage_id": _reference_id(citation.passage_id, "passage id"),
             }
             for citation in failure.citations
         ],
         separators=(",", ":"),
     )
-    identity = (attempt_id, failure.candidate_answer_id, failure.claim_id, failure.check_number)
+    identity = (attempt_id, failure.candidate_answer_id, claim_id, failure.check_number)
     stored = connection.execute(
         """INSERT INTO qa_citation_check_failures(
                attempt_id,candidate_answer_id,claim_id,check_number,reason_code,references_json,
