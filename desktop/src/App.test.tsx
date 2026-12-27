@@ -37,8 +37,20 @@ import {
 } from "./api/client";
 import { App } from "./App";
 import { PdfViewer } from "./components/PdfViewer";
+import {
+  createConversation, listConversations, listReadyQuestionPdfs, openConversation, savePicker,
+  type ConversationRecord, type ConversationView,
+} from "./api/questions";
+import { CoreApiError } from "./api/client";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("./api/questions", () => ({
+  createConversation: vi.fn(),
+  listConversations: vi.fn(),
+  listReadyQuestionPdfs: vi.fn(),
+  openConversation: vi.fn(),
+  savePicker: vi.fn(),
+}));
 vi.mock("./components/PdfViewer", () => ({
   PdfViewer: vi.fn(({ importId, initialPage }: { importId: string; initialPage?: number }) =>
     <div role="dialog">{importId} page {initialPage}</div>),
@@ -167,6 +179,7 @@ function chooseNotebook(title: string) {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
   Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: vi.fn() });
   vi.mocked(invoke).mockResolvedValue(connection);
   vi.mocked(coreHealthWithRetry).mockResolvedValue({ app: "corpi-core", version: "0.1.0", status: "ok" });
@@ -197,6 +210,8 @@ beforeEach(() => {
   });
   vi.mocked(getNotebookSearchState).mockImplementation(async (_connection, notebookId) => ({ notebook_id: notebookId, revision: "a".repeat(64) }));
   vi.mocked(listNotebookSources).mockResolvedValue([]);
+  vi.mocked(listConversations).mockResolvedValue([]);
+  vi.mocked(listReadyQuestionPdfs).mockResolvedValue([]);
   vi.mocked(listPdfAcquisitions).mockResolvedValue([]);
   vi.mocked(listPdfImports).mockResolvedValue([]);
   // Polling always receives an async API result, including while a test holds an upload.
@@ -210,9 +225,123 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
   Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
   vi.clearAllMocks();
   vi.useRealTimers();
+});
+
+const firstThread: ConversationRecord = {
+  id: "thread-1", notebook_id: notebook.id, title: "Rainfall", picker_revision: 0,
+  created_at: notebook.created_at, updated_at: notebook.updated_at,
+};
+const secondThread = { ...firstThread, id: "thread-2", title: "Soils" };
+const readyPdf = { source_id: source.id, source_version_id: "version-1" };
+
+function savedChat(
+  conversation: ConversationRecord = firstThread, selected_source_ids: string[] = [], text?: string,
+): ConversationView {
+  return { conversation, selected_source_ids, messages: text ? [{
+    id: `message-${conversation.id}`, ordinal: 1, role: "user", user_text: text, created_at: conversation.created_at,
+    attempt_id: null, attempt_status: null, attempt_reason_code: null, answer_id: null,
+  }] : [] };
+}
+
+async function showChat() {
+  fireEvent.click(await screen.findByRole("button", { name: "Chat" }));
+}
+
+it("starts in Library, creates a titled conversation, and reopens saved history after remount", async () => {
+  vi.mocked(createConversation).mockResolvedValue(firstThread);
+  vi.mocked(openConversation).mockResolvedValue(savedChat(firstThread, [source.id], "A saved question?"));
+  vi.mocked(listNotebookSources).mockResolvedValue([source]);
+  vi.mocked(listReadyQuestionPdfs).mockResolvedValue([readyPdf]);
+  const app = render(<App />);
+  const chatButton = await screen.findByRole("button", { name: "Chat" });
+  expect(screen.getByRole("heading", { name: "Library" })).toBeTruthy();
+  fireEvent.click(chatButton);
+  await screen.findByText("Create a conversation to ask about your notebook.");
+  fireEvent.click(screen.getByRole("button", { name: "New conversation" }));
+  fireEvent.change(screen.getByLabelText("Conversation title"), { target: { value: " Rainfall " } });
+  fireEvent.click(screen.getByRole("button", { name: "Create conversation" }));
+  expect(await screen.findByText("A saved question?")).toBeTruthy();
+  expect(createConversation).toHaveBeenCalledWith(connection, notebook.id, "Rainfall");
+  expect(within(screen.getByRole("list", { name: "Attached PDFs" })).getByText("Field report")).toBeTruthy();
+
+  app.unmount();
+  vi.mocked(listConversations).mockResolvedValue([firstThread]);
+  render(<App />);
+  await showChat();
+  expect(await screen.findByText("A saved question?")).toBeTruthy();
+  expect(within(screen.getByRole("list", { name: "Attached PDFs" })).getByText("Field report")).toBeTruthy();
+  expect(savePicker).not.toHaveBeenCalled();
+});
+
+it("keeps conversation drafts through Settings and separate notebooks despite late history", async () => {
+  const notebookB = { ...notebook, id: "book-b", title: "Another notebook" };
+  const threadB = { ...firstThread, notebook_id: notebookB.id, title: "B’s conversation" };
+  vi.mocked(listNotebooks).mockResolvedValue([notebook, notebookB]);
+  vi.mocked(listConversations).mockImplementation(async (_, id) =>
+    id === notebook.id ? [firstThread, secondThread] : [threadB]);
+  let late!: (response: ConversationView) => void;
+  vi.mocked(openConversation).mockImplementation(async (_, address) => {
+    if (address.notebookId === notebookB.id) return savedChat(threadB, [], "Notebook B only");
+    if (address.conversationId === secondThread.id) return new Promise(resolve => { late = resolve; });
+    return savedChat(firstThread, [], "Notebook A only");
+  });
+  render(<App />);
+  await showChat();
+  await screen.findByText("Notebook A only");
+  fireEvent.change(screen.getByRole("textbox", { name: "Message Corpi" }), { target: { value: "Draft A1" } });
+  fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+  await screen.findByRole("heading", { name: "Settings" });
+  await showChat();
+  expect((screen.getByRole("textbox", { name: "Message Corpi" }) as HTMLTextAreaElement).value).toBe("Draft A1");
+
+  fireEvent.change(screen.getByRole("combobox", { name: "Switch conversation" }), { target: { value: secondThread.id } });
+  fireEvent.change(screen.getByRole("textbox", { name: "Message Corpi" }), { target: { value: "Draft A2" } });
+  chooseNotebook(notebookB.title);
+  await showChat();
+  await screen.findByText("Notebook B only");
+  fireEvent.change(screen.getByRole("textbox", { name: "Message Corpi" }), { target: { value: "Draft B" } });
+  await act(async () => { late(savedChat(secondThread, [], "Late A text")); });
+  expect(screen.queryByText("Late A text")).toBeNull();
+  expect((screen.getByRole("textbox", { name: "Message Corpi" }) as HTMLTextAreaElement).value).toBe("Draft B");
+  chooseNotebook(notebook.title);
+  expect(await screen.findByRole("heading", { name: "Soils" })).toBeTruthy();
+  expect((screen.getByRole("textbox", { name: "Message Corpi" }) as HTMLTextAreaElement).value).toBe("Draft A2");
+  fireEvent.change(screen.getByRole("combobox", { name: "Switch conversation" }), { target: { value: firstThread.id } });
+  expect((screen.getByRole("textbox", { name: "Message Corpi" }) as HTMLTextAreaElement).value).toBe("Draft A1");
+});
+
+it("serializes picker writes and reloads rather than replaying a conflict", async () => {
+  const sourceC = { ...source, id: "source-3", display_name: "Third source" };
+  vi.mocked(listNotebookSources).mockResolvedValue([source, sourceB, sourceC]);
+  vi.mocked(listReadyQuestionPdfs).mockResolvedValue([readyPdf,
+    { source_id: sourceB.id, source_version_id: "version-2" }, { source_id: sourceC.id, source_version_id: "version-3" }]);
+  vi.mocked(listConversations).mockResolvedValue([firstThread]);
+  vi.mocked(openConversation).mockResolvedValue(savedChat(firstThread, [], "Earlier question"));
+  let save!: (record: ConversationRecord) => void;
+  vi.mocked(savePicker).mockImplementationOnce(() => new Promise(resolve => { save = resolve; }))
+    .mockResolvedValueOnce({ ...firstThread, picker_revision: 2 })
+    .mockRejectedValueOnce(new CoreApiError("/picker", 409, { detail: "Picker changed." }));
+  render(<App />);
+  await showChat();
+  await screen.findByText("Earlier question");
+  fireEvent.click(screen.getByRole("button", { name: "Attach PDFs" }));
+  const picker = await screen.findByRole("dialog", { name: "Notebook PDFs" });
+  fireEvent.click(await within(picker).findByRole("checkbox", { name: "Field report" }));
+  fireEvent.click(within(picker).getByRole("checkbox", { name: "Second source" }));
+  expect(savePicker).toHaveBeenCalledTimes(1);
+  expect(vi.mocked(savePicker).mock.calls[0][2]).toEqual({ expected_revision: 0, source_ids: [source.id] });
+  await act(async () => { save({ ...firstThread, picker_revision: 1 }); });
+  expect(vi.mocked(savePicker).mock.calls[1][2]).toEqual({ expected_revision: 1, source_ids: [source.id, sourceB.id] });
+
+  vi.mocked(openConversation).mockResolvedValue(savedChat({ ...firstThread, picker_revision: 3 }, ["unavailable-id"], "Earlier question"));
+  fireEvent.click(within(picker).getByRole("checkbox", { name: "Third source" }));
+  expect(await screen.findByText("PDF choices changed. Check the saved choices before trying again.")).toBeTruthy();
+  expect(within(screen.getByRole("list", { name: "Attached PDFs" })).getByText("Unavailable PDF")).toBeTruthy();
+  expect(savePicker).toHaveBeenCalledTimes(3);
 });
 
 it("keeps startup responsive while the shell is still connecting", async () => {

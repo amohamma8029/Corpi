@@ -13,6 +13,7 @@ export interface Message {
   role: "question" | "answer";
   paragraphs: readonly { text: string; lead?: string; citations?: readonly Citation[] }[];
   attachments?: readonly { id: string; title: string }[];
+  unavailable?: string;
 }
 
 export type OpenCitation = (citation: Citation, opener: HTMLButtonElement) => void;
@@ -30,6 +31,7 @@ export function MessageContent({ message, onCitation }: {
     (paragraph) => (paragraph.citations ?? []).map((citation) => [citation.id, citation] as const),
   )).values()];
   const numbers = new Map(citations.map((citation, index) => [citation.id, index + 1]));
+  if (message.unavailable) return <p className="chat-status">{message.unavailable}</p>;
   return <div className="chat-message-content">
     {message.paragraphs.map(({ lead, text, citations: refs }, index) => {
       const lastWord = refs?.length ? text.trimEnd().split(/\s+/u).at(-1) : undefined;

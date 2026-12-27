@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { MessageContent, type Message, type OpenCitation } from "./ChatEvidence";
 import { ChatBookAvatar, ChatIcon } from "./ChatIcons";
 import { CopyAnswer } from "./CopyAnswer";
@@ -12,7 +12,8 @@ export type { Citation, Message } from "./ChatEvidence";
 export type { Note } from "./ChatNotes";
 
 export function Conversation({ title, conversations, conversationId, onConversationChange, messages, draft, onDraftChange,
-  status, onSend, onStop, onCitation, notes, notesOpen, onNotesOpenChange, onNoteSavedChange, attachments, models, notice }: {
+  status, onSend, onStop, onCitation, notes, notesOpen, onNotesOpenChange, onNoteSavedChange, attachments, models, notice,
+  active = true, positions, controls, emptyMessage, sendDisabled, composerTools, notesAvailable = true }: {
   title: string;
   conversations: readonly { id: string; title: string }[];
   conversationId: string;
@@ -31,6 +32,13 @@ export function Conversation({ title, conversations, conversationId, onConversat
   attachments: AttachmentPicker;
   models?: ComposerModels;
   notice?: string;
+  active?: boolean;
+  positions?: Map<string, number>;
+  controls?: ReactNode;
+  emptyMessage?: ReactNode;
+  sendDisabled?: boolean;
+  composerTools?: ReactNode;
+  notesAvailable?: boolean;
 }) {
   const notesId = useId();
   const toggle = useRef<HTMLButtonElement>(null);
@@ -41,6 +49,7 @@ export function Conversation({ title, conversations, conversationId, onConversat
   const atEnd = useRef(false);
   const shownConversation = useRef("");
   const scrollPositions = useRef(new Map<string, number>());
+  const scrollByConversation = positions ?? scrollPositions.current;
   const answerTarget = useRef<string>(null);
   const [selectedNote, setSelectedNote] = useState<Note>();
   const savedNotes = new Map(notes.map((note) => [note.id, note]));
@@ -49,8 +58,12 @@ export function Conversation({ title, conversations, conversationId, onConversat
   useLayoutEffect(() => {
     const area = scroller.current;
     if (!area) return;
+    if (!active) {
+      shownConversation.current = "";
+      return;
+    }
     if (shownConversation.current !== conversationId) {
-      area.scrollTop = scrollPositions.current.get(conversationId) ?? 0;
+      area.scrollTop = scrollByConversation.get(conversationId) ?? 0;
       shownConversation.current = conversationId;
       atEnd.current = area.scrollHeight - area.scrollTop <= area.clientHeight + 1;
     } else if (atEnd.current && !answerTarget.current) {
@@ -65,7 +78,7 @@ export function Conversation({ title, conversations, conversationId, onConversat
         answer.focus({ preventScroll: true });
       } else toggle.current?.focus({ preventScroll: true });
     }
-  }, [conversationId, messages, status, notesOpen]);
+  }, [active, conversationId, messages, status, notesOpen, scrollByConversation]);
 
   useLayoutEffect(() => {
     if (notesOpen && focusNotesSearch.current) {
@@ -81,7 +94,7 @@ export function Conversation({ title, conversations, conversationId, onConversat
   }
 
   function switchConversation(id: string) {
-    if (scroller.current) scrollPositions.current.set(conversationId, scroller.current.scrollTop);
+    if (scroller.current && active) scrollByConversation.set(conversationId, scroller.current.scrollTop);
     setAnnouncement("");
     onConversationChange(id);
   }
@@ -94,7 +107,7 @@ export function Conversation({ title, conversations, conversationId, onConversat
     if (note.origin.id !== conversationId) switchConversation(note.origin.id);
   }
 
-  return <section className="notebook-chat" aria-label="Conversation" data-notes-open={notesOpen}>
+  return <section className="notebook-chat" aria-label="Conversation" data-notes-open={notesOpen} hidden={!active}>
     <header className="notebook-chat__header">
       <h1 className="notebook-chat__subject" title={title} aria-label={title}>
         <span dir="auto">{title}</span>
@@ -106,7 +119,8 @@ export function Conversation({ title, conversations, conversationId, onConversat
           </select>
         </> : null}
       </h1>
-      <Button ref={toggle} className="notebook-chat__notes-toggle" variant="quiet" size="icon" title="Notes"
+      {controls || notesAvailable ? <div className="workspace-actions">{controls}
+      {notesAvailable ? <Button ref={toggle} className="notebook-chat__notes-toggle" variant="quiet" size="icon" title="Notes"
         aria-label="Notes" aria-expanded={notesOpen} aria-controls={notesOpen ? notesId : undefined}
         onClick={() => {
           if (notesOpen) closeNotes();
@@ -116,25 +130,27 @@ export function Conversation({ title, conversations, conversationId, onConversat
           }
         }}>
         <ChatIcon name="pane" />
-      </Button>
+      </Button> : null}
+      </div> : null}
     </header>
     <div className="notebook-chat__scroll" ref={scroller} role="region" aria-label="Messages" tabIndex={0} onScroll={(event) => {
       const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
+      if (!active) return;
       atEnd.current = scrollHeight - scrollTop - clientHeight < 32;
-      scrollPositions.current.set(conversationId, scrollTop);
+      scrollByConversation.set(conversationId, scrollTop);
     }}>
       <div className="notebook-chat__messages">
         {messages.map((message) => {
           const saved = savedNotes.get(message.id);
           return <article key={message.id} className={`chat-message chat-message--${message.role}`}
-            aria-label={message.role === "question" ? "Your message" : "Corpi reply"}
+            aria-label={message.role === "question" ? "Your message" : message.unavailable ? "Saved reply unavailable" : "Corpi reply"}
             data-message-id={message.id} tabIndex={message.role === "answer" ? -1 : undefined}>
-            {message.role === "answer" ? <div className="chat-message__author"><ChatBookAvatar /> Corpi</div> : null}
+            {message.role === "answer" && !message.unavailable ? <div className="chat-message__author"><ChatBookAvatar /> Corpi</div> : null}
             <MessageContent message={message} onCitation={onCitation} />
             {message.attachments?.length ? <ul className="chat-files" aria-label="Attached PDFs">
               {message.attachments.map((source) => <li key={source.id}><Icon name="note" /> <bdi>{source.title}</bdi></li>)}
             </ul> : null}
-            {message.role === "answer" ? <div className="chat-message__actions">
+            {message.role === "answer" && !message.unavailable ? <div className="chat-message__actions">
               <Button className="chat-bookmark" variant="quiet" size="icon" data-saved={Boolean(saved)}
                 aria-label={saved ? "View saved note" : "Save to Notes"} title={saved ? "View saved note" : "Save to Notes"}
                 onClick={() => {
@@ -152,7 +168,7 @@ export function Conversation({ title, conversations, conversationId, onConversat
             </div> : null}
           </article>;
         })}
-        {!messages.length ? <p className="chat-status">Start a conversation with your notebook.</p> : null}
+        {!messages.length ? <p className="chat-status">{emptyMessage ?? "Start a conversation with your notebook."}</p> : null}
         {status === "waiting" ? <p className="chat-status" role="status">Waiting for a reply…</p> : null}
         {status === "stopped" ? <p className="chat-status" role="status">Reply stopped.</p> : null}
       </div>
@@ -160,8 +176,9 @@ export function Conversation({ title, conversations, conversationId, onConversat
     <div className="notebook-chat__bottom">
       {notice ? <p className="chat-status chat-status--notice" role="status">{notice}</p> : null}
       <p className="visually-hidden" role="status">{announcement}</p>
-      <Composer key={conversationId} editor={editor} draft={draft} onDraftChange={onDraftChange} attachments={attachments} models={models}
-        waiting={status === "waiting"} onSend={() => { atEnd.current = true; onSend(); }} onStop={onStop} />
+      {conversationId ? <Composer key={conversationId} editor={editor} draft={draft} onDraftChange={onDraftChange} attachments={attachments} models={models}
+        waiting={status === "waiting"} sendDisabled={sendDisabled} onSend={() => { atEnd.current = true; onSend(); }} onStop={onStop} /> : null}
+      {composerTools}
     </div>
     {notesOpen ? <ChatNotes id={notesId} notes={notes} selected={selectedNote} onSelect={setSelectedNote} onCitation={onCitation}
       search={search}
