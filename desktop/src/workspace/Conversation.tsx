@@ -13,7 +13,8 @@ export type { Note } from "./ChatNotes";
 
 export function Conversation({ title, conversations, conversationId, onConversationChange, messages, draft, onDraftChange,
   status, onSend, onStop, onCitation, notes, notesOpen, onNotesOpenChange, onNoteSavedChange, attachments, models, notice,
-  active = true, positions, controls, emptyMessage, sendDisabled, composerTools, notesAvailable = true }: {
+  active = true, positions, controls, emptyMessage, sendDisabled, composerTools, notesAvailable = true,
+  stopDisabled, messageActions, waitingText = "Waiting for a reply…", providerSettings, maxDraftLength }: {
   title: string;
   conversations: readonly { id: string; title: string }[];
   conversationId: string;
@@ -39,6 +40,11 @@ export function Conversation({ title, conversations, conversationId, onConversat
   sendDisabled?: boolean;
   composerTools?: ReactNode;
   notesAvailable?: boolean;
+  stopDisabled?: boolean;
+  messageActions?: (message: Message) => ReactNode;
+  waitingText?: string;
+  providerSettings?: ReactNode;
+  maxDraftLength?: number;
 }) {
   const notesId = useId();
   const toggle = useRef<HTMLButtonElement>(null);
@@ -150,6 +156,7 @@ export function Conversation({ title, conversations, conversationId, onConversat
             {message.attachments?.length ? <ul className="chat-files" aria-label="Attached PDFs">
               {message.attachments.map((source) => <li key={source.id}><Icon name="note" /> <bdi>{source.title}</bdi></li>)}
             </ul> : null}
+            {messageActions?.(message)}
             {message.role === "answer" && !message.unavailable ? <div className="chat-message__actions">
               <Button className="chat-bookmark" variant="quiet" size="icon" data-saved={Boolean(saved)}
                 aria-label={saved ? "View saved note" : "Save to Notes"} title={saved ? "View saved note" : "Save to Notes"}
@@ -169,7 +176,7 @@ export function Conversation({ title, conversations, conversationId, onConversat
           </article>;
         })}
         {!messages.length ? <p className="chat-status">{emptyMessage ?? "Start a conversation with your notebook."}</p> : null}
-        {status === "waiting" ? <p className="chat-status" role="status">Waiting for a reply…</p> : null}
+        {status === "waiting" ? <p className="chat-status" role="status">{waitingText}</p> : null}
         {status === "stopped" ? <p className="chat-status" role="status">Reply stopped.</p> : null}
       </div>
     </div>
@@ -177,7 +184,9 @@ export function Conversation({ title, conversations, conversationId, onConversat
       {notice ? <p className="chat-status chat-status--notice" role="status">{notice}</p> : null}
       <p className="visually-hidden" role="status">{announcement}</p>
       {conversationId ? <Composer key={conversationId} editor={editor} draft={draft} onDraftChange={onDraftChange} attachments={attachments} models={models}
-        waiting={status === "waiting"} sendDisabled={sendDisabled} onSend={() => { atEnd.current = true; onSend(); }} onStop={onStop} /> : null}
+        waiting={status === "waiting"} sendDisabled={sendDisabled} stopDisabled={stopDisabled}
+        providerSettings={providerSettings} maxLength={maxDraftLength}
+        onSend={() => { atEnd.current = true; onSend(); }} onStop={onStop} /> : null}
       {composerTools}
     </div>
     {notesOpen ? <ChatNotes id={notesId} notes={notes} selected={selectedNote} onSelect={setSelectedNote} onCitation={onCitation}
