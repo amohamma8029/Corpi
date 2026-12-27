@@ -817,6 +817,80 @@ async def test_assemble_handoff_preserves_covered_slice_mappings(store, original
 
 
 @async_test
+async def test_assemble_revalidates_merged_mappings_after_preflight_trim(store, original):
+    questions, notebook, conversation, attempt, _ = accept_for_checking(store, original)
+    assert questions.begin_attempt(
+        notebook,
+        conversation.id,
+        attempt.id,
+        owner_instance_id=attempt.owner_instance_id,
+    )
+    first = candidate(
+        "alpha beta",
+        chunk_id="c1",
+        passage_id="p1",
+        start_offset=0,
+        end_offset=96,
+    )
+    covering = candidate(
+        "gamma delta",
+        chunk_id="c3",
+        passage_id="p1",
+        start_offset=64,
+        end_offset=160,
+    )
+    covered = candidate(
+        "beta gamma",
+        chunk_id="c2",
+        passage_id="p1",
+        start_offset=32,
+        end_offset=128,
+    )
+    merged_first = replace(first, mappings=(*first.mappings, *covered.mappings))
+    instructions = "Answer using evidence."
+    initial_input = format_request_input("What was recorded?", (merged_first, covering), (), None)
+    final_input = format_request_input("What was recorded?", (first,), (), None)
+
+    def request_tokens(input_text: str) -> int:
+        return len(f"{instructions}\n\n{input_text}".split())
+
+    assert request_tokens(initial_input) > request_tokens(final_input)
+    provider = configured_provider(
+        store,
+        context_limit=request_tokens(final_input) + 1536,
+        token_counter=lambda text: len(text.split()),
+    )
+    service = QuestionContextService(questions, provider)
+
+    packed = await service.assemble(
+        notebook,
+        conversation.id,
+        attempt.id,
+        owner_instance_id=attempt.owner_instance_id,
+        question_text="What was recorded?",
+        retrieval=retrieval_result((first, covering, covered)),
+        instructions=instructions,
+    )
+
+    assert packed.budget.fits is True
+    assert packed.evidence == (first,)
+    assert packed.omitted_candidate_ids == ("c2", "c3")
+    assert packed.input_text == final_input
+    assert "p1@0:96" in packed.input_text
+    assert "p1@32:128" not in packed.input_text
+    assert "p1@64:160" not in packed.input_text
+    assert packed.payload()["evidence"][0]["mappings"] == [
+        {
+            "chunk_id": "c1",
+            "passage_id": "p1",
+            "ordinal": 0,
+            "start_offset": 0,
+            "end_offset": 96,
+        }
+    ]
+
+
+@async_test
 async def test_assemble_enforces_source_cap_after_mapping_merge_with_generous_model(
     store, original
 ):

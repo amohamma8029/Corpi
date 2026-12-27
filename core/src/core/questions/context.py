@@ -11,6 +11,7 @@ from functools import partial
 from typing import Any
 
 from core.persistence.errors import ConflictingWriteError
+from core.persistence.models import ChunkPassage
 from core.providers.errors import ProviderFailure
 from core.providers.protocol import JSONSchema
 from core.providers.service import ProviderService
@@ -415,12 +416,64 @@ def _merge_candidate_mappings(
     return replace(existing, mappings=tuple(merged)) if changed else existing
 
 
-def pack_evidence(
+def _mapping_is_covered(
+    mapping: ChunkPassage,
+    retained_ranges: dict[tuple[str, str], list[tuple[int, int]]],
+    retained_whole: set[tuple[str, str]],
+) -> bool:
+    key = (mapping.source_version_id, mapping.passage_id)
+    if key in retained_whole:
+        return True
+    if mapping.start_offset is None or mapping.end_offset is None:
+        return False
+    return _range_is_covered(retained_ranges.get(key, ()), mapping.start_offset, mapping.end_offset)
+
+
+def _revalidate_evidence_mappings(
+    candidates: Sequence[RetrievalCandidate],
+    text_backed: dict[tuple[str, str], set[ChunkPassage]],
+) -> tuple[RetrievalCandidate, ...]:
+    retained_ranges: dict[tuple[str, str], list[tuple[int, int]]] = {}
+    retained_whole: set[tuple[str, str]] = set()
+    for candidate in candidates:
+        for mapping in candidate.mappings:
+            if mapping.retrieval_chunk_id != candidate.chunk_id:
+                continue
+            key = (mapping.source_version_id, mapping.passage_id)
+            if mapping.start_offset is None or mapping.end_offset is None:
+                retained_whole.add(key)
+            else:
+                retained_ranges.setdefault(key, []).append(
+                    (mapping.start_offset, mapping.end_offset)
+                )
+    revalidated: list[RetrievalCandidate] = []
+    for candidate in candidates:
+        container_key = (candidate.source_version_id, candidate.chunk_id)
+        backed = text_backed.get(container_key, ())
+        mappings = tuple(
+            mapping
+            for mapping in candidate.mappings
+            if mapping.retrieval_chunk_id == candidate.chunk_id
+            or mapping in backed
+            or _mapping_is_covered(mapping, retained_ranges, retained_whole)
+        )
+        revalidated.append(
+            candidate if mappings == candidate.mappings else replace(candidate, mappings=mappings)
+        )
+    return tuple(revalidated)
+
+
+def _pack_evidence_with_provenance(
     candidates: Sequence[RetrievalCandidate],
     *,
-    token_limit: int = SOURCE_CONTEXT_TOKEN_LIMIT,
-    token_estimator: Callable[[str], int] = estimate_text_tokens,
-) -> tuple[tuple[RetrievalCandidate, ...], tuple[str, ...], str | None]:
+    token_limit: int,
+    token_estimator: Callable[[str], int],
+) -> tuple[
+    tuple[RetrievalCandidate, ...],
+    tuple[str, ...],
+    str | None,
+    dict[tuple[str, str], set[ChunkPassage]],
+]:
     if token_limit < 0:
         raise ValueError("Source token limit must not be negative.")
     selected: list[RetrievalCandidate] = []
@@ -428,6 +481,7 @@ def pack_evidence(
     covered_ranges: dict[tuple[str, str], list[tuple[int, int]]] = {}
     covered_whole: set[tuple[str, str]] = set()
     seen_text: dict[str, list[tuple[str, int]]] = {}
+    text_backed: dict[tuple[str, str], set[ChunkPassage]] = {}
     used = 0
     for candidate in candidates:
         source_key = candidate.source_version_id
@@ -460,6 +514,12 @@ def pack_evidence(
                         selected[target_index] = merged_candidate
                         used += delta
                         _record_mapping_coverage(candidate, covered_ranges, covered_whole)
+                        if overlap_index is not None:
+                            container_key = (
+                                existing_candidate.source_version_id,
+                                existing_candidate.chunk_id,
+                            )
+                            text_backed.setdefault(container_key, set()).update(candidate.mappings)
             omitted.append(candidate.chunk_id)
             continue
         block = format_evidence_block(len(selected) + 1, candidate)
@@ -478,7 +538,21 @@ def pack_evidence(
         reason = "no_evidence_fit_budget"
     else:
         reason = None
-    return tuple(selected), tuple(omitted), reason
+    return tuple(selected), tuple(omitted), reason, text_backed
+
+
+def pack_evidence(
+    candidates: Sequence[RetrievalCandidate],
+    *,
+    token_limit: int = SOURCE_CONTEXT_TOKEN_LIMIT,
+    token_estimator: Callable[[str], int] = estimate_text_tokens,
+) -> tuple[tuple[RetrievalCandidate, ...], tuple[str, ...], str | None]:
+    selected, omitted, reason, _ = _pack_evidence_with_provenance(
+        candidates,
+        token_limit=token_limit,
+        token_estimator=token_estimator,
+    )
+    return selected, omitted, reason
 
 
 def _history_line(message: ContextHistoryMessage) -> str:
@@ -775,7 +849,7 @@ class QuestionContextService:
             state_changed = True
 
         await ensure_summarized(target_through)
-        evidence, omitted, initial_reason = pack_evidence(
+        evidence, omitted, initial_reason, text_backed_mappings = _pack_evidence_with_provenance(
             retrieval.candidates,
             token_limit=self.source_token_limit,
             token_estimator=self.token_estimator,
@@ -785,6 +859,7 @@ class QuestionContextService:
         evidence_reason = initial_reason
         while True:
             self._check_stop(should_stop)
+            evidence_list = list(_revalidate_evidence_mappings(evidence_list, text_backed_mappings))
             input_text = format_request_input(question_text, evidence_list, recent, state)
             report = await self.budget.check(
                 call_type,
