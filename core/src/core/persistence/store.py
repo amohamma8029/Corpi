@@ -3464,6 +3464,11 @@ class PersistenceStore:
         self, usage: ModelCallUsage, *, admit: Callable[[sqlite3.Connection], bool]
     ) -> ModelCallUsage | None: ...
 
+    def check_admission(self, admit: Callable[[sqlite3.Connection], bool]) -> bool:
+        """Run an admission guard without creating another usage receipt."""
+        with self._transaction() as connection:
+            return admit(connection)
+
     def record_model_call_usage(
         self,
         usage: ModelCallUsage,
