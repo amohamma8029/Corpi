@@ -406,7 +406,7 @@ class ConversationStore:
             row = _require_attempt(connection, notebook_id, conversation_id, attempt_id)
             if row["status"] != "running" or row["owner_instance_id"] != owner_instance_id:
                 return None
-            return save_follow_up_context(
+            saved = save_follow_up_context(
                 connection,
                 row,
                 through_ordinal=through_ordinal,
@@ -415,6 +415,11 @@ class ConversationStore:
                 history_answer_ids=history_answer_ids,
                 reused_context_id=reused_context_id,
             )
+            connection.execute(
+                "UPDATE qa_attempts SET history_context_id=? WHERE id=?",
+                (saved.id, attempt_id),
+            )
+            return saved
 
     def begin_attempt(
         self,

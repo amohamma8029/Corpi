@@ -9,6 +9,13 @@ type JSONSchema = dict[str, Any]
 
 
 @dataclass(frozen=True, slots=True)
+class ProviderModelInfo:
+    model_id: str
+    input_token_limit: int | None = None
+    output_token_limit: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ProviderCallResult:
     output_text: str
     local_request_id: str

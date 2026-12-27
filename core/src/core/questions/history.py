@@ -24,6 +24,7 @@ class HistoryMessage:
     user_text: str | None
     created_at: str
     answer_id: str | None
+    answer_payload_json: str | None = None
 
 
 def pin_history_answers(connection: sqlite3.Connection, attempt: sqlite3.Row) -> None:
@@ -56,11 +57,13 @@ def history_messages(
     return tuple(
         HistoryMessage(*row)
         for row in connection.execute(
-            """SELECT id,ordinal,role,user_text,created_at,answer_id FROM qa_visible_messages
-               WHERE conversation_id=? AND ordinal<=? AND (role='user' OR answer_id IN (
+            """SELECT m.id,m.ordinal,m.role,m.user_text,m.created_at,m.answer_id,a.payload_json
+               FROM qa_visible_messages m
+               LEFT JOIN qa_answers a ON a.id=m.answer_id
+               WHERE m.conversation_id=? AND m.ordinal<=? AND (m.role='user' OR m.answer_id IN (
                    SELECT answer_id FROM qa_attempt_history_answers WHERE attempt_id=?
                ))
-               ORDER BY ordinal""",
+               ORDER BY m.ordinal""",
             (attempt["conversation_id"], attempt["history_through_ordinal"], attempt["id"]),
         )
     )

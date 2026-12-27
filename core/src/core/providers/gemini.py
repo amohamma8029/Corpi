@@ -17,7 +17,7 @@ from core.providers.errors import (
     ProviderCleanupCancelled,
     ProviderFailure,
 )
-from core.providers.protocol import JSONSchema, ProviderCallResult
+from core.providers.protocol import JSONSchema, ProviderCallResult, ProviderModelInfo
 
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 GEMINI_API_REVISION = "2026-05-20"
@@ -264,11 +264,15 @@ class GeminiClient:
         model: str,
         instructions: str,
         input_text: str,
+        schema: JSONSchema | None = None,
         timeout_seconds: float,
         attempts: int = 1,
         deadline_seconds: float | None = None,
     ) -> int:
-        text = input_text if not instructions else f"{instructions}\n\n{input_text}"
+        sections = [input_text if not instructions else f"{instructions}\n\n{input_text}"]
+        if schema is not None:
+            sections.append(json.dumps(schema, sort_keys=True, separators=(",", ":")))
+        text = "\n\n".join(sections)
         try:
             data = await self._post_with_retries(
                 f"/models/{model}:countTokens",
@@ -284,14 +288,14 @@ class GeminiClient:
             raise _failure("invalid_response", status=502)
         return value
 
-    async def list_models(
+    async def list_model_metadata(
         self,
         *,
         timeout_seconds: float = 30,
         attempts: int = 1,
         deadline_seconds: float | None = None,
-    ) -> list[str]:
-        models: set[str] = set()
+    ) -> tuple[ProviderModelInfo, ...]:
+        models: dict[str, ProviderModelInfo] = {}
         page_token: str | None = None
         pages = 0
         total_seconds = deadline_seconds if deadline_seconds is not None else timeout_seconds
@@ -319,13 +323,28 @@ class GeminiClient:
             items = data.get("models")
             if not isinstance(items, list):
                 raise _failure("invalid_response", status=502)
-            models.update(_text_model_ids(items))
+            for info in _text_model_info(items):
+                models[info.model_id] = info
             token = data.get("nextPageToken")
             page_token = token if isinstance(token, str) and token else None
             pages += 1
             if page_token is None:
                 break
-        return sorted(models)
+        return tuple(models[model_id] for model_id in sorted(models))
+
+    async def list_models(
+        self,
+        *,
+        timeout_seconds: float = 30,
+        attempts: int = 1,
+        deadline_seconds: float | None = None,
+    ) -> list[str]:
+        models = await self.list_model_metadata(
+            timeout_seconds=timeout_seconds,
+            attempts=attempts,
+            deadline_seconds=deadline_seconds,
+        )
+        return [model.model_id for model in models]
 
     async def _post_with_retries(
         self,
@@ -558,7 +577,7 @@ async def _close_client(client: httpx.AsyncClient, deadline: float) -> bool:
     return False
 
 
-def _text_model_ids(items: list[object]) -> set[str]:
+def _text_model_info(items: list[object]) -> tuple[ProviderModelInfo, ...]:
     excluded = (
         "embedding",
         "imagen",
@@ -572,7 +591,7 @@ def _text_model_ids(items: list[object]) -> set[str]:
         "antigravity",
         "lyria",
     )
-    result: set[str] = set()
+    result: dict[str, ProviderModelInfo] = {}
     for item in items:
         if not isinstance(item, dict):
             continue
@@ -587,8 +606,14 @@ def _text_model_ids(items: list[object]) -> set[str]:
         if any(marker in lowered for marker in excluded):
             continue
         if model_id.startswith(("gemini-", "gemma-")) and _SAFE_MODEL_ID.fullmatch(model_id):
-            result.add(model_id)
-    return result
+            input_limit = _optional_int(item.get("inputTokenLimit"))
+            output_limit = _optional_int(item.get("outputTokenLimit"))
+            result[model_id] = ProviderModelInfo(
+                model_id,
+                input_limit if input_limit and input_limit > 0 else None,
+                output_limit if output_limit and output_limit > 0 else None,
+            )
+    return tuple(result[model_id] for model_id in sorted(result))
 
 
 def _error_from_payload(payload: object) -> object:

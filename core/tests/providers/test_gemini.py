@@ -14,6 +14,7 @@ from core.providers.errors import (
     ProviderFailure,
 )
 from core.providers.gemini import GeminiClient, _retry_delay
+from core.providers.protocol import ProviderModelInfo
 
 
 def call(client: GeminiClient, **overrides):
@@ -798,6 +799,41 @@ def test_list_models_filters_text_models_and_follows_pages() -> None:
     assert pages == [None, "next-page"]
 
 
+def test_list_model_metadata_keeps_discovered_token_limits() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "models": [
+                    {
+                        "name": "models/gemini-3.8-flash",
+                        "supportedGenerationMethods": ["generateContent"],
+                        "inputTokenLimit": 1000000,
+                        "outputTokenLimit": 65536,
+                    },
+                    {
+                        "name": "models/gemini-3.5-flash-lite",
+                        "supportedGenerationMethods": ["generateContent"],
+                    },
+                    {
+                        "name": "models/gemini-embedding-001",
+                        "supportedGenerationMethods": ["embedContent"],
+                        "inputTokenLimit": 2048,
+                    },
+                ]
+            },
+        )
+
+    models = asyncio.run(
+        GeminiClient("secret-key", transport=httpx.MockTransport(handler)).list_model_metadata()
+    )
+
+    assert models == (
+        ProviderModelInfo("gemini-3.5-flash-lite", None, None),
+        ProviderModelInfo("gemini-3.8-flash", 1000000, 65536),
+    )
+
+
 def test_total_deadline_cancels_a_slow_response() -> None:
     class SlowTransport(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -1051,6 +1087,30 @@ def test_count_tokens_uses_the_same_instructions_and_content() -> None:
     assert seen["path"] == "/v1beta/models/gemini-3.8-flash:countTokens"
     assert "Use only evidence." in seen["body"]["contents"][0]["parts"][0]["text"]
     assert "Question" in seen["body"]["contents"][0]["parts"][0]["text"]
+
+
+def test_count_tokens_includes_the_response_schema() -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"totalTokens": 17})
+
+    count = asyncio.run(
+        GeminiClient("secret-key", transport=httpx.MockTransport(handler)).count_tokens(
+            model="gemini-3.8-flash",
+            instructions="Use only evidence.",
+            input_text="Question",
+            schema={"type": "object", "required": ["answer"]},
+            timeout_seconds=5,
+        )
+    )
+
+    assert count == 17
+    text = seen["body"]["contents"][0]["parts"][0]["text"]
+    assert "Use only evidence." in text
+    assert "Question" in text
+    assert '{"required":["answer"],"type":"object"}' in text
 
 
 def test_empty_model_output_is_invalid() -> None:
