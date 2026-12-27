@@ -1,11 +1,14 @@
 import { useState } from "react";
-import { PageTab } from "./ui";
+import type { CitationAddress } from "../api/questions";
+import type { components } from "../api/generated/schema";
+import { Button, PageTab } from "./ui";
 
 export interface Citation {
   id: string;
   title: string;
   page?: number;
   excerpt?: string;
+  saved?: { address: CitationAddress; reference: components["schemas"]["SavedPassageRef"] };
 }
 
 export interface Message {
@@ -14,6 +17,7 @@ export interface Message {
   paragraphs: readonly { text: string; lead?: string; citations?: readonly Citation[] }[];
   attachments?: readonly { id: string; title: string }[];
   unavailable?: string;
+  savedReferences?: readonly Citation[];
 }
 
 export type OpenCitation = (citation: Citation, opener: HTMLButtonElement) => void;
@@ -27,11 +31,21 @@ export function MessageContent({ message, onCitation }: {
   message: Message;
   onCitation: OpenCitation;
 }) {
+  if (message.unavailable) return <>
+    <p className="chat-status">{message.unavailable}</p>
+    {message.savedReferences?.length ? <ul className="chat-files" aria-label="Saved PDF references">
+      {message.savedReferences.map(citation => <li key={citation.id}>
+        <Button variant="quiet" size="compact" onClick={event => onCitation(citation, event.currentTarget)}>
+          {citation.title}
+        </Button>
+      </li>)}
+    </ul> : null}
+  </>;
+
   const citations = [...new Map(message.paragraphs.flatMap(
     (paragraph) => (paragraph.citations ?? []).map((citation) => [citation.id, citation] as const),
   )).values()];
   const numbers = new Map(citations.map((citation, index) => [citation.id, index + 1]));
-  if (message.unavailable) return <p className="chat-status">{message.unavailable}</p>;
   return <div className="chat-message-content">
     {message.paragraphs.map(({ lead, text, citations: refs }, index) => {
       const lastWord = refs?.length ? text.trimEnd().split(/\s+/u).at(-1) : undefined;

@@ -30,6 +30,7 @@ interface Thread {
 }
 
 interface ChatSession {
+  opened: boolean;
   conversations: ConversationRecord[] | null;
   conversationId: string;
   threads: Map<string, Thread>;
@@ -41,6 +42,8 @@ interface ChatSession {
   error: string | null;
   readyError: string | null;
 }
+
+const PICKER_CHANGED = "PDF choices changed. Check the saved choices before trying again.";
 
 function threadFor(session: ChatSession, address: ConversationAddress): Thread {
   let thread = session.threads.get(address.conversationId);
@@ -62,27 +65,32 @@ function sameIds(a: string[], b: string[]) {
   return a.length === b.length && a.every((id, index) => id === b[index]);
 }
 
-export function displayedMessages(thread: Thread | undefined): Message[] {
-  const attempt = thread?.run?.attempt ?? thread?.terminal;
-  const messages = (thread?.saved?.messages ?? []).flatMap((message): Message[] => {
+export function unavailableReply(id: string): Message {
+  return {
+    id, role: "answer", paragraphs: [],
+    unavailable: "This saved reply uses a format this version of Corpi can’t display.",
+  };
+}
+
+export function displayedMessages(
+  saved: ConversationView["messages"] | undefined, attempt: AttemptStatus | undefined, submitted: Thread["submitted"],
+): Message[] {
+  const messages = (saved ?? []).flatMap((message): Message[] => {
     if (message.role === "user" && message.user_text !== null) {
       return [{
         id: message.id, role: "question", paragraphs: [{ text: message.user_text }],
-        attachments: message.id === attempt?.question_message_id ? thread?.submitted?.attachments : undefined,
+        attachments: message.id === attempt?.question_message_id ? submitted?.attachments : undefined,
       }];
     }
     if (message.role === "assistant" && message.answer_id) {
-      return [{
-        id: message.id, role: "answer", paragraphs: [],
-        unavailable: "This saved reply uses a format this version of Corpi can’t display.",
-      }];
+      return [unavailableReply(message.id)];
     }
     return [];
   });
-  if (attempt && thread?.submitted && !messages.some(message => message.id === attempt.question_message_id)) {
+  if (attempt && submitted && !messages.some(message => message.id === attempt.question_message_id)) {
     messages.push({
-      id: attempt.question_message_id, role: "question", paragraphs: [{ text: thread.submitted.text }],
-      attachments: thread.submitted.attachments,
+      id: attempt.question_message_id, role: "question", paragraphs: [{ text: submitted.text }],
+      attachments: submitted.attachments,
     });
   }
   return messages;
@@ -119,12 +127,13 @@ export function useNotebookChat(
   let session = sessions.current.get(notebookId);
   if (notebookId && !session) {
     session = {
-      conversations: null, conversationId: "", threads: new Map(), scrollPositions: new Map(),
+      opened: false, conversations: null, conversationId: "", threads: new Map(), scrollPositions: new Map(),
       ready: null, readyRead: 0, listRead: 0, creating: false, error: null, readyError: null,
     };
     sessions.current.set(notebookId, session);
   }
   const book = session;
+  if (active && book) book.opened = true;
   const conversationId = book?.conversationId ?? "";
   const thread = book?.threads.get(conversationId);
   const sourceKey = sources.map(source =>
@@ -140,10 +149,18 @@ export function useNotebookChat(
     };
   }, []);
 
+  function readVisit(id: string, signal?: AbortSignal) {
+    const visit = currentNotebook.current;
+    // Effect reads belong to a single visit. Write reconciliation can update
+    // its own numbered session while the user is looking at another notebook.
+    return () => !signal || (!signal.aborted && visit.id === id && currentNotebook.current === visit);
+  }
+
   async function refreshConversations(owner: ChatSession, id: string, signal?: AbortSignal) {
     if (!connection) return;
     const request = ++owner.listRead;
-    const current = () => !signal?.aborted && request === owner.listRead;
+    const ownsVisit = readVisit(id, signal);
+    const current = () => ownsVisit() && request === owner.listRead;
     try {
       const records = await listConversations(connection, id, signal);
       if (!current()) return;
@@ -160,14 +177,15 @@ export function useNotebookChat(
   }
 
   async function refreshThread(owner: Thread, signal?: AbortSignal) {
-    if (!connection) return false;
+    if (!connection) return;
     const request = ++owner.read;
-    const current = () => !signal?.aborted && request === owner.read;
+    const ownsVisit = readVisit(owner.address.notebookId, signal);
+    const current = () => ownsVisit() && request === owner.read;
     owner.reading = true;
     redraw();
     try {
       const saved = await openConversation(connection, owner.address, signal);
-      if (!current()) return false;
+      if (!current()) return;
       if (saved.conversation.id !== owner.address.conversationId || saved.conversation.notebook_id !== owner.address.notebookId) {
         throw new Error("Core returned a different conversation.");
       }
@@ -176,15 +194,14 @@ export function useNotebookChat(
         owner.saved = { ...owner.saved, messages: saved.messages };
       } else owner.saved = saved;
       if (owner.terminal) rememberTerminal(owner, owner.terminal);
+      if (owner.uncertain === "unchecked") owner.uncertain = "reviewed";
       owner.error = null;
-      return true;
     } catch (cause) {
       if (current()) owner.error = `Couldn’t open this conversation. ${errorMessage(cause)}`;
-      return false;
     } finally {
       if (request === owner.read) {
         owner.reading = false;
-        if (!signal?.aborted) redraw();
+        if (ownsVisit()) redraw();
       }
     }
   }
@@ -192,7 +209,8 @@ export function useNotebookChat(
   async function refreshReady(owner: ChatSession, id: string, signal?: AbortSignal) {
     if (!connection) return;
     const request = ++owner.readyRead;
-    const current = () => !signal?.aborted && request === owner.readyRead;
+    const ownsVisit = readVisit(id, signal);
+    const current = () => ownsVisit() && request === owner.readyRead;
     try {
       const items = await listReadyQuestionPdfs(connection, id, signal);
       if (!current()) return;
@@ -226,6 +244,8 @@ export function useNotebookChat(
     const controller = new AbortController();
     let timer: number | undefined;
     const processing = sources.some(source => source.current_import_processing || source.pending_import_id);
+    book.ready = null;
+    redraw();
     async function check() {
       await refreshReady(book!, notebookId, controller.signal);
       if (processing && !controller.signal.aborted) timer = window.setTimeout(check, 2000);
@@ -290,15 +310,19 @@ export function useNotebookChat(
         if (conversation.id !== owner.address.conversationId || conversation.notebook_id !== owner.address.notebookId) {
           throw new Error("Core returned a picker from another conversation.");
         }
-        if (conversation.picker_revision >= owner.saved.conversation.picker_revision) {
-          owner.saved = { ...owner.saved, conversation, selected_source_ids: sourceIds };
+        if (conversation.picker_revision < owner.saved.conversation.picker_revision) {
+          // A refresh already saw a newer external write. Do not rebase our
+          // queued checkbox changes over a selection the user hasn't seen.
+          owner.error = PICKER_CHANGED;
+          return;
         }
+        owner.saved = { ...owner.saved, conversation, selected_source_ids: sourceIds };
       }
     } catch (cause) {
       owner.pickerChoices = null;
       await refreshThread(owner);
       owner.error = cause instanceof CoreApiError && cause.status === 409
-        ? "PDF choices changed. Check the saved choices before trying again."
+        ? PICKER_CHANGED
         : `Couldn’t save PDF choices. ${errorMessage(cause)}`;
     } finally {
       owner.pickerWriting = false;
@@ -317,12 +341,7 @@ export function useNotebookChat(
     void refreshConversations(book, notebookId);
     void refreshReady(book, notebookId);
     if (thread) {
-      void refreshThread(thread).then(loaded => {
-        if (loaded && thread.uncertain === "unchecked") {
-          thread.uncertain = "reviewed";
-          redraw();
-        }
-      });
+      void refreshThread(thread);
       if (thread.run?.needsStatus) void thread.run.reconcile();
     }
   }
@@ -379,12 +398,7 @@ export function useNotebookChat(
         owner.submitted = undefined;
         owner.questionError = outcome.error;
         if (outcome.uncertain) owner.uncertain = "unchecked";
-        void refreshThread(owner).then(loaded => {
-          if (loaded && owner.uncertain === "unchecked") {
-            owner.uncertain = "reviewed";
-            redraw();
-          }
-        });
+        void refreshThread(owner);
         void refreshReady(book, notebookId);
       }
       redraw();
@@ -402,7 +416,8 @@ export function useNotebookChat(
     redraw();
     try {
       const status = await getQuestionStatus(connection, thread.address, id);
-      if (!matchesStatus(status, thread, id, messageId) || !["stopped", "failed", "interrupted"].includes(status.status)) {
+      if (!matchesStatus(status, thread, id, messageId) || typeof status.retry_may_repeat_charge !== "boolean"
+        || !["stopped", "failed", "interrupted"].includes(status.status)) {
         throw new Error("This question is not available to ask again.");
       }
       if (status.retry_may_repeat_charge && (!confirmed || thread.retryWarning !== id)) {
@@ -451,6 +466,11 @@ export function useNotebookChat(
 
   return {
     book, thread, conversationId, options, selected, attachImported, refresh, create, switchConversation,
+    openNoteOrigin: (id: string) => {
+      if (!book || currentNotebook.current.id !== notebookId) return;
+      selectConversation(book, notebookId, id);
+      redraw();
+    },
     waiting: Boolean(thread && (thread.run || savedPending(thread))),
     sendReady: Boolean(thread && canStart(thread)),
     send: () => { if (thread) start(thread, thread.draft); },

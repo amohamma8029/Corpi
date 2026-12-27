@@ -1,15 +1,21 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ConversationAddress } from "../api/questions";
+import type { CoreConnection } from "../api/client";
+import type { OpenCitation } from "../workspace/ChatEvidence";
 import { Conversation } from "../workspace/Conversation";
 import { Button, Icon } from "../workspace/ui";
 import { displayedMessages, type useNotebookChat } from "./useNotebookChat";
 import { questionProblem } from "./questionRun";
+import { useSavedNotes } from "./useSavedNotes";
 
-export function NotebookChat({ chat, active, onImport, onSettings }: {
+export function NotebookChat({ chat, connection, notebookId, active, onImport, onSettings, onCitation }: {
   chat: ReturnType<typeof useNotebookChat>;
+  connection: CoreConnection;
+  notebookId: string;
   active: boolean;
   onImport?: (address: ConversationAddress) => void;
   onSettings: () => void;
+  onCitation: OpenCitation;
 }) {
   const [creating, setCreating] = useState(false);
   const [title, setTitle] = useState("");
@@ -22,18 +28,23 @@ export function NotebookChat({ chat, active, onImport, onSettings }: {
     }
   }, [active]);
   const { book, thread, conversationId } = chat;
+  const notes = useSavedNotes(connection, notebookId, active, book?.conversations ?? []);
+  const saved = thread?.saved?.messages;
+  const attempt = thread?.run?.attempt ?? thread?.terminal;
+  const submitted = thread?.submitted;
+  const messages = useMemo(() => displayedMessages(saved, attempt, submitted), [saved, attempt, submitted]);
+  const history = useMemo(() => new Map(saved?.map(message => [message.id, message])), [saved]);
   if (!book) return null;
   const record = book.conversations?.find(conversation => conversation.id === conversationId);
   const notice = thread?.questionError ?? thread?.error ?? book.error ?? book.readyError
     ?? (thread?.run?.needsStatus ? "The reply’s status is uncertain. Check its status before sending again."
       : thread?.pickerWriting ? "Saving PDF choices…"
         : thread?.saved && thread.draft.trim() && !chat.selected.length ? "Attach a ready PDF before sending." : undefined);
-  const history = new Map(thread?.saved?.messages.map(message => [message.id, message]));
 
   return <Conversation active={active} positions={book.scrollPositions}
     title={record?.title ?? "Chat"} conversations={book.conversations ?? []}
     conversationId={conversationId} onConversationChange={chat.switchConversation}
-    messages={displayedMessages(thread)} draft={thread?.draft ?? ""} onDraftChange={chat.changeDraft}
+    messages={messages} draft={thread?.draft ?? ""} onDraftChange={chat.changeDraft}
     status={chat.waiting ? "waiting" : "idle"} onSend={chat.send} onStop={() => void chat.stop()}
     sendDisabled={!chat.sendReady} maxDraftLength={8192}
     stopDisabled={Boolean(thread?.control || thread?.run?.stopRequested)}
@@ -61,8 +72,9 @@ export function NotebookChat({ chat, active, onImport, onSettings }: {
         </Button>
       </div>;
     }}
-    onCitation={() => {}} notesAvailable={false} notes={[]} notesOpen={false}
-    onNotesOpenChange={() => {}} onNoteSavedChange={() => {}} notice={notice}
+    onCitation={onCitation} notes={notes.notes} notesOpen={notes.open}
+    onNotesOpenChange={notes.setOpen} noteSelection={notes.selection} onNoteOrigin={chat.openNoteOrigin} notice={notice}
+    loadingHistory={Boolean(thread && (thread.reading || !thread.saved && !thread.error))}
     attachments={{
       sources: thread?.saved ? chat.options : [], selected: chat.selected, onSelectionChange: chat.changeAttachment,
       onImport: onImport && thread?.saved ? () => onImport(thread.address) : undefined,
@@ -71,7 +83,10 @@ export function NotebookChat({ chat, active, onImport, onSettings }: {
       : thread?.reading || book.conversations === null ? "Loading conversations…"
       : conversationId ? undefined : "Create a conversation to ask about your notebook."}
     controls={<>
-      <Button variant="quiet" size="compact" aria-label="Refresh Chat" onClick={chat.refresh}>Refresh</Button>
+      <Button variant="quiet" size="compact" aria-label="Refresh Chat" onClick={() => {
+        chat.refresh();
+        notes.refresh();
+      }}>Refresh</Button>
       <Button variant="quiet" size="icon" title="New conversation" aria-label="New conversation"
         aria-expanded={creating} onClick={() => setCreating(!creating)}><Icon name="plus" /></Button>
     </>}
@@ -81,16 +96,16 @@ export function NotebookChat({ chat, active, onImport, onSettings }: {
         Keep draft for a new question
       </Button> : null}
       {creating ? <form className="workspace-actions chat-create" onSubmit={async event => {
-      event.preventDefault();
-      if (title.trim() && await chat.create(title.trim())) {
-        setCreating(false);
-        setTitle("");
-      }
-    }}>
-      <label>Conversation title <input autoFocus maxLength={200} value={title}
-        onChange={event => setTitle(event.currentTarget.value)} required /></label>
-      <Button type="submit" variant="primary" size="compact" disabled={book.creating || !title.trim()}>Create conversation</Button>
-      <Button variant="quiet" size="compact" onClick={() => setCreating(false)}>Cancel</Button>
+        event.preventDefault();
+        if (title.trim() && await chat.create(title.trim())) {
+          setCreating(false);
+          setTitle("");
+        }
+      }}>
+        <label>Conversation title <input autoFocus maxLength={200} value={title}
+          onChange={event => setTitle(event.currentTarget.value)} required /></label>
+        <Button type="submit" variant="primary" size="compact" disabled={book.creating || !title.trim()}>Create conversation</Button>
+        <Button variant="quiet" size="compact" onClick={() => setCreating(false)}>Cancel</Button>
       </form> : null}
     </>} />;
 }
