@@ -1,23 +1,32 @@
 import { useEffect, useReducer, useRef, type RefObject } from "react";
 import { CoreApiError, type CoreConnection, type NotebookSource } from "../api/client";
 import {
-  createConversation, listConversations, listReadyQuestionPdfs, openConversation, savePicker,
-  type ConversationAddress, type ConversationRecord, type ConversationView, type SelectedPdf,
+  createConversation, getQuestionStatus, listConversations, listReadyQuestionPdfs, openConversation, savePicker, stopQuestion,
+  type AttemptStatus, type ConversationAddress, type ConversationRecord, type ConversationView, type SelectedPdf,
 } from "../api/questions";
 import type { AttachmentSource } from "../workspace/Composer";
 import type { Message } from "../workspace/Conversation";
+import { isPendingQuestion, QuestionRun } from "./questionRun";
 
 export interface NotebookVisit { id: string }
 
 interface Thread {
   address: ConversationAddress;
   draft: string;
+  draftRevision: number;
   saved: ConversationView | null;
   read: number;
   reading: boolean;
   pickerWriting: boolean;
   pickerChoices: string[] | null;
   error: string | null;
+  run?: QuestionRun;
+  submitted?: { text: string; attachments: NonNullable<Message["attachments"]> };
+  terminal?: AttemptStatus;
+  questionError?: string;
+  uncertain?: "unchecked" | "reviewed";
+  control?: "retry" | "stop";
+  retryWarning?: string;
 }
 
 interface ChatSession {
@@ -37,7 +46,8 @@ function threadFor(session: ChatSession, address: ConversationAddress): Thread {
   let thread = session.threads.get(address.conversationId);
   if (!thread) {
     thread = {
-      address, draft: "", saved: null, read: 0, reading: false, pickerWriting: false, pickerChoices: null, error: null,
+      address, draft: "", draftRevision: 0, saved: null, read: 0, reading: false,
+      pickerWriting: false, pickerChoices: null, error: null,
     };
     session.threads.set(address.conversationId, thread);
   }
@@ -52,10 +62,14 @@ function sameIds(a: string[], b: string[]) {
   return a.length === b.length && a.every((id, index) => id === b[index]);
 }
 
-export function savedMessages(thread: ConversationView | null): Message[] {
-  return (thread?.messages ?? []).flatMap((message): Message[] => {
+export function displayedMessages(thread: Thread | undefined): Message[] {
+  const attempt = thread?.run?.attempt ?? thread?.terminal;
+  const messages = (thread?.saved?.messages ?? []).flatMap((message): Message[] => {
     if (message.role === "user" && message.user_text !== null) {
-      return [{ id: message.id, role: "question", paragraphs: [{ text: message.user_text }] }];
+      return [{
+        id: message.id, role: "question", paragraphs: [{ text: message.user_text }],
+        attachments: message.id === attempt?.question_message_id ? thread?.submitted?.attachments : undefined,
+      }];
     }
     if (message.role === "assistant" && message.answer_id) {
       return [{
@@ -65,6 +79,34 @@ export function savedMessages(thread: ConversationView | null): Message[] {
     }
     return [];
   });
+  if (attempt && thread?.submitted && !messages.some(message => message.id === attempt.question_message_id)) {
+    messages.push({
+      id: attempt.question_message_id, role: "question", paragraphs: [{ text: thread.submitted.text }],
+      attachments: thread.submitted.attachments,
+    });
+  }
+  return messages;
+}
+
+function savedPending(thread: Thread) {
+  return thread.saved?.messages.find(message =>
+    message.attempt_id && message.attempt_id !== thread.terminal?.id && isPendingQuestion(message.attempt_status));
+}
+
+function matchesStatus(status: AttemptStatus, thread: Thread, id: string, messageId: string) {
+  return status.conversation_id === thread.address.conversationId && status.id === id
+    && status.question_message_id === messageId;
+}
+
+function rememberTerminal(thread: Thread, attempt: AttemptStatus) {
+  thread.terminal = attempt;
+  if (!thread.saved) return;
+  thread.saved = {
+    ...thread.saved,
+    messages: thread.saved.messages.map(message => message.id === attempt.question_message_id ? {
+      ...message, attempt_id: attempt.id, attempt_status: attempt.status, attempt_reason_code: attempt.reason_code,
+    } : message),
+  };
 }
 
 export function useNotebookChat(
@@ -89,6 +131,15 @@ export function useNotebookChat(
     `${source.id}:${source.current_import_id}:${source.pending_import_id}:${source.current_import_processing}`,
   ).join("|");
 
+  useEffect(() => {
+    const notebooks = sessions.current;
+    return () => {
+      for (const book of notebooks.values()) {
+        for (const thread of book.threads.values()) thread.run?.controller.abort();
+      }
+    };
+  }, []);
+
   async function refreshConversations(owner: ChatSession, id: string, signal?: AbortSignal) {
     if (!connection) return;
     const request = ++owner.listRead;
@@ -109,14 +160,14 @@ export function useNotebookChat(
   }
 
   async function refreshThread(owner: Thread, signal?: AbortSignal) {
-    if (!connection) return;
+    if (!connection) return false;
     const request = ++owner.read;
     const current = () => !signal?.aborted && request === owner.read;
     owner.reading = true;
     redraw();
     try {
       const saved = await openConversation(connection, owner.address, signal);
-      if (!current()) return;
+      if (!current()) return false;
       if (saved.conversation.id !== owner.address.conversationId || saved.conversation.notebook_id !== owner.address.notebookId) {
         throw new Error("Core returned a different conversation.");
       }
@@ -124,9 +175,12 @@ export function useNotebookChat(
       if (owner.saved && saved.conversation.picker_revision < owner.saved.conversation.picker_revision) {
         owner.saved = { ...owner.saved, messages: saved.messages };
       } else owner.saved = saved;
+      if (owner.terminal) rememberTerminal(owner, owner.terminal);
       owner.error = null;
+      return true;
     } catch (cause) {
       if (current()) owner.error = `Couldn’t open this conversation. ${errorMessage(cause)}`;
+      return false;
     } finally {
       if (request === owner.read) {
         owner.reading = false;
@@ -262,7 +316,15 @@ export function useNotebookChat(
     if (!book || !active) return;
     void refreshConversations(book, notebookId);
     void refreshReady(book, notebookId);
-    if (thread) void refreshThread(thread);
+    if (thread) {
+      void refreshThread(thread).then(loaded => {
+        if (loaded && thread.uncertain === "unchecked") {
+          thread.uncertain = "reviewed";
+          redraw();
+        }
+      });
+      if (thread.run?.needsStatus) void thread.run.reconcile();
+    }
   }
 
   const ready = new Map(book?.ready?.map(pdf => [pdf.source_id, pdf]));
@@ -275,14 +337,137 @@ export function useNotebookChat(
   const selected = (thread?.pickerChoices ?? thread?.saved?.selected_source_ids ?? []).map(id =>
     optionsById.get(id) ?? { id, title: "Unavailable PDF", status: "unavailable" } as const);
 
+  function freezeSelection(owner: Thread) {
+    if (!book?.ready || !owner.saved || owner.error || owner.reading || owner.pickerWriting) return null;
+    const ids = owner.saved.selected_source_ids;
+    const pdfs = new Map(book.ready.map(pdf => [pdf.source_id, pdf]));
+    const selected: SelectedPdf[] = [];
+    const attachments: NonNullable<Message["attachments"]>[number][] = [];
+    for (const id of ids) {
+      const pdf = pdfs.get(id);
+      const source = optionsById.get(id);
+      if (!pdf || !source) return null;
+      selected.push(pdf);
+      attachments.push({ id, title: source.title });
+    }
+    return selected.length ? { revision: owner.saved.conversation.picker_revision, selected, attachments } : null;
+  }
+
+  function canStart(owner: Thread) {
+    return active && currentNotebook.current.id === notebookId && owner.address.conversationId === book?.conversationId
+      && !owner.run && !owner.control && !owner.uncertain && !savedPending(owner) && freezeSelection(owner);
+  }
+
+  function start(owner: Thread, text: string, retryId?: string) {
+    const picker = canStart(owner);
+    if (!picker || !connection || !book || !text.trim() || Array.from(text).length > 8192) return;
+    const submittedRevision = owner.draftRevision;
+    const payload = { submission_id: crypto.randomUUID(), picker_revision: picker.revision, selected: picker.selected };
+    owner.questionError = undefined;
+    owner.retryWarning = undefined;
+    owner.terminal = undefined;
+    owner.submitted = { text, attachments: picker.attachments };
+    const run = new QuestionRun(connection, owner.address, retryId, redraw, outcome => {
+      if (owner.run !== run) return;
+      owner.run = undefined;
+      if ("attempt" in outcome) {
+        rememberTerminal(owner, outcome.attempt);
+        if (outcome.attempt.status === "completed" && !retryId && owner.draftRevision === submittedRevision) owner.draft = "";
+        void refreshThread(owner);
+        if (outcome.attempt.reason_code === "source_changed") void refreshReady(book, notebookId);
+      } else {
+        owner.submitted = undefined;
+        owner.questionError = outcome.error;
+        if (outcome.uncertain) owner.uncertain = "unchecked";
+        void refreshThread(owner).then(loaded => {
+          if (loaded && owner.uncertain === "unchecked") {
+            owner.uncertain = "reviewed";
+            redraw();
+          }
+        });
+        void refreshReady(book, notebookId);
+      }
+      redraw();
+    });
+    owner.run = run;
+    redraw();
+    void run.start(payload, text);
+  }
+
+  async function retry(id: string, messageId: string, text: string, confirmed = false) {
+    if (!thread || !connection || !canStart(thread)) return;
+    const visit = currentNotebook.current;
+    thread.control = "retry";
+    thread.questionError = undefined;
+    redraw();
+    try {
+      const status = await getQuestionStatus(connection, thread.address, id);
+      if (!matchesStatus(status, thread, id, messageId) || !["stopped", "failed", "interrupted"].includes(status.status)) {
+        throw new Error("This question is not available to ask again.");
+      }
+      if (status.retry_may_repeat_charge && (!confirmed || thread.retryWarning !== id)) {
+        thread.retryWarning = id;
+      } else {
+        thread.control = undefined;
+        if (currentNotebook.current === visit) start(thread, text, id);
+      }
+    } catch {
+      thread.questionError = "Couldn’t verify whether asking again might repeat a provider charge. Check Chat and try again.";
+    } finally {
+      thread.control = undefined;
+      redraw();
+    }
+  }
+
+  async function stop() {
+    if (!thread || !connection || currentNotebook.current.id !== notebookId || thread.control) return;
+    if (thread.run) return thread.run.stop();
+    const pending = savedPending(thread);
+    if (!pending?.attempt_id) return;
+    const id = pending.attempt_id;
+    thread.control = "stop";
+    thread.questionError = undefined;
+    redraw();
+    try {
+      let attempt: AttemptStatus;
+      try {
+        attempt = await stopQuestion(connection, thread.address, id);
+      } catch {
+        attempt = await getQuestionStatus(connection, thread.address, id);
+      }
+      if (!matchesStatus(attempt, thread, id, pending.id) || isPendingQuestion(attempt.status)) {
+        throw new Error("Question may still be running.");
+      }
+      rememberTerminal(thread, attempt);
+      thread.submitted = undefined;
+    } catch {
+      thread.questionError = "Couldn’t confirm Stop. Check Chat before sending another question.";
+    } finally {
+      await refreshThread(thread);
+      thread.control = undefined;
+      redraw();
+    }
+  }
+
   return {
     book, thread, conversationId, options, selected, attachImported, refresh, create, switchConversation,
+    waiting: Boolean(thread && (thread.run || savedPending(thread))),
+    sendReady: Boolean(thread && canStart(thread)),
+    send: () => { if (thread) start(thread, thread.draft); },
+    retry, stop,
+    acknowledgeUncertain: () => {
+      if (!thread || thread.uncertain !== "reviewed") return;
+      thread.uncertain = undefined;
+      thread.questionError = undefined;
+      redraw();
+    },
     changeAttachment: (id: string, selected: boolean) => {
       if (thread && currentNotebook.current.id === notebookId) void changeAttachment(thread, id, selected);
     },
     changeDraft: (value: string) => {
       if (!thread || currentNotebook.current.id !== notebookId) return;
       thread.draft = value;
+      ++thread.draftRevision;
       redraw();
     },
   };

@@ -970,6 +970,7 @@ export function App() {
           </NotebookSearch> : library}
         </section>
         {connection && selectedNotebookId ? <NotebookChat key={selectedNotebookId} chat={chat} active={view === "chat"}
+          onSettings={() => changeView("settings")}
           onImport={uploading ? undefined : address => choosePdf("add", undefined, undefined, address)} /> : null}
         {connection ? <section className="workspace-page" hidden={view !== "settings"}>
           <SettingsPage connection={connection} storage={storage} />

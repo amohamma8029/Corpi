@@ -38,18 +38,22 @@ import {
 import { App } from "./App";
 import { PdfViewer } from "./components/PdfViewer";
 import {
-  createConversation, listConversations, listReadyQuestionPdfs, openConversation, savePicker,
-  type ConversationRecord, type ConversationView,
+  askAgain, createConversation, getQuestionStatus, listConversations, listReadyQuestionPdfs, openConversation,
+  savePicker, stopQuestion, submitQuestion, type AttemptStatus, type ConversationRecord, type ConversationView,
 } from "./api/questions";
 import { CoreApiError } from "./api/client";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("./api/questions", () => ({
+  askAgain: vi.fn(),
   createConversation: vi.fn(),
+  getQuestionStatus: vi.fn(),
   listConversations: vi.fn(),
   listReadyQuestionPdfs: vi.fn(),
   openConversation: vi.fn(),
   savePicker: vi.fn(),
+  stopQuestion: vi.fn(),
+  submitQuestion: vi.fn(),
 }));
 vi.mock("./components/PdfViewer", () => ({
   PdfViewer: vi.fn(({ importId, initialPage }: { importId: string; initialPage?: number }) =>
@@ -342,6 +346,225 @@ it("serializes picker writes and reloads rather than replaying a conflict", asyn
   expect(await screen.findByText("PDF choices changed. Check the saved choices before trying again.")).toBeTruthy();
   expect(within(screen.getByRole("list", { name: "Attached PDFs" })).getByText("Unavailable PDF")).toBeTruthy();
   expect(savePicker).toHaveBeenCalledTimes(3);
+});
+
+const acceptedQuestion: AttemptStatus = {
+  id: "attempt-1", conversation_id: firstThread.id, question_message_id: `message-${firstThread.id}`,
+  status: "accepted", reason_code: null, generation_started: false, checking_started: false,
+  retry_of_attempt_id: null, may_have_prior_charge: false, retry_may_repeat_charge: false, updated_at: notebook.updated_at,
+};
+
+function storedQuestion(attempt: AttemptStatus, text = "Frozen question?") {
+  const view = savedChat(firstThread, [source.id], text);
+  Object.assign(view.messages[0], {
+    id: attempt.question_message_id, attempt_id: attempt.id,
+    attempt_status: attempt.status, attempt_reason_code: attempt.reason_code,
+  });
+  return view;
+}
+
+async function prepareQuestion(conversation = savedChat(firstThread, [source.id])) {
+  vi.mocked(listNotebookSources).mockResolvedValue([source]);
+  vi.mocked(listReadyQuestionPdfs).mockResolvedValue([readyPdf]);
+  vi.mocked(listConversations).mockResolvedValue([firstThread]);
+  vi.mocked(openConversation).mockResolvedValue(conversation);
+  render(<App />);
+  await showChat();
+  await screen.findByRole("list", { name: "Attached PDFs" });
+  const draft = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message Corpi" });
+  fireEvent.change(draft, { target: { value: "Frozen question?" } });
+  await waitFor(() => expect(screen.getByRole<HTMLButtonElement>("button", { name: "Send" }).disabled).toBe(false));
+  return draft;
+}
+
+it("keeps one frozen submission alive through Settings, ignores mismatched and late events, and preserves later edits", async () => {
+  const draft = await prepareQuestion();
+  let receive!: (event: AttemptStatus) => void;
+  let end!: () => void;
+  vi.mocked(submitQuestion).mockImplementationOnce((_, _address, _payload, callback) => {
+    receive = callback;
+    return new Promise(resolve => { end = resolve; });
+  });
+  const send = screen.getByRole("button", { name: "Send" });
+  fireEvent.click(send);
+  fireEvent.submit(draft.closest("form")!);
+  expect(submitQuestion).toHaveBeenCalledTimes(1);
+  const [, address, payload, , signal] = vi.mocked(submitQuestion).mock.calls[0];
+  expect(address).toEqual({ notebookId: notebook.id, conversationId: firstThread.id });
+  expect(payload).toEqual({ text: "Frozen question?", picker_revision: 0, selected: [readyPdf], submission_id: expect.any(String) });
+  fireEvent.change(draft, { target: { value: "My next question" } });
+  fireEvent.click(screen.getByRole("button", { name: "Provider settings" }));
+  await screen.findByRole("heading", { name: "Settings" });
+  expect(signal.aborted).toBe(false);
+
+  await act(async () => {
+    receive({ ...acceptedQuestion, conversation_id: "another-thread" });
+    receive(acceptedQuestion);
+    receive({ ...acceptedQuestion, id: "another-attempt", status: "failed" });
+  });
+  const completed = { ...acceptedQuestion, status: "completed" };
+  const history = storedQuestion(completed);
+  history.messages.push({
+    ...history.messages[0], id: "saved-reply", ordinal: 2, role: "assistant", user_text: "<a>Unchecked display</a>",
+    answer_id: "answer-1", attempt_id: null, attempt_status: null,
+  });
+  vi.mocked(openConversation).mockResolvedValue(history);
+  await act(async () => {
+    receive(completed);
+    receive({ ...acceptedQuestion, status: "failed", reason_code: "rate_limited" });
+    end();
+  });
+  await showChat();
+  expect(await screen.findByRole("article", { name: "Saved reply unavailable" })).toBeTruthy();
+  expect(screen.queryByText("Unchecked display")).toBeNull();
+  expect(screen.queryByRole("link", { name: "Unchecked display" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Save to Notes" })).toBeNull();
+  expect(screen.queryByText("The provider is limiting requests. Wait a moment before trying again.")).toBeNull();
+  expect(draft.value).toBe("My next question");
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Provider settings" }));
+  expect(submitQuestion).toHaveBeenCalledTimes(1);
+});
+
+it("keeps the draft after core rejects submission and after a transport error with no attempt ID", async () => {
+  const draft = await prepareQuestion();
+  vi.mocked(submitQuestion)
+    .mockRejectedValueOnce(new CoreApiError("/questions", 503, { detail: "Question processing is not available." }))
+    .mockRejectedValueOnce(new TypeError("Failed to fetch"));
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  await screen.findByText("Question processing isn’t available right now. Your draft is still here.");
+  expect(draft.value).toBe("Frozen question?");
+  const send = screen.getByRole<HTMLButtonElement>("button", { name: "Send" });
+  await waitFor(() => expect(send.disabled).toBe(false));
+  fireEvent.click(send);
+  const acknowledge = await screen.findByRole("button", { name: "Keep draft for a new question" });
+  expect(send.disabled).toBe(true);
+  expect(draft.value).toBe("Frozen question?");
+  expect(submitQuestion).toHaveBeenCalledTimes(2);
+  fireEvent.click(acknowledge);
+  expect(send.disabled).toBe(false);
+  expect(submitQuestion).toHaveBeenCalledTimes(2);
+});
+
+it("reconciles a lost Stop response and requires confirmation before an Ask again that may repeat a charge", async () => {
+  const draft = await prepareQuestion();
+  let receive!: (event: AttemptStatus) => void;
+  let disconnected!: (cause: unknown) => void;
+  const stopped = { ...acceptedQuestion, status: "stopped", reason_code: "user_stopped", retry_may_repeat_charge: true };
+  vi.mocked(submitQuestion).mockImplementationOnce((_, _address, _payload, callback) => {
+    receive = callback;
+    return new Promise((_, reject) => { disconnected = reject; });
+  });
+  vi.mocked(stopQuestion).mockRejectedValue(new TypeError("Stop response lost"));
+  vi.mocked(getQuestionStatus).mockResolvedValue(stopped);
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+  expect(stopQuestion).not.toHaveBeenCalled();
+  vi.mocked(openConversation).mockResolvedValue(storedQuestion(stopped));
+  await act(async () => { receive(acceptedQuestion); });
+  await screen.findByText("Reply stopped.");
+  expect(stopQuestion).toHaveBeenCalledWith(connection, { notebookId: notebook.id, conversationId: firstThread.id }, acceptedQuestion.id);
+  expect(getQuestionStatus).toHaveBeenCalledWith(connection, expect.anything(), acceptedQuestion.id, expect.any(AbortSignal));
+  await act(async () => {
+    receive({ ...acceptedQuestion, status: "completed" });
+    disconnected(new Error("Connection closed"));
+  });
+  expect(screen.getByText("Reply stopped.")).toBeTruthy();
+  expect(draft.value).toBe("Frozen question?");
+  const retry = screen.getByRole<HTMLButtonElement>("button", { name: "Ask again" });
+  await waitFor(() => expect(retry.disabled).toBe(false));
+  fireEvent.click(retry);
+  expect((await screen.findByRole("alert")).textContent).toContain("Asking again may repeat the charge");
+  expect(askAgain).not.toHaveBeenCalled();
+  vi.mocked(askAgain).mockRejectedValue(new CoreApiError("/questions/ask-again", 429, { detail: { code: "rate_limited" } }));
+  fireEvent.click(screen.getByRole("button", { name: "Ask again and accept possible charge" }));
+  await screen.findByText("The provider is limiting requests. Wait a moment before trying again.");
+  expect(askAgain).toHaveBeenCalledTimes(1);
+  const [, , id, payload] = vi.mocked(askAgain).mock.calls[0];
+  expect(id).toBe(acceptedQuestion.id);
+  expect(payload).toEqual({ picker_revision: 0, selected: [readyPdf], submission_id: expect.any(String) });
+  expect(payload.submission_id).not.toBe(vi.mocked(submitQuestion).mock.calls[0][2].submission_id);
+  expect(draft.value).toBe("Frozen question?");
+});
+
+it("reloads the saved outcome if Stop loses to completion, ignoring a late stopped frame", async () => {
+  const draft = await prepareQuestion();
+  let receive!: (event: AttemptStatus) => void;
+  let end!: () => void;
+  const completed = { ...acceptedQuestion, status: "completed" };
+  vi.mocked(submitQuestion).mockImplementationOnce((_, _address, _payload, callback) => {
+    receive = callback;
+    callback(acceptedQuestion);
+    return new Promise(resolve => { end = resolve; });
+  });
+  vi.mocked(stopQuestion).mockResolvedValue(completed);
+  vi.mocked(openConversation).mockResolvedValue(storedQuestion(completed));
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+  await waitFor(() => expect(draft.value).toBe(""));
+  await act(async () => {
+    receive({ ...acceptedQuestion, status: "stopped", reason_code: "user_stopped" });
+    end();
+  });
+  expect(screen.queryByText("Reply stopped.")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Ask again" })).toBeNull();
+  expect(screen.getByText("Frozen question?")).toBeTruthy();
+  expect(openConversation).toHaveBeenCalledTimes(2);
+});
+
+it("reconciles a known interrupted attempt while away without replaying it", async () => {
+  const draft = await prepareQuestion();
+  let disconnect!: (cause: unknown) => void;
+  const interrupted = { ...acceptedQuestion, status: "interrupted", reason_code: "client_disconnected" };
+  vi.mocked(submitQuestion).mockImplementationOnce((_, _address, _payload, receive) => {
+    receive(acceptedQuestion);
+    return new Promise((_, reject) => { disconnect = reject; });
+  });
+  vi.mocked(getQuestionStatus).mockResolvedValue(interrupted);
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  fireEvent.click(screen.getByRole("button", { name: "Library" }));
+  expect(screen.getByRole("heading", { name: "Library" })).toBeTruthy();
+  vi.mocked(openConversation).mockResolvedValue(storedQuestion(interrupted));
+  await act(async () => { disconnect(new Error("Connection closed")); });
+  expect(getQuestionStatus).toHaveBeenCalledWith(connection, expect.anything(), acceptedQuestion.id, expect.any(AbortSignal));
+  await showChat();
+  await screen.findByText("The connection ended before a checked reply was saved.");
+  expect(draft.value).toBe("Frozen question?");
+  expect(submitQuestion).toHaveBeenCalledTimes(1);
+  expect(askAgain).not.toHaveBeenCalled();
+});
+
+it("attaches a composer import to the originating conversation and keeps both drafts", async () => {
+  vi.mocked(listConversations).mockResolvedValue([firstThread, secondThread]);
+  vi.mocked(openConversation).mockImplementation(async (_, address) =>
+    address.conversationId === firstThread.id ? savedChat(firstThread, [], "Question A") : savedChat(secondThread, [], "Question B"));
+  vi.mocked(listPdfImports).mockResolvedValue([{ ...failedImport, filename: "distinctive.pdf", state: "pending" }]);
+  vi.mocked(createPdfAcquisition).mockResolvedValue({ ...savedAttempt, requires_upload: true, state: "awaiting_upload" });
+  let completeImport!: (saved: PdfAcquisition) => void;
+  vi.mocked(uploadPdf).mockImplementation(() => new Promise(resolve => { completeImport = resolve; }));
+  vi.mocked(savePicker).mockResolvedValue({ ...firstThread, picker_revision: 1 });
+  render(<App />);
+  await showChat();
+  await screen.findByText("Question A");
+  fireEvent.change(screen.getByRole("textbox", { name: "Message Corpi" }), { target: { value: "Draft with a PDF" } });
+  fireEvent.click(screen.getByRole("button", { name: "Attach PDFs" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Import PDF…" }));
+  const file = new File(["%PDF-1.4"], "distinctive.pdf", { type: "application/pdf" });
+  fireEvent.change(screen.getByTestId("pdf-file-input"), { target: { files: [file] } });
+  await waitFor(() => expect(uploadPdf).toHaveBeenCalledWith(connection, savedAttempt.id, file, expect.any(AbortSignal)));
+  fireEvent.change(screen.getByRole("combobox", { name: "Switch conversation" }), { target: { value: secondThread.id } });
+  fireEvent.change(screen.getByRole("textbox", { name: "Message Corpi" }), { target: { value: "Other draft" } });
+  vi.mocked(listNotebookSources).mockResolvedValue([{ ...source, current_import_filename: file.name, current_import_processing: true }]);
+  await act(async () => { completeImport({ ...savedAttempt, state: "completed", source_id: source.id }); });
+  expect(savePicker).toHaveBeenCalledExactlyOnceWith(connection, { notebookId: notebook.id, conversationId: firstThread.id },
+    { expected_revision: 0, source_ids: [source.id] });
+  expect(screen.queryByRole("list", { name: "Attached PDFs" })).toBeNull();
+  expect(screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message Corpi" }).value).toBe("Other draft");
+  fireEvent.change(screen.getByRole("combobox", { name: "Switch conversation" }), { target: { value: firstThread.id } });
+  const chips = await screen.findByRole("list", { name: "Attached PDFs" });
+  expect(within(chips).getByText(file.name)).toBeTruthy();
+  expect(within(chips).getByText("Preparing")).toBeTruthy();
+  expect(screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message Corpi" }).value).toBe("Draft with a PDF");
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Send" }).disabled).toBe(true);
 });
 
 it("keeps startup responsive while the shell is still connecting", async () => {

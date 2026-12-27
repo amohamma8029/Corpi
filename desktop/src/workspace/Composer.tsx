@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { ChatIcon } from "./ChatIcons";
 import { ComposerModel, type ComposerModels } from "./ComposerModel";
 import { Button, Icon, Textarea } from "./ui";
@@ -17,7 +17,8 @@ export interface AttachmentPicker {
   importLabel?: string;
 }
 
-export function Composer({ draft, onDraftChange, attachments, models, waiting, onSend, onStop, editor, sendDisabled }: {
+export function Composer({ draft, onDraftChange, attachments, models, waiting, onSend, onStop, editor,
+  sendDisabled, stopDisabled, providerSettings, maxLength }: {
   draft: string;
   onDraftChange: (draft: string) => void;
   attachments: AttachmentPicker;
@@ -27,6 +28,9 @@ export function Composer({ draft, onDraftChange, attachments, models, waiting, o
   onStop: () => void;
   editor: RefObject<HTMLTextAreaElement | null>;
   sendDisabled?: boolean;
+  stopDisabled?: boolean;
+  providerSettings?: ReactNode;
+  maxLength?: number;
 }) {
   const id = useId();
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -81,7 +85,7 @@ export function Composer({ draft, onDraftChange, attachments, models, waiting, o
       submitDraft();
     }}>
       <label htmlFor={id} className="visually-hidden">Message Corpi</label>
-      <Textarea ref={editor} id={id} rows={1} value={draft} placeholder="Message Corpi…" dir="auto"
+      <Textarea ref={editor} id={id} rows={1} value={draft} placeholder="Message Corpi…" dir="auto" maxLength={maxLength}
         onChange={(event) => onDraftChange(event.currentTarget.value)} onKeyDown={(event) => {
           if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing) {
             event.preventDefault();
@@ -138,8 +142,8 @@ export function Composer({ draft, onDraftChange, attachments, models, waiting, o
             </Button> : null}
           </div> : null}
         </div>
-        {models ? <ComposerModel {...models} /> : null}
-        {waiting ? <Button size="icon" className="chat-composer__submit" aria-label="Stop" title="Stop" onClick={() => {
+        {models ? <ComposerModel {...models} /> : providerSettings}
+        {waiting ? <Button size="icon" className="chat-composer__submit" aria-label="Stop" title="Stop" disabled={stopDisabled} onClick={() => {
           editor.current?.focus({ preventScroll: true });
           onStop();
         }}><ChatIcon name="stop" /></Button>
