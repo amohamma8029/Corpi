@@ -439,9 +439,9 @@ class GeminiClient:
                     raise ProviderCancelled(possibly_processed=in_flight) from None
                 except (httpx.ConnectError, httpx.ConnectTimeout) as error:
                     if attempt < attempts:
+                        await _wait_before_retry(min(2.0 ** (attempt - 1), 5.0), deadline)
                         if before_retry is not None:
                             await before_retry()
-                        await _wait_before_retry(min(2.0 ** (attempt - 1), 5.0), deadline)
                         continue
                     raise _failure("provider_unavailable", status=503) from error
                 except httpx.TimeoutException as error:
@@ -456,9 +456,9 @@ class GeminiClient:
 
                 if response.status_code in {429, 503}:
                     if attempt < attempts:
+                        await _wait_before_retry(_retry_delay(response), deadline)
                         if before_retry is not None:
                             await before_retry()
-                        await _wait_before_retry(_retry_delay(response), deadline)
                         continue
                 if response.status_code >= 400:
                     raise _response_failure(response)

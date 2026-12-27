@@ -152,6 +152,7 @@ def configured_provider(
     on_count=None,
     fail_count: bool = False,
     summary_failures: int = 0,
+    summary_connect_failures: int = 0,
     summary_timeout: bool = False,
 ) -> ProviderService:
     credentials = InMemoryCredentialStore()
@@ -196,6 +197,8 @@ def configured_provider(
                 calls["summary_http"] += 1
                 if on_summary_attempt is not None:
                     on_summary_attempt(calls["summary_http"], body)
+                if calls["summary_http"] <= summary_connect_failures:
+                    raise httpx.ConnectError("controlled connect failure", request=request)
                 if summary_timeout:
                     raise httpx.ReadTimeout("controlled summary timeout", request=request)
                 if calls["summary_http"] <= summary_failures:
@@ -399,6 +402,7 @@ def test_pack_evidence_deduplicates_only_within_a_source_version():
     )
 
     assert [item.chunk_id for item in selected] == ["c1", "c5"]
+    assert [mapping.passage_id for mapping in selected[0].mappings] == ["p1", "p2", "p4"]
     assert omitted == ("c2", "c3", "c4")
     assert reason is None
 
@@ -614,6 +618,56 @@ async def test_history_contains_only_accepted_visible_messages(store, original):
     assert all(
         message.role == "user" or message.answer_id is not None for message in history.messages
     )
+
+
+@async_test
+async def test_assemble_handoff_keeps_mappings_when_deduplicating_text(store, original):
+    questions, notebook, conversation, attempt, _ = accept_for_checking(store, original)
+    assert questions.begin_attempt(
+        notebook,
+        conversation.id,
+        attempt.id,
+        owner_instance_id=attempt.owner_instance_id,
+    )
+    provider = configured_provider(store, context_limit=10_000)
+    service = QuestionContextService(questions, provider)
+    first = candidate("Rainfall evidence", chunk_id="c1", passage_id="p1")
+    duplicate = candidate("  RAINFALL   evidence ", chunk_id="c2", passage_id="p2")
+
+    packed = await service.assemble(
+        notebook,
+        conversation.id,
+        attempt.id,
+        owner_instance_id=attempt.owner_instance_id,
+        question_text="What was recorded?",
+        retrieval=retrieval_result((first, duplicate)),
+        instructions="Answer using the evidence.",
+    )
+
+    assert len(packed.evidence) == 1
+    assert packed.evidence[0].text == "Rainfall evidence"
+    assert [mapping.retrieval_chunk_id for mapping in packed.evidence[0].mappings] == ["c1", "c2"]
+    assert [mapping.passage_id for mapping in packed.evidence[0].mappings] == ["p1", "p2"]
+    assert packed.omitted_candidate_ids == ("c2",)
+    payload = packed.payload()
+    assert payload["evidence"][0]["text"] == "Rainfall evidence"
+    assert payload["evidence"][0]["mappings"] == [
+        {
+            "chunk_id": "c1",
+            "passage_id": "p1",
+            "ordinal": 0,
+            "start_offset": None,
+            "end_offset": None,
+        },
+        {
+            "chunk_id": "c2",
+            "passage_id": "p2",
+            "ordinal": 0,
+            "start_offset": None,
+            "end_offset": None,
+        },
+    ]
+    assert packed.input_text.count("Rainfall evidence") == 1
 
 
 @async_test
@@ -950,6 +1004,7 @@ async def test_assemble_summarizes_older_history_and_saves_versioned_context(sto
     assert payload["retrieval_settings"] == packed.retrieval_settings.payload()
     assert payload["evidence"][0]["mappings"] == [
         {
+            "chunk_id": evidence.mappings[0].retrieval_chunk_id,
             "passage_id": evidence.mappings[0].passage_id,
             "ordinal": evidence.mappings[0].ordinal,
             "start_offset": evidence.mappings[0].start_offset,
@@ -1603,6 +1658,71 @@ async def test_summary_retry_admission_blocks_request_after_stop_during_retry(st
             retrieval=retrieval_result((candidate("Rainfall evidence", chunk_id="c1"),)),
             instructions="Answer using the evidence.",
         )
+    assert attempts["count"] == 1
+    assert summary_requests == []
+    usage = [row for row in provider.usage() if row.call_type == "summary"]
+    assert len(usage) == 1
+    assert usage[0].outcome == "failed"
+    assert usage[0].error_code == "question_call_not_admitted"
+    with store.database.connect() as connection:
+        assert connection.execute("SELECT count(*) FROM qa_follow_up_contexts").fetchone()[0] == 0
+        assert connection.execute("SELECT count(*) FROM qa_follow_up_versions").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("retry_mode", ["http", "connect"])
+@pytest.mark.parametrize("invalidation", ["stop", "source_trash"])
+@async_test
+async def test_summary_retry_rechecks_admission_after_backoff(
+    store, original, monkeypatch, retry_mode, invalidation
+):
+    questions, notebook, conversation, attempt, result, _, _ = history_attempt(store, original)
+    backoff_started = asyncio.Event()
+    backoff_release = asyncio.Event()
+
+    async def paused_wait(_delay, _deadline):
+        backoff_started.set()
+        await backoff_release.wait()
+
+    monkeypatch.setattr("core.providers.gemini._wait_before_retry", paused_wait)
+    attempts = {"count": 0}
+    summary_requests: list[dict[str, Any]] = []
+
+    def on_summary_attempt(number, _body):
+        attempts["count"] = number
+
+    provider = configured_provider(
+        store,
+        context_limit=10_000,
+        summary_failures=1 if retry_mode == "http" else 0,
+        summary_connect_failures=1 if retry_mode == "connect" else 0,
+        on_summary_attempt=on_summary_attempt,
+        on_summary=lambda _number, body: summary_requests.append(body),
+    )
+    service = QuestionContextService(
+        questions,
+        provider,
+        recent_history_token_limit=4,
+        token_estimator=lambda text: len(text.split()),
+    )
+    task = asyncio.create_task(
+        service.assemble(
+            notebook,
+            conversation.id,
+            attempt.id,
+            owner_instance_id=attempt.owner_instance_id,
+            question_text="And the next day?",
+            retrieval=retrieval_result((candidate("Rainfall evidence", chunk_id="c1"),)),
+            instructions="Answer using the evidence.",
+        )
+    )
+    await asyncio.wait_for(backoff_started.wait(), 5)
+    if invalidation == "stop":
+        assert questions.stop_attempt(notebook, conversation.id, attempt.id).status == "stopped"
+    else:
+        store.trash_source(result.citations[0].source_id, "2099-01-01T00:00:00.000000Z")
+    backoff_release.set()
+    with pytest.raises(QuestionNotRetrievable):
+        await asyncio.wait_for(task, 5)
     assert attempts["count"] == 1
     assert summary_requests == []
     usage = [row for row in provider.usage() if row.call_type == "summary"]
