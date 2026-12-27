@@ -6,7 +6,7 @@ import asyncio
 import json
 import sqlite3
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any
 
@@ -214,6 +214,7 @@ class PackedContext:
                     "text": candidate.text,
                     "mappings": [
                         {
+                            "chunk_id": mapping.retrieval_chunk_id,
                             "passage_id": mapping.passage_id,
                             "ordinal": mapping.ordinal,
                             "start_offset": mapping.start_offset,
@@ -370,6 +371,19 @@ def _mappings_add_text(
     return False
 
 
+def _record_mapping_coverage(
+    candidate: RetrievalCandidate,
+    covered_ranges: dict[tuple[str, str], list[tuple[int, int]]],
+    covered_whole: set[tuple[str, str]],
+) -> None:
+    for mapping in candidate.mappings:
+        key = (candidate.source_version_id, mapping.passage_id)
+        if mapping.start_offset is None or mapping.end_offset is None:
+            covered_whole.add(key)
+        else:
+            covered_ranges.setdefault(key, []).append((mapping.start_offset, mapping.end_offset))
+
+
 def pack_evidence(
     candidates: Sequence[RetrievalCandidate],
     *,
@@ -382,7 +396,7 @@ def pack_evidence(
     omitted: list[str] = []
     covered_ranges: dict[tuple[str, str], list[tuple[int, int]]] = {}
     covered_whole: set[tuple[str, str]] = set()
-    seen_text: dict[str, list[str]] = {}
+    seen_text: dict[str, list[tuple[str, int]]] = {}
     used = 0
     for candidate in candidates:
         source_key = candidate.source_version_id
@@ -390,10 +404,29 @@ def pack_evidence(
             omitted.append(candidate.chunk_id)
             continue
         normalized = _normalize_overlap(candidate.text)
-        known_texts = seen_text.get(source_key, [])
-        if normalized and any(normalized in existing for existing in known_texts):
-            omitted.append(candidate.chunk_id)
-            continue
+        if normalized:
+            overlap_index = next(
+                (
+                    index
+                    for existing, index in seen_text.get(source_key, ())
+                    if normalized in existing
+                ),
+                None,
+            )
+            if overlap_index is not None:
+                if candidate.mappings:
+                    existing_candidate = selected[overlap_index]
+                    merged = list(existing_candidate.mappings)
+                    if any(mapping not in merged for mapping in candidate.mappings):
+                        for mapping in candidate.mappings:
+                            if mapping not in merged:
+                                merged.append(mapping)
+                        selected[overlap_index] = replace(
+                            existing_candidate, mappings=tuple(merged)
+                        )
+                        _record_mapping_coverage(candidate, covered_ranges, covered_whole)
+                omitted.append(candidate.chunk_id)
+                continue
         block = format_evidence_block(len(selected) + 1, candidate)
         cost = token_estimator(block)
         if used + cost > token_limit:
@@ -401,16 +434,9 @@ def pack_evidence(
             continue
         selected.append(candidate)
         used += cost
-        for mapping in candidate.mappings:
-            key = (candidate.source_version_id, mapping.passage_id)
-            if mapping.start_offset is None or mapping.end_offset is None:
-                covered_whole.add(key)
-            else:
-                covered_ranges.setdefault(key, []).append(
-                    (mapping.start_offset, mapping.end_offset)
-                )
+        _record_mapping_coverage(candidate, covered_ranges, covered_whole)
         if normalized:
-            seen_text[source_key] = [*known_texts, normalized]
+            seen_text.setdefault(source_key, []).append((normalized, len(selected) - 1))
     if not candidates:
         reason = "no_candidates"
     elif not selected:
