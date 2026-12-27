@@ -12,7 +12,10 @@ from typing import Any
 
 import httpx
 import pytest
+from pdf_fixtures import native_text_pdf
+from test_import_expiry import publish_import
 from test_replacement_safety import original as original
+from test_replacement_safety import upload
 
 from core.jobs.runner import PaidCallOutcomeUnknown
 from core.persistence.database import Database, DatabaseConfig
@@ -29,6 +32,7 @@ from core.providers.service import (
     ProviderSettingsUpdate,
 )
 from core.questions.answering import (
+    ANSWER_INSTRUCTIONS,
     ANSWER_RENDERING_VERSION,
     ANSWER_SCHEMA_VERSION,
     CANDIDATE_ANSWER_JSON_SCHEMA,
@@ -62,6 +66,7 @@ from core.questions.answering import (
 )
 from core.questions.budget import QuestionBudgetError
 from core.questions.citations import SavedPassageRef
+from core.questions.context import QuestionContextService
 from core.questions.conversations import ConversationStore, QuestionNotRetrievable
 from core.questions.execution import RunningQuestion
 from core.questions.retrieval import RetrievalCandidate, RetrievalResult, RetrievalSettings
@@ -238,6 +243,52 @@ def retrieval_result(
         index_version_ids=(pdf.index,),
     )
     return RetrievalResult(settings, candidates)
+
+
+def multi_source_retrieval(*sources: tuple[Any, Any]) -> RetrievalResult:
+    candidates: list[RetrievalCandidate] = []
+    for pdf, passage in sources:
+        chunk_id = new_id()
+        mapping = ChunkPassage(
+            chunk_id,
+            passage.id,
+            pdf.index,
+            pdf.item.source_id,
+            pdf.item.source_version_id,
+            pdf.extraction,
+            0,
+            None,
+            None,
+        )
+        candidates.append(
+            RetrievalCandidate(
+                pdf.item.source_id,
+                pdf.item.source_version_id,
+                pdf.index,
+                chunk_id,
+                "manifest-1",
+                passage.text,
+                (mapping,),
+                1,
+                None,
+                1.0,
+            )
+        )
+    settings = RetrievalSettings(
+        policy_version=1,
+        keyword_limit=50,
+        meaning_limit=50,
+        rrf_k=60,
+        keyword_weight=0.5,
+        meaning_weight=0.5,
+        result_limit=10,
+        representations=(),
+        manifest_id="manifest-1",
+        source_ids=tuple(pdf.item.source_id for pdf, _ in sources),
+        source_version_ids=tuple(pdf.item.source_version_id for pdf, _ in sources),
+        index_version_ids=tuple(pdf.index for pdf, _ in sources),
+    )
+    return RetrievalResult(settings, tuple(candidates))
 
 
 def request_kind(instructions: str) -> str:
@@ -602,6 +653,72 @@ async def test_generation_budget_failure_prevents_provider_call_and_save(store, 
 
 
 @async_test
+async def test_answer_packed_rechecks_request_budget_for_candidate_schema(store, original):
+    questions, _, _, attempt, running, pdf, passage = start_question(store, original)
+    retrieval = retrieval_result(pdf, passage)
+
+    def token_counter(text: str) -> int:
+        return 10_000 if "additionalProperties" in text else 10
+
+    def fail_responder(kind, _body, _number):
+        raise AssertionError(kind)
+
+    provider, requests = configured_provider(
+        store,
+        fail_responder,
+        context_limit=3_000,
+        token_counter=token_counter,
+    )
+    context = QuestionContextService(questions, provider)
+    packed = await context.assemble(
+        running.notebook_id,
+        running.attempt.conversation_id,
+        running.attempt.id,
+        owner_instance_id=running.attempt.owner_instance_id,
+        question_text=running.text,
+        retrieval=retrieval,
+        instructions=ANSWER_INSTRUCTIONS,
+        schema=None,
+        call_type="generation",
+    )
+    assert packed.budget.fits is True
+    service = QuestionAnswerService(questions, provider, context=context)
+    with pytest.raises(QuestionBudgetError) as failure:
+        await service.answer_packed(running, packed)
+    assert failure.value.code == "budget_exceeded"
+    assert requests == []
+    assert provider.usage() == ()
+    assert answer_count(store) == 0
+    assert not questions.load_attempt_status(
+        running.notebook_id, running.attempt.conversation_id, attempt.id
+    ).generation_started
+
+    def responder(kind, _body, _number):
+        if kind == "generation":
+            return candidate_json("no_answer")
+        raise AssertionError(kind)
+
+    normal_provider, normal_requests = configured_provider(store, responder)
+    normal_context = QuestionContextService(questions, normal_provider)
+    exact = await normal_context.assemble(
+        running.notebook_id,
+        running.attempt.conversation_id,
+        running.attempt.id,
+        owner_instance_id=running.attempt.owner_instance_id,
+        question_text=running.text,
+        retrieval=retrieval,
+        instructions=ANSWER_INSTRUCTIONS,
+        schema=CANDIDATE_ANSWER_JSON_SCHEMA,
+        call_type="generation",
+    )
+    checked = await QuestionAnswerService(
+        questions, normal_provider, context=normal_context
+    ).answer_packed(running, exact)
+    assert AnswerPayload.from_json(checked.payload_json).answer_coverage == "no_answer"
+    assert [request["kind"] for request in normal_requests] == ["generation"]
+
+
+@async_test
 async def test_full_answer_checks_support_and_handoff_records_exact_dependencies(store, original):
     questions, notebook, conversation, attempt, running, pdf, passage = start_question(
         store, original
@@ -721,6 +838,7 @@ async def test_valid_no_answer_saves_without_support_calls(store, original):
     assert [request["kind"] for request in requests] == ["generation"]
     payload = AnswerPayload.from_json(checked.payload_json)
     assert payload.answer_coverage == "no_answer"
+    assert NO_ANSWER_TEXT == "I couldn't find enough evidence to give a checked answer."
     assert payload.answer == NO_ANSWER_TEXT
     assert payload.claims == ()
     assert payload.caveats == (CAVEATS["no_answer"],)
@@ -894,6 +1012,42 @@ async def test_invalid_reference_fails_deterministic_check_without_support_call(
 
 
 @async_test
+async def test_known_reference_failures_are_recorded_before_malformed_checker(
+    store,
+    original,
+):
+    questions, _, _, attempt, running, pdf, passage = start_question(store, original)
+    retrieval = retrieval_result(pdf, passage)
+    valid_citation = passage_ref(pdf, passage)
+    missing_citation = replace(valid_citation, passage_id=new_id())
+
+    def responder(kind, _body, _number):
+        if kind == "generation":
+            return candidate_json(
+                "full",
+                claim_json("c1", "Valid reference.", valid_citation),
+                claim_json("c2", "Missing reference.", missing_citation),
+            )
+        if kind == "support_check":
+            return "not json"
+        raise AssertionError(kind)
+
+    provider, requests = configured_provider(store, responder)
+    with pytest.raises(SupportCheckError):
+        await QuestionAnswerService(questions, provider).answer_question(running, retrieval)
+    assert [request["kind"] for request in requests] == ["generation", "support_check"]
+    assert "citation_retry" not in {row.call_type for row in provider.usage()}
+    rows = failure_rows(store)
+    assert {(row["claim_id"], row["reason_code"]) for row in rows} == {
+        ("c1", REASON_SUPPORT_CHECK_INVALID),
+        ("c2", REASON_PASSAGE_NOT_FOUND),
+    }
+    assert {row["check_number"] for row in rows} == {1}
+    assert {row["attempt_id"] for row in rows} == {attempt.id}
+    assert answer_count(store) == 0
+
+
+@async_test
 async def test_support_check_preserves_conflicting_sources_and_uses_only_cited_text(
     store, original
 ):
@@ -926,6 +1080,108 @@ async def test_support_check_preserves_conflicting_sources_and_uses_only_cited_t
     assert payload.source_conflicts[0].text == "A conflicting claim."
     assert CAVEATS["source_conflicts"] in payload.caveats
     assert "Conversation state" not in requests[1]["input"]
+
+
+@async_test
+async def test_two_pdfs_conflicting_claim_preserves_both_citations(store, original):
+    notebook, client, first_pdf = original
+    second_content = native_text_pdf("A second source says the opposite about the result.")
+    second_pdf = publish_import(store, upload(client, notebook, second_content), second_content)
+    questions = ConversationStore(store)
+    conversation = questions.create_conversation(notebook, "Two PDFs")
+    conversation = questions.update_picker(
+        notebook,
+        conversation.id,
+        expected_revision=conversation.picker_revision,
+        source_ids=[first_pdf.item.source_id, second_pdf.item.source_id],
+    )
+    owner = f"core-{new_id()}"
+    selected = [
+        SelectedPdf(first_pdf.item.source_id, first_pdf.item.source_version_id),
+        SelectedPdf(second_pdf.item.source_id, second_pdf.item.source_version_id),
+    ]
+    attempt = questions.submit_question(
+        notebook,
+        conversation.id,
+        submission_id=new_id(),
+        owner_instance_id=owner,
+        text="Do the two PDFs agree?",
+        picker_revision=conversation.picker_revision,
+        selected=selected,
+    ).attempt
+    assert questions.begin_attempt(notebook, conversation.id, attempt.id, owner_instance_id=owner)
+    saved, selection = questions.load_attempt(notebook, conversation.id, attempt.id)
+    running = RunningQuestion(saved, notebook, "Do the two PDFs agree?", selection, questions)
+    first_passage = store.load_extraction_report(first_pdf.extraction).passages[0]
+    second_passage = store.load_extraction_report(second_pdf.extraction).passages[0]
+    first_ref = SavedPassageRef(
+        first_pdf.item.source_id,
+        first_pdf.item.source_version_id,
+        first_passage.id,
+    )
+    second_ref = SavedPassageRef(
+        second_pdf.item.source_id,
+        second_pdf.item.source_version_id,
+        second_passage.id,
+    )
+    retrieval = multi_source_retrieval(
+        (first_pdf, first_passage),
+        (second_pdf, second_passage),
+    )
+
+    def responder(kind, body, _number):
+        if kind == "generation":
+            assert first_passage.text in body["input"]
+            assert second_passage.text in body["input"]
+            return candidate_json(
+                "full",
+                claim_json("c1", "The two sources disagree.", first_ref, second_ref),
+            )
+        if kind == "support_check":
+            assert first_passage.text in body["input"]
+            assert second_passage.text in body["input"]
+            return support_json("conflicting")
+        raise AssertionError(kind)
+
+    provider, requests = configured_provider(store, responder)
+    checked = await QuestionAnswerService(questions, provider).answer_question(running, retrieval)
+    assert [request["kind"] for request in requests] == ["generation", "support_check"]
+    payload = AnswerPayload.from_json(checked.payload_json)
+    assert payload.claims[0].support == "conflicting"
+    assert payload.claims[0].citations == (first_ref, second_ref)
+    assert len(payload.source_conflicts) == 1
+    assert payload.source_conflicts[0].citations == (first_ref, second_ref)
+    assert checked.citations == (first_ref, second_ref)
+    saved_answer = questions.complete_checked_answer(
+        notebook,
+        conversation.id,
+        owner_instance_id=owner,
+        answer=checked,
+    )
+    assert saved_answer is not None
+    with store.database.connect() as connection:
+        citation_rows = connection.execute(
+            """SELECT source_id,source_version_id,passage_id,start_offset,end_offset
+               FROM qa_answer_citations ORDER BY ordinal"""
+        ).fetchall()
+        assert [tuple(row) for row in citation_rows] == [
+            (first_ref.source_id, first_ref.source_version_id, first_ref.passage_id, None, None),
+            (
+                second_ref.source_id,
+                second_ref.source_version_id,
+                second_ref.passage_id,
+                None,
+                None,
+            ),
+        ]
+        used = connection.execute(
+            "SELECT source_id,source_version_id FROM qa_used_versions WHERE attempt_id=?",
+            (attempt.id,),
+        ).fetchall()
+        assert {(row[0], row[1]) for row in used} == {
+            (first_ref.source_id, first_ref.source_version_id),
+            (second_ref.source_id, second_ref.source_version_id),
+        }
 
 
 @async_test
@@ -1579,6 +1835,9 @@ async def test_stage_admission_guards_require_owner_stage_and_current_sources(st
     owner = attempt.owner_instance_id
     reference = passage_ref(pdf, passage)
     with store._transaction() as connection:
+        assert not questions.admit_generation_retry(
+            connection, notebook, conversation.id, attempt.id, owner_instance_id=owner
+        )
         assert not questions.admit_format_repair(
             connection, notebook, conversation.id, attempt.id, owner_instance_id=owner
         )
@@ -1596,6 +1855,12 @@ async def test_stage_admission_guards_require_owner_stage_and_current_sources(st
         passages=(reference,),
     )
     with store._transaction() as connection:
+        assert questions.admit_generation_retry(
+            connection, notebook, conversation.id, attempt.id, owner_instance_id=owner
+        )
+        assert not questions.admit_generation_retry(
+            connection, notebook, conversation.id, attempt.id, owner_instance_id="wrong"
+        )
         assert questions.admit_format_repair(
             connection, notebook, conversation.id, attempt.id, owner_instance_id=owner
         )
@@ -1607,6 +1872,9 @@ async def test_stage_admission_guards_require_owner_stage_and_current_sources(st
         )
     assert questions.begin_checking(notebook, conversation.id, attempt.id, owner_instance_id=owner)
     with store._transaction() as connection:
+        assert not questions.admit_generation_retry(
+            connection, notebook, conversation.id, attempt.id, owner_instance_id=owner
+        )
         assert not questions.admit_format_repair(
             connection, notebook, conversation.id, attempt.id, owner_instance_id=owner
         )
@@ -1621,6 +1889,9 @@ async def test_stage_admission_guards_require_owner_stage_and_current_sources(st
         )
     store.trash_source(pdf.item.source_id, "2099-01-01T00:00:00.000000Z")
     with store._transaction() as connection:
+        assert not questions.admit_generation_retry(
+            connection, notebook, conversation.id, attempt.id, owner_instance_id=owner
+        )
         assert not questions.admit_support_check(
             connection, notebook, conversation.id, attempt.id, owner_instance_id=owner
         )
@@ -1628,6 +1899,141 @@ async def test_stage_admission_guards_require_owner_stage_and_current_sources(st
             connection, notebook, conversation.id, attempt.id, owner_instance_id=owner
         )
     assert running.attempt.id == attempt.id
+
+
+@async_test
+async def test_generation_retry_after_503_rechecks_admission_and_succeeds(store, original):
+    questions, notebook, conversation, attempt, running, pdf, passage = start_question(
+        store, original
+    )
+    retrieval = retrieval_result(pdf, passage)
+    generation_attempts = {"count": 0}
+
+    def responder(kind, _body, _number):
+        if kind == "generation":
+            generation_attempts["count"] += 1
+            if generation_attempts["count"] == 1:
+                return httpx.Response(
+                    503,
+                    headers={"retry-after": "0"},
+                    json={"error": {"message": "controlled unavailable"}},
+                )
+            return candidate_json("no_answer")
+        raise AssertionError(kind)
+
+    provider, requests = configured_provider(store, responder)
+    update_provider_policy(store, "generation", attempts=2)
+    checked = await QuestionAnswerService(questions, provider).answer_question(running, retrieval)
+    assert [request["kind"] for request in requests] == ["generation", "generation"]
+    assert generation_attempts["count"] == 2
+    usage = provider.usage()
+    assert len(usage) == 1
+    assert (usage[0].call_type, usage[0].outcome, usage[0].parent_request_id) == (
+        "generation",
+        "completed",
+        attempt.id,
+    )
+    assert AnswerPayload.from_json(checked.payload_json).answer_coverage == "no_answer"
+    saved = questions.complete_checked_answer(
+        notebook,
+        conversation.id,
+        owner_instance_id=attempt.owner_instance_id,
+        answer=checked,
+    )
+    assert saved is not None
+    assert failure_rows(store) == []
+
+
+@pytest.mark.parametrize("invalidation", ["stop", "source_trash"])
+@async_test
+async def test_generation_retry_rechecks_admission_after_backoff(
+    store, original, monkeypatch, invalidation
+):
+    questions, _, _, attempt, running, pdf, passage = start_question(store, original)
+    retrieval = retrieval_result(pdf, passage)
+    backoff_started = asyncio.Event()
+    backoff_release = asyncio.Event()
+
+    async def paused_wait(_delay, _deadline):
+        backoff_started.set()
+        await backoff_release.wait()
+
+    monkeypatch.setattr("core.providers.gemini._wait_before_retry", paused_wait)
+    generation_attempts = {"count": 0}
+
+    def responder(kind, _body, _number):
+        if kind == "generation":
+            generation_attempts["count"] += 1
+            return httpx.Response(
+                503,
+                headers={"retry-after": "0"},
+                json={"error": {"message": "controlled unavailable"}},
+            )
+        raise AssertionError(kind)
+
+    provider, requests = configured_provider(store, responder)
+    update_provider_policy(store, "generation", attempts=2)
+    task = asyncio.create_task(
+        QuestionAnswerService(questions, provider).answer_question(running, retrieval)
+    )
+    await asyncio.wait_for(backoff_started.wait(), 5)
+    if invalidation == "stop":
+        assert (
+            questions.stop_attempt(
+                running.notebook_id,
+                running.attempt.conversation_id,
+                attempt.id,
+            ).status
+            == "stopped"
+        )
+    else:
+        store.trash_source(pdf.item.source_id, "2099-01-01T00:00:00.000000Z")
+    backoff_release.set()
+    with pytest.raises(QuestionNotRetrievable):
+        await asyncio.wait_for(task, 5)
+    assert [request["kind"] for request in requests] == ["generation"]
+    assert generation_attempts["count"] == 1
+    usage = provider.usage()
+    assert len(usage) == 1
+    assert (usage[0].call_type, usage[0].outcome, usage[0].error_code) == (
+        "generation",
+        "failed",
+        "question_call_not_admitted",
+    )
+    assert failure_rows(store) == []
+    assert answer_count(store) == 0
+
+
+@async_test
+async def test_generation_read_timeout_outcome_unknown_is_not_replayed(store, original):
+    questions, _, _, attempt, running, pdf, passage = start_question(store, original)
+    retrieval = retrieval_result(pdf, passage)
+    generation_attempts = {"count": 0}
+
+    def responder(kind, _body, _number):
+        if kind == "generation":
+            generation_attempts["count"] += 1
+            raise httpx.ReadTimeout("controlled read timeout")
+        raise AssertionError(kind)
+
+    provider, requests = configured_provider(store, responder)
+    update_provider_policy(store, "generation", attempts=2)
+    with pytest.raises(PaidCallOutcomeUnknown):
+        await QuestionAnswerService(questions, provider).answer_question(running, retrieval)
+    assert [request["kind"] for request in requests] == ["generation"]
+    assert generation_attempts["count"] == 1
+    usage = provider.usage()
+    assert len(usage) == 1
+    assert (usage[0].call_type, usage[0].outcome, usage[0].error_code) == (
+        "generation",
+        "unknown",
+        "paid_outcome_unknown",
+    )
+    assert questions.load_attempt_status(
+        running.notebook_id, running.attempt.conversation_id, attempt.id
+    ).generation_started
+    assert failure_rows(store) == []
+    assert answer_count(store) == 0
 
 
 @async_test

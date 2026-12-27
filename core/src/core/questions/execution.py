@@ -97,6 +97,13 @@ class RunningQuestion:
             history_answer_ids=history_answer_ids,
             history_context_id=history_context_id,
         )
+        retry_admit = partial(
+            self._store.admit_generation_retry,
+            notebook_id=self.notebook_id,
+            conversation_id=self.attempt.conversation_id,
+            attempt_id=self.attempt.id,
+            owner_instance_id=self.attempt.owner_instance_id,
+        )
         return await provider.complete(
             "generation",
             instructions=instructions,
@@ -106,6 +113,8 @@ class RunningQuestion:
             max_output_tokens=max_output_tokens,
             parent_request_id=self.attempt.id,
             admit=admit,
+            recheck_admission=True,
+            retry_admit=retry_admit,
         )
 
     async def repair_format_with_provider(

@@ -283,11 +283,14 @@ class ProviderService:
         parent_request_id: str | None = None,
         admit: Callable[[sqlite3.Connection], bool] | None = None,
         recheck_admission: bool = False,
+        retry_admit: Callable[[sqlite3.Connection], bool] | None = None,
     ) -> ProviderCallResult:
         if call_type not in CALL_TYPES:
             raise ValueError("unsupported model call type")
         if recheck_admission and admit is None:
             raise ValueError("admission rechecks require an admission guard")
+        if retry_admit is not None and (not recheck_admission or admit is None):
+            raise ValueError("retry admission requires an admission guard and rechecks")
         if model is not None and (not isinstance(model, str) or not model.strip()):
             raise ValueError("model must not be empty")
         settings = self._load_or_default()
@@ -343,9 +346,10 @@ class ProviderService:
         else:
             await self._record_admitted_call(usage, admit)
             if recheck_admission:
+                retry_guard = admit if retry_admit is None else retry_admit
 
                 async def check_retry_admission() -> None:
-                    admitted = await _write_usage(partial(self._store.check_admission, admit))
+                    admitted = await _write_usage(partial(self._store.check_admission, retry_guard))
                     if not admitted:
                         raise ProviderFailure(
                             "question_call_not_admitted",

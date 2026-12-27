@@ -496,6 +496,25 @@ class ConversationStore:
             return False
         return True
 
+    def admit_generation_retry(
+        self,
+        connection: sqlite3.Connection,
+        notebook_id: str,
+        conversation_id: str,
+        attempt_id: str,
+        *,
+        owner_instance_id: str,
+    ) -> bool:
+        """Recheck a generation retry after backoff while generation remains current."""
+        return self._admit_stage_question(
+            connection,
+            notebook_id,
+            conversation_id,
+            attempt_id,
+            owner_instance_id,
+            require_checking=False,
+        )
+
     def admit_format_repair(
         self,
         connection: sqlite3.Connection,
