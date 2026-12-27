@@ -1141,10 +1141,13 @@ def test_count_tokens_uses_generation_model_and_requires_a_key(
 
     assert count == 12
     assert seen["path"] == f"/v1beta/models/{DEFAULT_GENERATION_MODEL}:countTokens"
-    text = seen["body"]["contents"][0]["parts"][0]["text"]
-    assert "Use evidence." in text
-    assert "Question" in text
-    assert '{"required":["answer"],"type":"object"}' in text
+    request = seen["body"]["generateContentRequest"]
+    assert request["model"] == f"models/{DEFAULT_GENERATION_MODEL}"
+    assert request["systemInstruction"]["parts"][0]["text"] == "Use evidence."
+    assert request["contents"][0]["parts"] == [
+        {"text": "Question"},
+        {"text": '{"required":["answer"],"type":"object"}'},
+    ]
 
 
 def test_available_models_persists_limits_and_call_budget_defaults(

@@ -41,6 +41,7 @@ from core.questions.context import (
     ConversationState,
     QuestionContextError,
     QuestionContextService,
+    format_evidence_block,
     format_request_input,
     history_message_item,
     pack_evidence,
@@ -176,8 +177,12 @@ def configured_provider(
         if request.url.path.endswith(":countTokens"):
             if fail_count:
                 return httpx.Response(503, json={"error": {"message": "controlled unavailable"}})
-            body = json.loads(request.content)
-            text = body["contents"][0]["parts"][0]["text"]
+            body = json.loads(request.content)["generateContentRequest"]
+            sections = [part["text"] for part in body["contents"][0]["parts"]]
+            instruction = body.get("systemInstruction")
+            if instruction is not None:
+                sections.insert(0, instruction["parts"][0]["text"])
+            text = "\n\n".join(sections)
             return httpx.Response(200, json={"totalTokens": token_counter(text)})
         if request.url.path.endswith("/interactions"):
             body = json.loads(request.content)
@@ -319,16 +324,46 @@ def test_pack_evidence_skips_nonfitting_candidates_and_preserves_mappings():
     second = candidate("four five six", chunk_id="c2", passage_id="p2")
     third = candidate("small", chunk_id="c3", passage_id="p3")
 
+    def word_tokens(text: str) -> int:
+        return len(text.split())
+
+    first_cost = word_tokens(format_evidence_block(1, first))
+    second_cost = word_tokens(format_evidence_block(2, second))
+    third_cost = word_tokens(format_evidence_block(2, third))
+    token_limit = first_cost + third_cost
+    assert token_limit < first_cost + second_cost
+
     selected, omitted, reason = pack_evidence(
         (first, second, third),
-        token_limit=4,
-        token_estimator=lambda text: len(text.split()),
+        token_limit=token_limit,
+        token_estimator=word_tokens,
     )
 
     assert [item.chunk_id for item in selected] == ["c1", "c3"]
     assert omitted == ("c2",)
     assert reason is None
     assert selected[0].mappings == first.mappings
+
+
+def test_pack_evidence_counts_formatted_evidence_headers_against_the_cap():
+    only = candidate("tiny", chunk_id="c1", passage_id="p1")
+
+    def word_tokens(text: str) -> int:
+        return len(text.split())
+
+    text_cost = word_tokens(only.text)
+    block_cost = word_tokens(format_evidence_block(1, only))
+    assert block_cost > text_cost
+
+    selected, omitted, reason = pack_evidence(
+        (only,),
+        token_limit=text_cost,
+        token_estimator=word_tokens,
+    )
+
+    assert selected == ()
+    assert omitted == ("c1",)
+    assert reason == "no_evidence_fit_budget"
 
 
 def test_pack_evidence_deduplicates_only_within_a_source_version():

@@ -269,14 +269,21 @@ class GeminiClient:
         attempts: int = 1,
         deadline_seconds: float | None = None,
     ) -> int:
-        sections = [input_text if not instructions else f"{instructions}\n\n{input_text}"]
+        parts: list[dict[str, str]] = [{"text": input_text}]
         if schema is not None:
-            sections.append(json.dumps(schema, sort_keys=True, separators=(",", ":")))
-        text = "\n\n".join(sections)
+            # countTokens ignores JSON schemas in generationConfig, so include the
+            # canonical schema as an explicit input part to keep it in the budget.
+            parts.append({"text": json.dumps(schema, sort_keys=True, separators=(",", ":"))})
+        request: dict[str, Any] = {
+            "model": f"models/{model}",
+            "contents": [{"role": "user", "parts": parts}],
+        }
+        if instructions:
+            request["systemInstruction"] = {"parts": [{"text": instructions}]}
         try:
             data = await self._post_with_retries(
                 f"/models/{model}:countTokens",
-                {"contents": [{"parts": [{"text": text}]}]},
+                {"generateContentRequest": request},
                 timeout_seconds=timeout_seconds,
                 attempts=attempts,
                 deadline_seconds=deadline_seconds,
