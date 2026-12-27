@@ -1,6 +1,7 @@
 export interface PdfFixture {
   filename: string;
   kind: "text" | "search-text" | "raster" | "invalid";
+  variant?: number;
 }
 
 // Self-contained so the same function can construct the File inside the webview.
@@ -35,7 +36,8 @@ export function pdfFixtureBytes(fixture: PdfFixture): Uint8Array {
       `<< /Type /XObject /Subtype /Image /Width 512 /Height 512 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length ${image.length} /Filter /ASCIIHexDecode >>\nstream\n${image}\nendstream`,
     ];
   }
-  let body = "%PDF-1.4\n";
+  // Changing the filename alone still imports the same bytes into a notebook.
+  let body = fixture.variant === undefined ? "%PDF-1.4\n" : `%PDF-1.4\n% Native fixture ${fixture.variant}\n`;
   const offsets = [0];
   objects.forEach((object, index) => {
     offsets.push(body.length);
