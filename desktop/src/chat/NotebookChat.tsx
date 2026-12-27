@@ -77,6 +77,7 @@ export function NotebookChat({ chat, connection, notebookId, active, onImport, o
     loadingHistory={Boolean(thread && (thread.reading || !thread.saved && !thread.error))}
     attachments={{
       sources: thread?.saved ? chat.options : [], selected: chat.selected, onSelectionChange: chat.changeAttachment,
+      onRemoveUnavailable: chat.removeUnavailable,
       onImport: onImport && thread?.saved ? () => onImport(thread.address) : undefined,
     }}
     emptyMessage={book.error || thread?.error ? "Chat could not load all saved data."

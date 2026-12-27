@@ -384,6 +384,35 @@ it("does not overwrite a newer picker restored while an older save is still pend
   expect(savePicker).toHaveBeenCalledTimes(1);
 });
 
+it("removes multiple inaccessible PDF choices in one explicit write while keeping ready choices", async () => {
+  const saved = { ...firstThread, picker_revision: 4 };
+  vi.mocked(listNotebookSources).mockResolvedValue([source]);
+  vi.mocked(listReadyQuestionPdfs).mockResolvedValue([readyPdf]);
+  vi.mocked(listConversations).mockResolvedValue([saved]);
+  vi.mocked(openConversation).mockResolvedValue(savedChat(saved, ["missing-1", source.id, "missing-2"]));
+  vi.mocked(savePicker).mockImplementation(async (_connection, _address, picker) => {
+    if (picker.source_ids.some(id => id.startsWith("missing-"))) {
+      throw new CoreApiError("/picker", 400, { detail: "A picker source is not an accessible PDF in this notebook." });
+    }
+    return { ...saved, picker_revision: 5 };
+  });
+  render(<App />);
+  await showChat();
+  const remove = await screen.findByRole("button", { name: "Remove unavailable PDFs" });
+  const draft = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message Corpi" });
+  fireEvent.change(draft, { target: { value: "Keep the other PDF" } });
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Send" }).disabled).toBe(true);
+  expect(savePicker).not.toHaveBeenCalled();
+  fireEvent.click(remove);
+  await waitFor(() => expect(screen.getByRole<HTMLButtonElement>("button", { name: "Send" }).disabled).toBe(false));
+  expect(savePicker).toHaveBeenCalledExactlyOnceWith(connection, { notebookId: notebook.id, conversationId: firstThread.id },
+    { expected_revision: 4, source_ids: [source.id] });
+  const chips = screen.getByRole("list", { name: "Attached PDFs" });
+  expect(within(chips).queryAllByText("Unavailable PDF")).toHaveLength(0);
+  expect(within(chips).getByText("Field report")).toBeTruthy();
+  expect(draft.value).toBe("Keep the other PDF");
+});
+
 const acceptedQuestion: AttemptStatus = {
   id: "attempt-1", conversation_id: firstThread.id, question_message_id: `message-${firstThread.id}`,
   status: "accepted", reason_code: null, generation_started: false, checking_started: false,

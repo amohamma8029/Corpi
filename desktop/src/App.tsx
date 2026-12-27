@@ -119,7 +119,8 @@ export function App() {
   const acquisitionIdRef = useRef("");
   const uploadOperation = useRef<object | null>(null);
   const cancelledAcquisitions = useRef(new Set<string>());
-  const chat = useNotebookChat(connection, currentNotebook, selectedNotebookId, view === "chat", sources, searchInvalidation);
+  const chat = useNotebookChat(connection, currentNotebook, selectedNotebookId, view === "chat",
+    sources, !notebookLoading && !notebookLoadFailed, searchInvalidation);
   const loadPdf = useCallback((source: string, file: string, signal: AbortSignal) => {
     if (!connection) return Promise.reject(new Error("No notebook connection."));
     const sourceId = encodeURIComponent(source);
