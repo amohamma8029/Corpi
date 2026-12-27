@@ -399,6 +399,7 @@ def _citation_payload(reference: SavedPassageRef) -> dict[str, Any]:
 
 
 def _parse_citation(value: object, location: str, errors: list[str]) -> SavedPassageRef | None:
+    error_count = len(errors)
     if not isinstance(value, dict):
         errors.append(f"{location} must be an object")
         return None
@@ -416,9 +417,9 @@ def _parse_citation(value: object, location: str, errors: list[str]) -> SavedPas
             errors.append(f"{location}.{field} must be a bounded non-empty string")
         else:
             identifiers[field] = raw
-    raw_range = value.get("text_range")
     text_range: tuple[int, int] | None = None
-    if raw_range is not None:
+    if "text_range" in value:
+        raw_range = value["text_range"]
         if (
             not isinstance(raw_range, (list, tuple))
             or len(raw_range) != 2
@@ -427,9 +428,7 @@ def _parse_citation(value: object, location: str, errors: list[str]) -> SavedPas
             errors.append(f"{location}.text_range must be a pair of integers")
         else:
             text_range = (raw_range[0], raw_range[1])
-    if len(identifiers) != 3 or (
-        "text_range" in value and raw_range is not None and text_range is None
-    ):
+    if len(errors) != error_count or len(identifiers) != 3:
         return None
     return SavedPassageRef(
         identifiers["source_id"],
@@ -693,6 +692,12 @@ def _parse_source_conflicts(
                 "answer_payload_invalid", "A saved source conflict does not match its claim."
             )
         conflicts.append(conflict)
+    conflicting_claims = {claim.claim_id for claim in claims if claim.support == "conflicting"}
+    if {conflict.claim_id for conflict in conflicts} != conflicting_claims:
+        raise AnswerPayloadError(
+            "answer_payload_invalid",
+            "Saved source conflicts do not match the conflicting claims.",
+        )
     return tuple(conflicts)
 
 
@@ -903,17 +908,22 @@ class QuestionAnswerService:
             )
         budget = packed.budget.require_fit()
         candidate = await self._generate_candidate(question, packed, budget.model, should_stop)
+        self._check_stop(should_stop)
         if not await question.begin_checking():
             raise QuestionNotRetrievable("question_not_running")
+        self._check_stop(should_stop)
         initial = await self._check_candidate(
             question, packed, candidate, check_number=1, should_stop=should_stop
         )
+        self._check_stop(should_stop)
         if not initial.has_failures:
             return self._finalize(question, packed, candidate, initial, fallback=False)
         retry = await self._retry_citations(question, packed, initial, should_stop=should_stop)
+        self._check_stop(should_stop)
         retried = await self._check_candidate(
             question, packed, retry, check_number=2, should_stop=should_stop
         )
+        self._check_stop(should_stop)
         if not retried.has_failures:
             return self._finalize(question, packed, retry, retried, fallback=False)
         return self._finalize(question, packed, retry, retried, fallback=True)
@@ -957,7 +967,9 @@ class QuestionAnswerService:
         *,
         should_stop: Callable[[], bool],
     ) -> CandidateAnswer:
+        self._check_stop(should_stop)
         await self._ensure_running(question)
+        self._check_stop(should_stop)
         repair_input = _format_repair_input(output_text, errors)
         report = await self.budget.require_fit(
             "format_repair",
@@ -981,12 +993,14 @@ class QuestionAnswerService:
             raise
         self._check_stop(should_stop)
         try:
-            return parse_candidate_answer(result.output_text)
+            candidate = parse_candidate_answer(result.output_text)
         except CandidateAnswerError:
             raise QuestionAnswerError(
                 "answer_format_invalid",
                 "The model response could not be repaired into the required answer format.",
             ) from None
+        self._check_stop(should_stop)
+        return candidate
 
     async def _check_candidate(
         self,
@@ -999,6 +1013,7 @@ class QuestionAnswerService:
     ) -> _CandidateCheck:
         self._check_stop(should_stop)
         await self._ensure_running(question)
+        self._check_stop(should_stop)
         selection = {
             (pdf.source_id, pdf.source_version_id): pdf.extraction_version_id
             for pdf in question.selection
@@ -1006,6 +1021,7 @@ class QuestionAnswerService:
         selected_sources = {source_id for source_id, _ in selection}
         evidence_index = self._evidence_index(question, packed)
         passages = await self._load_candidate_passages(question, candidate)
+        self._check_stop(should_stop)
         reference_checks: list[
             tuple[CandidateClaim, str | None, tuple[_ResolvedCitation, ...]]
         ] = []
@@ -1056,6 +1072,7 @@ class QuestionAnswerService:
                     should_stop=should_stop,
                 )
             results.append(_ClaimCheck(claim, support, True, failure_reason, resolved))
+        self._check_stop(should_stop)
         return _CandidateCheck(candidate, tuple(results))
 
     def _evidence_index(
@@ -1117,7 +1134,9 @@ class QuestionAnswerService:
         check_number: int,
         should_stop: Callable[[], bool],
     ) -> str:
+        self._check_stop(should_stop)
         await self._ensure_running(question)
+        self._check_stop(should_stop)
         input_text = _format_support_check_input(claim, resolved)
         report = await self.budget.require_fit(
             "support_check",
@@ -1161,7 +1180,7 @@ class QuestionAnswerService:
             raise
         self._check_stop(should_stop)
         try:
-            return parse_support_check(result.output_text)
+            support = parse_support_check(result.output_text)
         except SupportCheckError:
             await self._record_failure(
                 question,
@@ -1173,6 +1192,8 @@ class QuestionAnswerService:
                 should_stop=should_stop,
             )
             raise
+        self._check_stop(should_stop)
+        return support
 
     async def _retry_citations(
         self,
@@ -1182,7 +1203,9 @@ class QuestionAnswerService:
         *,
         should_stop: Callable[[], bool],
     ) -> CandidateAnswer:
+        self._check_stop(should_stop)
         await self._ensure_running(question)
+        self._check_stop(should_stop)
         failures = initial.failed_claims
         retry_input = _format_citation_retry_input(packed, initial.candidate, failures)
         report = await self.budget.require_fit(
@@ -1230,7 +1253,7 @@ class QuestionAnswerService:
             raise
         self._check_stop(should_stop)
         try:
-            return parse_candidate_answer(result.output_text, candidate_id=retry_candidate_id)
+            candidate = parse_candidate_answer(result.output_text, candidate_id=retry_candidate_id)
         except CandidateAnswerError:
             for failure in failures:
                 await self._record_failure(
@@ -1246,6 +1269,8 @@ class QuestionAnswerService:
                 "answer_format_invalid",
                 "The citation retry response did not match the required answer format.",
             ) from None
+        self._check_stop(should_stop)
+        return candidate
 
     async def _record_failure(
         self,

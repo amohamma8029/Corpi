@@ -451,6 +451,26 @@ def test_candidate_answer_schema_is_strict_and_versioned():
                 ],
             }
         ),
+        json.dumps(
+            {
+                "schema_version": 1,
+                "answer_coverage": "full",
+                "claims": [
+                    {
+                        "claim_id": "c1",
+                        "text": "Claim.",
+                        "citations": [
+                            {
+                                "source_id": "source-1",
+                                "source_version_id": "version-1",
+                                "passage_id": "passage-1",
+                                "text_range": None,
+                            }
+                        ],
+                    }
+                ],
+            }
+        ),
         candidate_json(
             "full",
             {
@@ -512,6 +532,19 @@ def test_answer_payload_round_trip_rejects_unsupported_versions_and_corruption()
     assert payload.claims[0].support == "fully_supported"
     assert payload.source_conflicts[0].claim_id == "c2"
 
+    claim_citation_extra = json.loads(json.dumps(raw))
+    claim_citation_extra["claims"][0]["citations"][0]["extra"] = True
+    conflict_citation_extra = json.loads(json.dumps(raw))
+    conflict_citation_extra["source_conflicts"][0]["citations"][0]["extra"] = True
+    missing_conflict = {
+        "schema_version": 1,
+        "rendering_version": 1,
+        "answer_coverage": "full",
+        "answer": "First claim.",
+        "claims": [{**claims[0], "support": "conflicting"}],
+        "caveats": [],
+        "source_conflicts": [],
+    }
     invalid = (
         {**raw, "schema_version": 2},
         {**raw, "rendering_version": 2},
@@ -520,14 +553,19 @@ def test_answer_payload_round_trip_rejects_unsupported_versions_and_corruption()
         {**raw, "claims": [claims[0]], "source_conflicts": raw["source_conflicts"]},
         {**raw, "extra": True},
         {**raw, "answer_coverage": "no_answer"},
+        claim_citation_extra,
+        conflict_citation_extra,
+        missing_conflict,
     )
     for index, value in enumerate(invalid):
         with pytest.raises(AnswerPayloadError) as error:
             AnswerPayload.from_payload(value)
         if index == 0:
             assert error.value.code == "unsupported_answer_schema"
-        if index == 1:
+        elif index == 1:
             assert error.value.code == "unsupported_rendering_version"
+        else:
+            assert error.value.code == "answer_payload_invalid"
 
 
 def test_support_check_schema_accepts_only_the_four_labels():
@@ -1431,6 +1469,82 @@ async def test_support_retry_rechecks_admission_after_backoff(
     assert usage.outcome == "failed"
     assert usage.error_code == "question_call_not_admitted"
     assert failure_rows(store) == []
+    assert answer_count(store) == 0
+
+
+@async_test
+async def test_stop_signal_during_candidate_lifecycle_check_prevents_answer_return(
+    store, original, monkeypatch
+):
+    questions, _, _, _, running, pdf, passage = start_question(store, original)
+    retrieval = retrieval_result(pdf, passage)
+    stopped = {"value": False}
+    armed = {"value": False}
+    original_load = questions.load_retrieval_selection
+
+    def load_and_stop(*args, **kwargs):
+        result = original_load(*args, **kwargs)
+        if armed["value"]:
+            stopped["value"] = True
+        return result
+
+    monkeypatch.setattr(questions, "load_retrieval_selection", load_and_stop)
+
+    def responder(kind, _body, _number):
+        if kind == "generation":
+            armed["value"] = True
+            return candidate_json("no_answer")
+        raise AssertionError(kind)
+
+    provider, requests = configured_provider(store, responder)
+    with pytest.raises(asyncio.CancelledError):
+        await QuestionAnswerService(questions, provider).answer_question(
+            running, retrieval, should_stop=lambda: stopped["value"]
+        )
+    assert [request["kind"] for request in requests] == ["generation"]
+    assert failure_rows(store) == []
+    assert answer_count(store) == 0
+
+
+@async_test
+async def test_stop_signal_after_failure_record_prevents_retry_preflight(
+    store, original, monkeypatch
+):
+    questions, _, _, _, running, pdf, passage = start_question(store, original)
+    retrieval = retrieval_result(pdf, passage)
+    cited = passage_ref(pdf, passage)
+    stopped = {"value": False}
+    count_instructions: list[str] = []
+    original_record = questions.record_citation_check_failure
+
+    def record_and_stop(*args, **kwargs):
+        recorded = original_record(*args, **kwargs)
+        stopped["value"] = True
+        return recorded
+
+    monkeypatch.setattr(questions, "record_citation_check_failure", record_and_stop)
+
+    def on_count(body):
+        parts = body.get("systemInstruction", {}).get("parts", [])
+        if parts:
+            count_instructions.append(parts[0].get("text", ""))
+
+    def responder(kind, _body, _number):
+        if kind == "generation":
+            return candidate_json("full", claim_json("c1", "Checked claim.", cited))
+        if kind == "support_check":
+            return support_json("unsupported")
+        raise AssertionError(kind)
+
+    provider, requests = configured_provider(store, responder, on_count=on_count)
+    with pytest.raises(asyncio.CancelledError):
+        await QuestionAnswerService(questions, provider).answer_question(
+            running, retrieval, should_stop=lambda: stopped["value"]
+        )
+    assert [request["kind"] for request in requests] == ["generation", "support_check"]
+    assert all("Citation retry schema" not in text for text in count_instructions)
+    rows = failure_rows(store)
+    assert len(rows) == 1 and rows[0]["check_number"] == 1
     assert answer_count(store) == 0
 
 
