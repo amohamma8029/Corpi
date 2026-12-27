@@ -124,7 +124,9 @@ class RequestBudget:
                 "The provider could not count tokens for this request.",
             ) from error
         total = input_tokens + output + margin
-        fits = total <= limits.input_token_limit
+        fits = total <= limits.input_token_limit and (
+            limits.output_token_limit is None or output <= limits.output_token_limit
+        )
         return BudgetReport(
             schema_version=BUDGET_SCHEMA_VERSION,
             call_type=call_type,

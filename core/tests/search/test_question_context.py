@@ -79,6 +79,8 @@ def candidate(
     source_version_id: str = "version-1",
     passage_id: str = "passage-1",
     index_version_id: str = "index-1",
+    start_offset: int | None = None,
+    end_offset: int | None = None,
 ) -> RetrievalCandidate:
     mapping = ChunkPassage(
         chunk_id,
@@ -88,8 +90,8 @@ def candidate(
         source_version_id,
         "extraction-1",
         0,
-        None,
-        None,
+        start_offset,
+        end_offset,
     )
     return RetrievalCandidate(
         source_id,
@@ -146,6 +148,8 @@ def configured_provider(
     token_counter=lambda text: len(text.split()),
     summary_builder=summary_from_request,
     on_summary=None,
+    on_summary_attempt=None,
+    on_count=None,
     fail_count: bool = False,
     summary_failures: int = 0,
     summary_timeout: bool = False,
@@ -178,6 +182,8 @@ def configured_provider(
             if fail_count:
                 return httpx.Response(503, json={"error": {"message": "controlled unavailable"}})
             body = json.loads(request.content)["generateContentRequest"]
+            if on_count is not None:
+                on_count(body)
             sections = [part["text"] for part in body["contents"][0]["parts"]]
             instruction = body.get("systemInstruction")
             if instruction is not None:
@@ -188,6 +194,8 @@ def configured_provider(
             body = json.loads(request.content)
             if body["system_instruction"].startswith("Summarize older messages"):
                 calls["summary_http"] += 1
+                if on_summary_attempt is not None:
+                    on_summary_attempt(calls["summary_http"], body)
                 if summary_timeout:
                     raise httpx.ReadTimeout("controlled summary timeout", request=request)
                 if calls["summary_http"] <= summary_failures:
@@ -392,6 +400,78 @@ def test_pack_evidence_deduplicates_only_within_a_source_version():
 
     assert [item.chunk_id for item in selected] == ["c1", "c5"]
     assert omitted == ("c2", "c3", "c4")
+    assert reason is None
+
+
+def test_pack_evidence_preserves_new_passage_range_coverage():
+    disjoint_first = candidate(
+        "alpha",
+        chunk_id="c1",
+        passage_id="p1",
+        start_offset=0,
+        end_offset=100,
+    )
+    disjoint_second = candidate(
+        "beta",
+        chunk_id="c2",
+        passage_id="p1",
+        start_offset=100,
+        end_offset=180,
+    )
+    overlap_first = candidate(
+        "gamma",
+        chunk_id="c3",
+        passage_id="p2",
+        start_offset=0,
+        end_offset=100,
+    )
+    overlap_second = candidate(
+        "delta",
+        chunk_id="c4",
+        passage_id="p2",
+        start_offset=80,
+        end_offset=180,
+    )
+    covered_by_union = candidate(
+        "epsilon",
+        chunk_id="c5",
+        passage_id="p2",
+        start_offset=90,
+        end_offset=150,
+    )
+    duplicate_range = candidate(
+        "zeta",
+        chunk_id="c6",
+        passage_id="p1",
+        start_offset=100,
+        end_offset=180,
+    )
+
+    selected, omitted, reason = pack_evidence(
+        (
+            disjoint_first,
+            disjoint_second,
+            overlap_first,
+            overlap_second,
+            covered_by_union,
+            duplicate_range,
+        ),
+        token_estimator=lambda text: 1,
+    )
+
+    assert selected == (
+        disjoint_first,
+        disjoint_second,
+        overlap_first,
+        overlap_second,
+    )
+    assert [item.mappings for item in selected] == [
+        disjoint_first.mappings,
+        disjoint_second.mappings,
+        overlap_first.mappings,
+        overlap_second.mappings,
+    ]
+    assert omitted == ("c5", "c6")
     assert reason is None
 
 
@@ -603,6 +683,39 @@ async def test_request_budget_uses_defaults_schema_and_raw_provider_count(store)
     assert overridden.model_output_limit_tokens == 32_768
     assert overridden.total_tokens == 3 + 200
     assert overridden.fits is True
+
+    capped = configured_provider(
+        store,
+        context_limit=200_000,
+        token_counter=lambda text: 10,
+    )
+    capped_budget = RequestBudget(capped)
+    over_output_cap = await capped_budget.check(
+        "generation",
+        instructions="Use evidence.",
+        input_text="Question",
+        output_allowance_tokens=65_537,
+    )
+    assert over_output_cap.model_output_limit_tokens == 65_536
+    assert over_output_cap.total_tokens == 10 + 65_537 + 512
+    assert over_output_cap.total_tokens <= over_output_cap.model_limit_tokens
+    assert over_output_cap.fits is False
+    assert over_output_cap.error_code == "budget_exceeded"
+    with pytest.raises(QuestionBudgetError) as over_output:
+        await capped_budget.require_fit(
+            "generation",
+            instructions="Use evidence.",
+            input_text="Question",
+            output_allowance_tokens=65_537,
+        )
+    assert over_output.value.code == "budget_exceeded"
+    at_output_cap = await capped_budget.check(
+        "generation",
+        instructions="Use evidence.",
+        input_text="Question",
+        output_allowance_tokens=65_536,
+    )
+    assert at_output_cap.fits is True
 
     for value in (0, True):
         with pytest.raises(ValueError):
@@ -1170,6 +1283,167 @@ async def test_assemble_rejects_invalidated_attempt_without_saving_context(
         assert connection.execute("SELECT count(*) FROM qa_follow_up_versions").fetchone()[0] == 0
 
 
+@pytest.mark.parametrize("invalidation", ["stop", "source_trash"])
+@async_test
+async def test_summary_admission_rejects_invalidation_during_token_count(
+    store, original, invalidation
+):
+    questions, notebook, conversation, attempt, result, _, _ = history_attempt(store, original)
+    summary_counts = {"count": 0}
+    summary_requests: list[dict[str, Any]] = []
+
+    def on_count(body):
+        instruction = body.get("systemInstruction", {})
+        parts = instruction.get("parts", [])
+        if not parts or not parts[0].get("text", "").startswith("Summarize older messages"):
+            return
+        summary_counts["count"] += 1
+        if summary_counts["count"] != 1:
+            return
+        if invalidation == "stop":
+            assert questions.stop_attempt(notebook, conversation.id, attempt.id).status == "stopped"
+        else:
+            store.trash_source(result.citations[0].source_id, "2099-01-01T00:00:00.000000Z")
+
+    provider = configured_provider(
+        store,
+        context_limit=10_000,
+        on_count=on_count,
+        on_summary=lambda _number, body: summary_requests.append(body),
+    )
+    service = QuestionContextService(
+        questions,
+        provider,
+        recent_history_token_limit=4,
+        token_estimator=lambda text: len(text.split()),
+    )
+    with pytest.raises(QuestionNotRetrievable):
+        await service.assemble(
+            notebook,
+            conversation.id,
+            attempt.id,
+            owner_instance_id=attempt.owner_instance_id,
+            question_text="And the next day?",
+            retrieval=retrieval_result((candidate("Rainfall evidence", chunk_id="c1"),)),
+            instructions="Answer using the evidence.",
+        )
+    assert summary_counts["count"] == 1
+    assert summary_requests == []
+    assert [row for row in provider.usage() if row.call_type == "summary"] == []
+    with store.database.connect() as connection:
+        assert connection.execute("SELECT count(*) FROM qa_follow_up_contexts").fetchone()[0] == 0
+        assert connection.execute("SELECT count(*) FROM qa_follow_up_versions").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("invalidation", ["stop", "source_trash"])
+@async_test
+async def test_summary_admission_blocks_later_batch_after_invalidation(
+    store, original, invalidation
+):
+    questions, notebook, conversation, attempt, result, _, _ = history_attempt(store, original)
+
+    def token_counter(text: str) -> int:
+        message_lines = sum(
+            1 for line in text.splitlines() if re.match(r"\d+ \((?:user|assistant)\):", line)
+        )
+        return 100 + 500 * message_lines
+
+    summary_counts = {"count": 0}
+    summary_requests: list[dict[str, Any]] = []
+
+    def on_count(body):
+        instruction = body.get("systemInstruction", {})
+        parts = instruction.get("parts", [])
+        if not parts or not parts[0].get("text", "").startswith("Summarize older messages"):
+            return
+        summary_counts["count"] += 1
+        if summary_counts["count"] != 3:
+            return
+        if invalidation == "stop":
+            assert questions.stop_attempt(notebook, conversation.id, attempt.id).status == "stopped"
+        else:
+            store.trash_source(result.citations[0].source_id, "2099-01-01T00:00:00.000000Z")
+
+    provider = configured_provider(
+        store,
+        context_limit=2_500,
+        token_counter=token_counter,
+        on_count=on_count,
+        on_summary=lambda _number, body: summary_requests.append(body),
+    )
+    service = QuestionContextService(
+        questions,
+        provider,
+        recent_history_token_limit=0,
+    )
+    with pytest.raises(QuestionNotRetrievable):
+        await service.assemble(
+            notebook,
+            conversation.id,
+            attempt.id,
+            owner_instance_id=attempt.owner_instance_id,
+            question_text="And the next day?",
+            retrieval=retrieval_result((candidate("Rainfall evidence", chunk_id="c1"),)),
+            instructions="Answer using the evidence.",
+        )
+    assert summary_counts["count"] == 3
+    assert len(summary_requests) == 1
+    usage = [row for row in provider.usage() if row.call_type == "summary"]
+    assert len(usage) == 1
+    assert usage[0].outcome == "completed"
+    with store.database.connect() as connection:
+        assert connection.execute("SELECT count(*) FROM qa_follow_up_contexts").fetchone()[0] == 0
+        assert connection.execute("SELECT count(*) FROM qa_follow_up_versions").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("invalidation", ["source_trash", "readiness_removed"])
+@async_test
+async def test_assemble_rechecks_selected_source_eligibility_before_saving_context(
+    store, original, invalidation, monkeypatch
+):
+    questions, notebook, conversation, attempt, result, _, _ = history_attempt(store, original)
+    provider = configured_provider(store, context_limit=10_000)
+    service = QuestionContextService(
+        questions,
+        provider,
+        recent_history_token_limit=4,
+        token_estimator=lambda text: len(text.split()),
+    )
+    original_save = questions.save_question_context
+
+    def save_after_invalidation(*args, **kwargs):
+        source_id = result.citations[0].source_id
+        if invalidation == "source_trash":
+            store.trash_source(source_id, "2099-01-01T00:00:00.000000Z")
+        else:
+            with store._transaction() as connection:
+                connection.execute(
+                    "DELETE FROM source_readiness_indexes WHERE source_id=?", (source_id,)
+                )
+                connection.execute("DELETE FROM source_readiness WHERE source_id=?", (source_id,))
+        return original_save(*args, **kwargs)
+
+    monkeypatch.setattr(questions, "save_question_context", save_after_invalidation)
+    with pytest.raises(QuestionNotRetrievable):
+        await service.assemble(
+            notebook,
+            conversation.id,
+            attempt.id,
+            owner_instance_id=attempt.owner_instance_id,
+            question_text="And the next day?",
+            retrieval=retrieval_result((candidate("Rainfall evidence", chunk_id="c1"),)),
+            instructions="Answer using the evidence.",
+        )
+    with store.database.connect() as connection:
+        assert connection.execute("SELECT count(*) FROM qa_follow_up_contexts").fetchone()[0] == 0
+        assert connection.execute("SELECT count(*) FROM qa_follow_up_versions").fetchone()[0] == 0
+        row = connection.execute(
+            "SELECT history_context_id,status FROM qa_attempts WHERE id=?", (attempt.id,)
+        ).fetchone()
+        assert row["history_context_id"] is None
+        assert row["status"] == "interrupted"
+
+
 @async_test
 async def test_assemble_rejects_owner_mismatch_without_summarizing(store, original):
     questions, notebook, conversation, attempt, _, _, _ = history_attempt(store, original)
@@ -1225,6 +1499,119 @@ async def test_summary_call_retries_provider_503_and_records_completed_usage(sto
     assert len(usage) == 1
     assert usage[0].outcome == "completed"
     assert usage[0].parent_request_id == attempt.id
+
+
+@async_test
+async def test_summary_send_uses_checked_model_and_allowance_after_settings_switch(store, original):
+    questions, notebook, conversation, attempt, _, _, _ = history_attempt(store, original)
+    switched = {"value": False}
+    summary_requests: list[dict[str, Any]] = []
+    provider_ref: dict[str, ProviderService] = {}
+
+    def on_count(body):
+        instruction = body.get("systemInstruction", {})
+        parts = instruction.get("parts", [])
+        if switched["value"] or not parts:
+            return
+        if not parts[0].get("text", "").startswith("Summarize older messages"):
+            return
+        switched["value"] = True
+        provider_ref["service"].save(
+            ProviderSettingsUpdate(
+                generation_model=DEFAULT_GENERATION_MODEL,
+                checker_model="gemini-4-hydrogen",
+                free_tier_acknowledged=True,
+                output_token_allowance=256,
+            )
+        )
+
+    provider = configured_provider(
+        store,
+        context_limit=10_000,
+        on_count=on_count,
+        on_summary=lambda _number, body: summary_requests.append(body),
+    )
+    provider_ref["service"] = provider
+    store.replace_provider_model_catalog_info(
+        "google-gemini",
+        (
+            ProviderModelInfo(DEFAULT_GENERATION_MODEL, 10_000, 65_536),
+            ProviderModelInfo(DEFAULT_CHECKER_MODEL, 10_000, 32_768),
+            ProviderModelInfo("gemini-4-hydrogen", 10_000, 65_536),
+        ),
+    )
+    service = QuestionContextService(
+        questions,
+        provider,
+        recent_history_token_limit=4,
+        token_estimator=lambda text: len(text.split()),
+    )
+    packed = await service.assemble(
+        notebook,
+        conversation.id,
+        attempt.id,
+        owner_instance_id=attempt.owner_instance_id,
+        question_text="And the next day?",
+        retrieval=retrieval_result((candidate("Rainfall evidence", chunk_id="c1"),)),
+        instructions="Answer using the evidence.",
+    )
+    assert switched["value"] is True
+    assert provider.state()["checker_model"] == "gemini-4-hydrogen"
+    assert provider.state()["output_token_allowance"] == 256
+    assert len(summary_requests) == 1
+    assert summary_requests[0]["model"] == DEFAULT_CHECKER_MODEL
+    assert summary_requests[0]["generation_config"]["max_output_tokens"] == 512
+    usage = [row for row in provider.usage() if row.call_type == "summary"]
+    assert len(usage) == 1
+    assert usage[0].model == DEFAULT_CHECKER_MODEL
+    assert packed.history_state is not None
+    assert packed.history_state.summary == "Summary 1"
+    assert packed.budget.output_allowance_tokens == 256
+
+
+@async_test
+async def test_summary_retry_admission_blocks_request_after_stop_during_retry(store, original):
+    questions, notebook, conversation, attempt, _, _, _ = history_attempt(store, original)
+    attempts = {"count": 0}
+    summary_requests: list[dict[str, Any]] = []
+
+    def on_summary_attempt(number, _body):
+        attempts["count"] = number
+        if number == 1:
+            assert questions.stop_attempt(notebook, conversation.id, attempt.id).status == "stopped"
+
+    provider = configured_provider(
+        store,
+        context_limit=10_000,
+        summary_failures=1,
+        on_summary_attempt=on_summary_attempt,
+        on_summary=lambda _number, body: summary_requests.append(body),
+    )
+    service = QuestionContextService(
+        questions,
+        provider,
+        recent_history_token_limit=4,
+        token_estimator=lambda text: len(text.split()),
+    )
+    with pytest.raises(QuestionNotRetrievable):
+        await service.assemble(
+            notebook,
+            conversation.id,
+            attempt.id,
+            owner_instance_id=attempt.owner_instance_id,
+            question_text="And the next day?",
+            retrieval=retrieval_result((candidate("Rainfall evidence", chunk_id="c1"),)),
+            instructions="Answer using the evidence.",
+        )
+    assert attempts["count"] == 1
+    assert summary_requests == []
+    usage = [row for row in provider.usage() if row.call_type == "summary"]
+    assert len(usage) == 1
+    assert usage[0].outcome == "failed"
+    assert usage[0].error_code == "question_call_not_admitted"
+    with store.database.connect() as connection:
+        assert connection.execute("SELECT count(*) FROM qa_follow_up_contexts").fetchone()[0] == 0
+        assert connection.execute("SELECT count(*) FROM qa_follow_up_versions").fetchone()[0] == 0
 
 
 @async_test

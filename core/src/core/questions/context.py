@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from core.persistence.errors import ConflictingWriteError
+from core.providers.errors import ProviderFailure
 from core.providers.protocol import JSONSchema
 from core.providers.service import ProviderService
 from core.questions.budget import BudgetReport, RequestBudget
@@ -331,6 +334,42 @@ def format_evidence_block(index: int, candidate: RetrievalCandidate) -> str:
     )
 
 
+def _range_is_covered(
+    intervals: Sequence[tuple[int, int]],
+    start: int,
+    end: int,
+) -> bool:
+    if start >= end:
+        return True
+    cursor = start
+    for left, right in sorted(intervals):
+        if right <= cursor:
+            continue
+        if left > cursor:
+            return False
+        cursor = max(cursor, right)
+        if cursor >= end:
+            return True
+    return cursor >= end
+
+
+def _mappings_add_text(
+    candidate: RetrievalCandidate,
+    covered_ranges: dict[tuple[str, str], list[tuple[int, int]]],
+    covered_whole: set[tuple[str, str]],
+) -> bool:
+    for mapping in candidate.mappings:
+        key = (candidate.source_version_id, mapping.passage_id)
+        if key in covered_whole:
+            continue
+        start, end = mapping.start_offset, mapping.end_offset
+        if start is None or end is None:
+            return True
+        if not _range_is_covered(covered_ranges.get(key, ()), start, end):
+            return True
+    return False
+
+
 def pack_evidence(
     candidates: Sequence[RetrievalCandidate],
     *,
@@ -341,14 +380,13 @@ def pack_evidence(
         raise ValueError("Source token limit must not be negative.")
     selected: list[RetrievalCandidate] = []
     omitted: list[str] = []
-    seen_passages: dict[str, set[str]] = {}
+    covered_ranges: dict[tuple[str, str], list[tuple[int, int]]] = {}
+    covered_whole: set[tuple[str, str]] = set()
     seen_text: dict[str, list[str]] = {}
     used = 0
     for candidate in candidates:
         source_key = candidate.source_version_id
-        passage_ids = {mapping.passage_id for mapping in candidate.mappings}
-        known_passages = seen_passages.get(source_key, set())
-        if passage_ids and passage_ids <= known_passages:
+        if candidate.mappings and not _mappings_add_text(candidate, covered_ranges, covered_whole):
             omitted.append(candidate.chunk_id)
             continue
         normalized = _normalize_overlap(candidate.text)
@@ -363,8 +401,14 @@ def pack_evidence(
             continue
         selected.append(candidate)
         used += cost
-        if passage_ids:
-            seen_passages[source_key] = known_passages | passage_ids
+        for mapping in candidate.mappings:
+            key = (candidate.source_version_id, mapping.passage_id)
+            if mapping.start_offset is None or mapping.end_offset is None:
+                covered_whole.add(key)
+            else:
+                covered_ranges.setdefault(key, []).append(
+                    (mapping.start_offset, mapping.end_offset)
+                )
         if normalized:
             seen_text[source_key] = [*known_texts, normalized]
     if not candidates:
@@ -467,12 +511,24 @@ class QuestionContextService:
         state: ConversationState | None,
         messages: Sequence[ContextHistoryMessage],
         *,
+        notebook_id: str,
+        conversation_id: str,
+        attempt_id: str,
+        owner_instance_id: str,
         parent_request_id: str,
         should_stop: Callable[[], bool],
+        admit: Callable[[sqlite3.Connection], bool],
     ) -> ConversationState:
         if not messages:
             return state or ConversationState("")
         self._check_stop(should_stop)
+        await run_question_control(
+            self.questions.load_retrieval_selection,
+            notebook_id,
+            conversation_id,
+            attempt_id,
+            owner_instance_id=owner_instance_id,
+        )
         allowed_ordinals = {message.ordinal for message in messages}
         if state is not None:
             allowed_ordinals.update(
@@ -494,23 +550,42 @@ class QuestionContextService:
             first = await self._summarize_messages(
                 state,
                 messages[:midpoint],
+                notebook_id=notebook_id,
+                conversation_id=conversation_id,
+                attempt_id=attempt_id,
+                owner_instance_id=owner_instance_id,
                 parent_request_id=parent_request_id,
                 should_stop=should_stop,
+                admit=admit,
             )
             return await self._summarize_messages(
                 first,
                 messages[midpoint:],
+                notebook_id=notebook_id,
+                conversation_id=conversation_id,
+                attempt_id=attempt_id,
+                owner_instance_id=owner_instance_id,
                 parent_request_id=parent_request_id,
                 should_stop=should_stop,
+                admit=admit,
             )
         self._check_stop(should_stop)
-        result = await self.providers.complete(
-            "summary",
-            instructions=SUMMARY_INSTRUCTIONS,
-            input_text=input_text,
-            schema=SUMMARY_JSON_SCHEMA,
-            parent_request_id=parent_request_id,
-        )
+        try:
+            result = await self.providers.complete(
+                "summary",
+                instructions=SUMMARY_INSTRUCTIONS,
+                input_text=input_text,
+                schema=SUMMARY_JSON_SCHEMA,
+                model=report.model,
+                max_output_tokens=report.output_allowance_tokens,
+                parent_request_id=parent_request_id,
+                admit=admit,
+                recheck_admission=True,
+            )
+        except ProviderFailure as error:
+            if error.code == "question_call_not_admitted":
+                raise QuestionNotRetrievable("question_not_running") from None
+            raise
         self._check_stop(should_stop)
         try:
             new_state = ConversationState.from_json(result.output_text)
@@ -605,6 +680,13 @@ class QuestionContextService:
         summarized_through = covered
         state_changed = False
         summary_answer_ids: list[str] = []
+        admit_summary = partial(
+            self.questions.admit_context_summary,
+            notebook_id=notebook_id,
+            conversation_id=conversation_id,
+            attempt_id=attempt_id,
+            owner_instance_id=owner_instance_id,
+        )
 
         async def ensure_summarized(target: int) -> None:
             nonlocal state, summarized_through, state_changed
@@ -617,8 +699,13 @@ class QuestionContextService:
             state = await self._summarize_messages(
                 state,
                 pending,
+                notebook_id=notebook_id,
+                conversation_id=conversation_id,
+                attempt_id=attempt_id,
+                owner_instance_id=owner_instance_id,
                 parent_request_id=attempt_id,
                 should_stop=should_stop,
+                admit=admit_summary,
             )
             for item in pending:
                 if item.answer_id is not None:

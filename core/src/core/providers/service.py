@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
@@ -278,12 +278,18 @@ class ProviderService:
         instructions: str,
         input_text: str,
         schema: JSONSchema | None = None,
+        model: str | None = None,
         max_output_tokens: int | None = None,
         parent_request_id: str | None = None,
         admit: Callable[[sqlite3.Connection], bool] | None = None,
+        recheck_admission: bool = False,
     ) -> ProviderCallResult:
         if call_type not in CALL_TYPES:
             raise ValueError("unsupported model call type")
+        if recheck_admission and admit is None:
+            raise ValueError("admission rechecks require an admission guard")
+        if model is not None and (not isinstance(model, str) or not model.strip()):
+            raise ValueError("model must not be empty")
         settings = self._load_or_default()
         if not settings.free_tier_acknowledged:
             raise ProviderFailure(
@@ -302,9 +308,13 @@ class ProviderService:
             parent_request_id = parent_request_id.strip()
             if not parent_request_id or len(parent_request_id) > 200:
                 raise ValueError("parent request id is invalid")
-        model = self._model_for(call_type)
+        model = self._model_for(call_type) if model is None else model.strip()
         timeout_seconds, attempts, deadline_seconds = self._policy(settings, call_type)
-        output_limit = max_output_tokens or self._default_output(call_type, settings)
+        output_limit = (
+            self._default_output(call_type, settings)
+            if max_output_tokens is None
+            else max_output_tokens
+        )
         request_id = new_id()
         usage_id = new_id()
         started_at = utc_timestamp()
@@ -327,13 +337,27 @@ class ProviderService:
             finished_at=None,
             created_at=started_at,
         )
+        before_retry: Callable[[], Awaitable[None]] | None = None
         if admit is None:
             self._store.record_model_call_usage(usage)
         else:
             await self._record_admitted_call(usage, admit)
-            # The first-generation guard covers one send. Transport retries need
-            # their own durable recheck and a known-unprocessed prior outcome.
-            attempts = 1
+            if recheck_admission:
+
+                async def check_retry_admission() -> None:
+                    admitted = await _write_usage(partial(self._store.check_admission, admit))
+                    if not admitted:
+                        raise ProviderFailure(
+                            "question_call_not_admitted",
+                            "The question no longer owns this provider call.",
+                            status=409,
+                        )
+
+                before_retry = check_retry_admission
+            else:
+                # The first-generation guard covers one send. Transport retries need
+                # their own durable recheck and a known-unprocessed prior outcome.
+                attempts = 1
         try:
             client = self._client_factory(api_key)
             result = await client.generate(
@@ -346,6 +370,7 @@ class ProviderService:
                 attempts=attempts,
                 deadline_seconds=deadline_seconds,
                 request_id=request_id,
+                before_retry=before_retry,
             )
         except ProviderCleanupCancelled as stopped:
             if stopped.result is not None:

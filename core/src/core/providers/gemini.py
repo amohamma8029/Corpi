@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -213,6 +214,7 @@ class GeminiClient:
         attempts: int,
         request_id: str,
         deadline_seconds: float | None = None,
+        before_retry: Callable[[], Awaitable[None]] | None = None,
     ) -> ProviderCallResult:
         body: dict[str, Any] = {
             "model": model,
@@ -237,6 +239,7 @@ class GeminiClient:
                 timeout_seconds=timeout_seconds,
                 attempts=attempts,
                 deadline_seconds=deadline_seconds,
+                before_retry=before_retry,
             )
         except _DataCleanupCancelled as stopped:
             if stopped.data is not None:
@@ -361,6 +364,7 @@ class GeminiClient:
         timeout_seconds: float,
         attempts: int,
         deadline_seconds: float | None,
+        before_retry: Callable[[], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         return await self._request_with_retries(
             "POST",
@@ -369,6 +373,7 @@ class GeminiClient:
             timeout_seconds=timeout_seconds,
             attempts=attempts,
             deadline_seconds=deadline_seconds,
+            before_retry=before_retry,
         )
 
     async def _request_with_retries(
@@ -381,6 +386,7 @@ class GeminiClient:
         timeout_seconds: float,
         attempts: int,
         deadline_seconds: float | None = None,
+        before_retry: Callable[[], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         if attempts < 1:
             raise ValueError("attempts must be at least one")
@@ -433,6 +439,8 @@ class GeminiClient:
                     raise ProviderCancelled(possibly_processed=in_flight) from None
                 except (httpx.ConnectError, httpx.ConnectTimeout) as error:
                     if attempt < attempts:
+                        if before_retry is not None:
+                            await before_retry()
                         await _wait_before_retry(min(2.0 ** (attempt - 1), 5.0), deadline)
                         continue
                     raise _failure("provider_unavailable", status=503) from error
@@ -448,6 +456,8 @@ class GeminiClient:
 
                 if response.status_code in {429, 503}:
                     if attempt < attempts:
+                        if before_retry is not None:
+                            await before_retry()
                         await _wait_before_retry(_retry_delay(response), deadline)
                         continue
                 if response.status_code >= 400:
