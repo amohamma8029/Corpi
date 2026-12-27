@@ -1,4 +1,5 @@
 import { $, browser, expect } from "@wdio/globals";
+import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -41,6 +42,7 @@ declare global {
       releaseWork?: () => void;
       searchScrollAtClick?: number;
     };
+    __corpiQuestionProbe?: { replies: number[]; controlledReady: boolean; restore: () => void };
   }
 }
 
@@ -48,6 +50,8 @@ const results = process.env.CORPI_E2E_RESULTS ?? path.resolve("e2e-results");
 const textPdf: PdfFixture = { filename: "native-text.pdf", kind: "text" };
 const rasterPdf: PdfFixture = { filename: "native-raster.pdf", kind: "raster" };
 const invalidPdf: PdfFixture = { filename: `native-invalid-${"x".repeat(180)}.pdf`, kind: "invalid" };
+const nativeViewportChecks = process.platform !== "win32" || process.env.CORPI_E2E_PROVIDER === "embedded";
+const draftInput = '.notebook-chat:not([hidden]) textarea';
 const evidence: Record<string, unknown> = { fixtures: [], observations: [] };
 const firstPageColor = [51, 128, 204];
 const secondPageColor = [204, 51, 77];
@@ -273,8 +277,110 @@ async function resizeNativeViewport(width: number, height: number) {
   }
 }
 
+async function openWorkspaceView(name: "Chat" | "Library" | "Settings") {
+  const button = $("#workspace-navigation").$(`button=${name}`);
+  await button.click();
+  await expect(button).toHaveAttribute("aria-current", "page");
+}
+
+async function importFromChat(fixture: PdfFixture) {
+  await $('.notebook-chat [aria-label="Attach PDFs"]').click();
+  // Exercise the composer import action and provide the selected file to its
+  // real input. The native file dialog and system clipboard are not involved.
+  await browser.execute(`
+    const input = document.querySelector('[data-testid="pdf-file-input"]');
+    if (!input) throw new Error('PDF input is missing');
+    const bytes = (${pdfFixtureBytes.toString()})(arguments[0]);
+    input.click = () => {
+      delete input.click;
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([bytes], arguments[0].filename, { type: 'application/pdf' }));
+      input.files = transfer.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+  `, fixture);
+  await $('.notebook-chat [aria-label="Notebook PDFs"]').$("button=Import PDF…").click();
+  await expect($(".chat-composer__files")).toHaveText(expect.stringContaining(fixture.filename), { wait: 30000 });
+}
+
+async function checkChatViewport(width: number, height: number) {
+  const layout = await browser.execute(() => {
+    const chat = document.querySelector<HTMLElement>(".notebook-chat:not([hidden])")!;
+    const controls = Array.from(document.querySelectorAll<HTMLElement>("#workspace-navigation button"));
+    controls.push(...chat.querySelectorAll<HTMLElement>('[aria-label="Attach PDFs"], textarea'));
+    return {
+      width: innerWidth, height: innerHeight,
+      noHorizontalOverflow: document.documentElement.scrollWidth <= innerWidth && chat.scrollWidth <= chat.clientWidth,
+      controlsReachable: controls.every(control => {
+        const rect = control.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0
+          && control.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+      }),
+    };
+  });
+  record("native-chat-viewport", layout);
+  await expect(layout).toEqual({ width, height, noHorizontalOverflow: true, controlsReachable: true });
+}
+
+async function verifyQuestionUnavailable(notebookId: string, filename: string, draft: string) {
+  await browser.execute((book, name) => {
+    const realFetch = window.fetch;
+    const probe = { replies: [] as number[], controlledReady: false, restore: () => { window.fetch = realFetch; } };
+    window.__corpiQuestionProbe = probe;
+    window.fetch = async (input, init) => {
+      const response = await realFetch(input, init);
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, location.href);
+      const notebook = `/notebooks/${encodeURIComponent(book)}`;
+      if (url.hostname !== "127.0.0.1") return response;
+      if (url.pathname.startsWith(`${notebook}/conversations/`) && url.pathname.endsWith("/questions") && init?.method === "POST") {
+        probe.replies.push(response.status);
+      }
+      if (url.pathname !== `${notebook}/questions/ready-pdfs` || !response.ok) return response;
+      if ((await response.clone().json() as unknown[]).length) {
+        throw new Error("The no-model 503 check requires a disposable notebook with no search-ready PDFs");
+      }
+      // Only the UI readiness decision is controlled. The real core supplies the
+      // saved source/version and returns the POST status. Without readiness this
+      // offline profile correctly disables Send.
+      const sources = await realFetch(new URL(`${notebook}/sources`, url), { headers: init?.headers }).then(r => r.json());
+      const source = (sources as Array<{ id: string; current_import_filename: string }>).find(s => s.current_import_filename === name);
+      if (!source) throw new Error("Native Chat fixture was not saved by the core");
+      const imports = await realFetch(new URL(`/sources/${encodeURIComponent(source.id)}/imports`, url), { headers: init?.headers }).then(r => r.json());
+      const current = (imports as Array<{ is_current: boolean; source_version_id: string }>).find(pdf => pdf.is_current);
+      if (!current?.source_version_id) throw new Error("Native Chat fixture has no saved PDF version");
+      probe.controlledReady = true;
+      return Response.json([{ source_id: source.id, source_version_id: current.source_version_id }]);
+    };
+  }, notebookId, filename);
+  try {
+    await $('.notebook-chat [aria-label="Refresh Chat"]').click();
+    await $('.notebook-chat [aria-label="Send"]').waitForEnabled();
+    await $('.notebook-chat [aria-label="Send"]').click();
+    await expect($(".chat-status--notice")).toHaveText(/Question processing isn’t available right now/);
+    await expect($(draftInput)).toHaveValue(draft);
+    const observation = await browser.execute(() => ({
+      controlledReady: window.__corpiQuestionProbe!.controlledReady,
+      replies: window.__corpiQuestionProbe!.replies,
+    }));
+    await expect(observation).toEqual({ controlledReady: true, replies: [503] });
+    record("native-chat-question-unavailable", observation);
+    await browser.saveScreenshot(path.join(results, "chat-1024x768-503.png"));
+  } finally {
+    await browser.execute(() => window.__corpiQuestionProbe?.restore());
+  }
+}
+
 describe("Corpi native notebook and PDF workflow", () => {
   it("launches the real shell and core in the native webview", async () => {
+    if (process.platform === "win32" && process.env.CORPI_E2E_VERIFY_PROFILE === "1") {
+      const isolated = execFileSync("powershell.exe", ["-NoProfile", "-Command",
+        "$expected = $env:WEBVIEW2_USER_DATA_FOLDER; if (!$expected -or !(Test-Path -LiteralPath $expected)) { exit 1 }; "
+        + "$owned = Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe'\" | "
+        + "Where-Object { $_.CommandLine -and $_.CommandLine.Contains($expected) -and $_.CommandLine.Contains('--user-data-dir=') }; "
+        + "if (!$owned) { exit 1 }; 'isolated'"], { encoding: "utf8", timeout: 15000 }).trim();
+      await expect(isolated).toBe("isolated");
+      record("native-webview-profile", { isolated: true });
+    }
     // WDIO may refetch a stale handle successfully while WKWebView also reports
     // its page-side exception globally. Retain the offending protocol operation;
     // never clear/filter the global errors or relax the later empty-error check.
@@ -714,8 +820,8 @@ describe("Corpi native notebook and PDF workflow", () => {
   );
 
   // The external Windows attachment has a separate native-window size check.
-  if (process.platform !== "win32" || process.env.CORPI_E2E_PROVIDER === "embedded") it(
-    "keeps Library and Settings visible and keyboard accessible at both native sizes",
+  if (nativeViewportChecks) it(
+    "keeps Library, Chat and Settings visible and keyboard accessible at both native sizes",
     async () => {
       const navigation = $("#workspace-navigation");
       async function checkLayout(width: number, height: number) {
@@ -731,6 +837,7 @@ describe("Corpi native notebook and PDF workflow", () => {
         await expect(layout).toEqual({ width, height, noHorizontalOverflow: true });
         await expect(navigation).toBeDisplayed();
         await expect(navigation.$("button=Library")).toBeDisplayed();
+        await expect(navigation.$("button=Chat")).toBeDisplayed();
         await expect(navigation.$("button=Settings")).toBeDisplayed();
         await browser.saveScreenshot(path.join(results, `workspace-${width}x${height}.png`));
       }
@@ -748,8 +855,14 @@ describe("Corpi native notebook and PDF workflow", () => {
         { timeout: 5000, timeoutMsg: `Navigation focus did not move to ${label ?? selector}` },
       );
       await browser.execute(() => document.querySelector<HTMLButtonElement>('#workspace-navigation [data-view="sources"]')!.focus());
-      if (embedded) await navigation.$("button=Settings").click();
-      else {
+      if (embedded) {
+        await openWorkspaceView("Chat");
+        await openWorkspaceView("Settings");
+      } else {
+        await browser.keys("Tab");
+        await waitForFocus("#workspace-navigation button", "Chat");
+        await browser.keys("Enter");
+        await expect(navigation.$("button=Chat")).toHaveAttribute("aria-current", "page");
         await browser.keys("Tab");
         await waitForFocus("#workspace-navigation button", "Settings");
         await browser.keys("Enter");
@@ -764,4 +877,87 @@ describe("Corpi native notebook and PDF workflow", () => {
       await checkLayout(1024, 768);
     },
   );
+
+  if (nativeViewportChecks) for (const [width, height] of [[680, 600], [1024, 768]]) {
+    it(`reopens native Chat with its saved PDF choice at ${width}x${height}`, async () => {
+      await resizeNativeViewport(width, height);
+      const title = `Chat ${width}x${height}`;
+      const draft = `Draft kept at ${width} by ${height}.`;
+      const fixture = { filename: `chat-${width}x${height}.pdf`, kind: "search-text", variant: width } as const;
+      const notebook = String(await $("#notebook-select").getAttribute("data-notebook-id"));
+      const notebookTitle = await $("#notebook-select").getAttribute("title");
+      await expect($("#workspace-navigation").$("button=Library")).toHaveAttribute("aria-current", "page");
+      await openWorkspaceView("Chat");
+      await $(".notebook-chat__subject").waitForDisplayed();
+      await $('.notebook-chat [aria-label="New conversation"]').click();
+      await $(".chat-create input").setValue(title);
+      await $(".chat-create").$("button=Create conversation").click();
+      await expect($(".notebook-chat__subject > span")).toHaveText(title);
+      await expect($(".chat-composer__files")).not.toExist();
+      await $(draftInput).setValue(draft);
+      await importFromChat(fixture);
+      await expect($(draftInput)).toHaveValue(draft);
+
+      await $(".chat-composer").$("button=Provider settings").click();
+      await expect($("#settings-page-title")).toBeDisplayed();
+      await openWorkspaceView("Chat");
+      await expect($(draftInput)).toHaveValue(draft);
+      if (process.env.CORPI_E2E_EXPECT_QUESTION_503 === "1") {
+        await expect($('.notebook-chat [aria-label="Send"]')).toBeDisabled();
+      }
+      await browser.waitUntil(() => browser.execute(() =>
+        document.activeElement?.textContent?.trim() === "Provider settings"), {
+        timeout: 5000, timeoutMsg: "Returning from Settings did not restore focus to its Chat opener",
+      });
+      await openWorkspaceView("Library");
+      await expect($(".source-list")).toHaveText(expect.stringContaining(fixture.filename));
+      await openWorkspaceView("Chat");
+      await expect($(draftInput)).toHaveValue(draft);
+      await expect($(".notebook-chat__messages")).toHaveText("Start a conversation with your notebook.");
+      await checkChatViewport(width, height);
+      await browser.saveScreenshot(path.join(results, `chat-${width}x${height}.png`));
+
+      if (width === 1024 && process.env.CORPI_E2E_EXPECT_QUESTION_503 === "1") {
+        await verifyQuestionUnavailable(notebook, fixture.filename, draft);
+      }
+
+      await browser.refresh();
+      await expect($("#core-status")).toHaveText(/Core ready/);
+      await expect($("#workspace-navigation").$("button=Library")).toHaveAttribute("aria-current", "page");
+      // The core handshake completes before the UI has read the notebook list.
+      await expect($("#notebook-select")).toHaveAttribute("data-notebook-id", /.+/);
+      if (await $("#notebook-select").getAttribute("data-notebook-id") !== notebook) {
+        await $("#notebook-select").click();
+        await $("[role='option']").waitForDisplayed();
+        await browser.execute((name) => {
+          const option = Array.from(document.querySelectorAll<HTMLElement>("[role='option']"))
+            .find(item => item.querySelector("span[dir=auto]")?.textContent === name);
+          if (!option) throw new Error("Could not reopen the same native test notebook");
+          option.click();
+        }, notebookTitle);
+        await expect($("#notebook-select")).toHaveAttribute("data-notebook-id", notebook);
+      }
+      await openWorkspaceView("Chat");
+      await browser.waitUntil(() => browser.execute((name) => {
+        const subject = document.querySelector(".notebook-chat__subject > span");
+        const select = document.querySelector<HTMLSelectElement>('[aria-label="Switch conversation"]');
+        return subject?.textContent === name || Array.from(select?.options ?? []).some(option => option.text === name);
+      }, title), { timeout: 15000, timeoutMsg: "The saved conversation no longer appeared after reload" });
+      const switcher = $('.notebook-chat [aria-label="Switch conversation"]');
+      if (await switcher.isExisting()) {
+        await browser.execute((name) => {
+          const select = document.querySelector<HTMLSelectElement>('[aria-label="Switch conversation"]')!;
+          const option = Array.from(select.options).find(item => item.text === name);
+          if (!option) throw new Error("The saved conversation no longer appeared after reload");
+          select.value = option.value;
+          select.dispatchEvent(new Event("change", { bubbles: true }));
+        }, title);
+      }
+      await expect($(".notebook-chat__subject > span")).toHaveText(title);
+      await expect($(".chat-composer__files")).toHaveText(expect.stringContaining(fixture.filename));
+      await expect($$(".chat-composer__files li")).toBeElementsArrayOfSize(1);
+      record("native-chat-picker-after-reload", { width, height, title, filename: fixture.filename });
+      await openWorkspaceView("Library");
+    });
+  }
 });
