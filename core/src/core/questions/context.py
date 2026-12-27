@@ -320,6 +320,17 @@ def _normalize_overlap(text: str) -> str:
     return " ".join(text.split()).casefold()
 
 
+def format_evidence_block(index: int, candidate: RetrievalCandidate) -> str:
+    mappings = ", ".join(
+        f"{mapping.passage_id}@{mapping.start_offset}:{mapping.end_offset}"
+        for mapping in candidate.mappings
+    )
+    return (
+        f"[Evidence {index} | source_version {candidate.source_version_id} | "
+        f"chunk {candidate.chunk_id} | passages {mappings}]\n{candidate.text}"
+    )
+
+
 def pack_evidence(
     candidates: Sequence[RetrievalCandidate],
     *,
@@ -345,7 +356,8 @@ def pack_evidence(
         if normalized and any(normalized in existing for existing in known_texts):
             omitted.append(candidate.chunk_id)
             continue
-        cost = token_estimator(candidate.text)
+        block = format_evidence_block(len(selected) + 1, candidate)
+        cost = token_estimator(block)
         if used + cost > token_limit:
             omitted.append(candidate.chunk_id)
             continue
@@ -393,16 +405,10 @@ def format_request_input(
         lines = [_history_line(message) for message in recent_messages]
         sections.append("Recent conversation:\n" + "\n".join(lines))
     if evidence:
-        blocks: list[str] = []
-        for index, candidate in enumerate(evidence, start=1):
-            mappings = ", ".join(
-                f"{mapping.passage_id}@{mapping.start_offset}:{mapping.end_offset}"
-                for mapping in candidate.mappings
-            )
-            blocks.append(
-                f"[Evidence {index} | source_version {candidate.source_version_id} | "
-                f"chunk {candidate.chunk_id} | passages {mappings}]\n{candidate.text}"
-            )
+        blocks = [
+            format_evidence_block(index, candidate)
+            for index, candidate in enumerate(evidence, start=1)
+        ]
         sections.append("Evidence:\n" + "\n\n".join(blocks))
     else:
         sections.append("Evidence:\nNo supporting evidence was selected.")

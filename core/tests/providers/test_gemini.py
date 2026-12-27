@@ -1085,8 +1085,10 @@ def test_count_tokens_uses_the_same_instructions_and_content() -> None:
 
     assert count == 42
     assert seen["path"] == "/v1beta/models/gemini-3.8-flash:countTokens"
-    assert "Use only evidence." in seen["body"]["contents"][0]["parts"][0]["text"]
-    assert "Question" in seen["body"]["contents"][0]["parts"][0]["text"]
+    request = seen["body"]["generateContentRequest"]
+    assert request["model"] == "models/gemini-3.8-flash"
+    assert request["systemInstruction"]["parts"][0]["text"] == "Use only evidence."
+    assert request["contents"] == [{"role": "user", "parts": [{"text": "Question"}]}]
 
 
 def test_count_tokens_includes_the_response_schema() -> None:
@@ -1107,10 +1109,35 @@ def test_count_tokens_includes_the_response_schema() -> None:
     )
 
     assert count == 17
-    text = seen["body"]["contents"][0]["parts"][0]["text"]
-    assert "Use only evidence." in text
-    assert "Question" in text
-    assert '{"required":["answer"],"type":"object"}' in text
+    request = seen["body"]["generateContentRequest"]
+    assert request["systemInstruction"]["parts"][0]["text"] == "Use only evidence."
+    parts = request["contents"][0]["parts"]
+    assert parts == [
+        {"text": "Question"},
+        {"text": '{"required":["answer"],"type":"object"}'},
+    ]
+
+
+def test_count_tokens_omits_empty_system_instruction() -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"totalTokens": 5})
+
+    count = asyncio.run(
+        GeminiClient("secret-key", transport=httpx.MockTransport(handler)).count_tokens(
+            model="gemini-3.8-flash",
+            instructions="",
+            input_text="Question",
+            timeout_seconds=5,
+        )
+    )
+
+    assert count == 5
+    request = seen["body"]["generateContentRequest"]
+    assert "systemInstruction" not in request
+    assert request["contents"][0]["parts"] == [{"text": "Question"}]
 
 
 def test_empty_model_output_is_invalid() -> None:
