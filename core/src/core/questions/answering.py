@@ -895,6 +895,8 @@ class QuestionAnswerService:
     ) -> CheckedAnswer:
         self._check_stop(should_stop)
         self._validate_packed(question, packed)
+        await self._ensure_running(question)
+        self._check_stop(should_stop)
         packed.budget.require_fit()
         budget = await self.budget.require_fit(
             "generation",
@@ -975,6 +977,7 @@ class QuestionAnswerService:
                 schema=CANDIDATE_ANSWER_JSON_SCHEMA,
                 model=budget.model,
                 max_output_tokens=budget.output_allowance_tokens,
+                should_stop=should_stop,
             )
         except ProviderFailure as error:
             if error.code == "question_call_not_admitted":
@@ -1015,6 +1018,7 @@ class QuestionAnswerService:
                 schema=CANDIDATE_ANSWER_JSON_SCHEMA,
                 model=report.model,
                 max_output_tokens=report.output_allowance_tokens,
+                should_stop=should_stop,
             )
         except ProviderFailure as error:
             if error.code == "question_call_not_admitted":
@@ -1185,6 +1189,7 @@ class QuestionAnswerService:
                 schema=SUPPORT_CHECK_JSON_SCHEMA,
                 model=report.model,
                 max_output_tokens=report.output_allowance_tokens,
+                should_stop=should_stop,
             )
         except ProviderFailure as error:
             if error.code == "question_call_not_admitted":
@@ -1256,6 +1261,7 @@ class QuestionAnswerService:
                 schema=CANDIDATE_ANSWER_JSON_SCHEMA,
                 model=report.model,
                 max_output_tokens=report.output_allowance_tokens,
+                should_stop=should_stop,
             )
         except ProviderFailure as error:
             if error.code == "question_call_not_admitted":

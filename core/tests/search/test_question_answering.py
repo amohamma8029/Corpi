@@ -718,6 +718,70 @@ async def test_answer_packed_rechecks_request_budget_for_candidate_schema(store,
     assert [request["kind"] for request in normal_requests] == ["generation"]
 
 
+@pytest.mark.parametrize("invalidation", ["stop", "source_trash", "callback"])
+@async_test
+async def test_answer_packed_blocks_budget_preflight_after_invalidation(
+    store, original, invalidation
+):
+    questions, _, _, attempt, running, pdf, passage = start_question(store, original)
+    retrieval = retrieval_result(pdf, passage)
+    count_requests: list[dict[str, Any]] = []
+
+    def responder(kind, _body, _number):
+        raise AssertionError(kind)
+
+    provider, interactions = configured_provider(
+        store,
+        responder,
+        on_count=lambda body: count_requests.append(body),
+    )
+    context = QuestionContextService(questions, provider)
+    packed = await context.assemble(
+        running.notebook_id,
+        running.attempt.conversation_id,
+        running.attempt.id,
+        owner_instance_id=running.attempt.owner_instance_id,
+        question_text=running.text,
+        retrieval=retrieval,
+        instructions=ANSWER_INSTRUCTIONS,
+        schema=CANDIDATE_ANSWER_JSON_SCHEMA,
+        call_type="generation",
+    )
+    baseline = len(count_requests)
+    stopped = {"value": False}
+    if invalidation == "stop":
+        assert (
+            questions.stop_attempt(
+                running.notebook_id,
+                running.attempt.conversation_id,
+                attempt.id,
+            ).status
+            == "stopped"
+        )
+    elif invalidation == "source_trash":
+        store.trash_source(pdf.item.source_id, "2099-01-01T00:00:00.000000Z")
+    else:
+        stopped["value"] = True
+    service = QuestionAnswerService(questions, provider, context=context)
+    if invalidation == "callback":
+        with pytest.raises(asyncio.CancelledError):
+            await service.answer_packed(
+                running,
+                packed,
+                should_stop=lambda: stopped["value"],
+            )
+    else:
+        with pytest.raises(QuestionNotRetrievable):
+            await service.answer_packed(running, packed)
+    assert len(count_requests) == baseline
+    assert interactions == []
+    assert provider.usage() == ()
+    assert not questions.load_attempt_status(
+        running.notebook_id, running.attempt.conversation_id, attempt.id
+    ).generation_started
+    assert answer_count(store) == 0
+
+
 @async_test
 async def test_full_answer_checks_support_and_handoff_records_exact_dependencies(store, original):
     questions, notebook, conversation, attempt, running, pdf, passage = start_question(
@@ -1944,7 +2008,7 @@ async def test_generation_retry_after_503_rechecks_admission_and_succeeds(store,
     assert failure_rows(store) == []
 
 
-@pytest.mark.parametrize("invalidation", ["stop", "source_trash"])
+@pytest.mark.parametrize("invalidation", ["stop", "source_trash", "callback"])
 @async_test
 async def test_generation_retry_rechecks_admission_after_backoff(
     store, original, monkeypatch, invalidation
@@ -1953,6 +2017,7 @@ async def test_generation_retry_rechecks_admission_after_backoff(
     retrieval = retrieval_result(pdf, passage)
     backoff_started = asyncio.Event()
     backoff_release = asyncio.Event()
+    stopped = {"value": False}
 
     async def paused_wait(_delay, _deadline):
         backoff_started.set()
@@ -1974,7 +2039,11 @@ async def test_generation_retry_rechecks_admission_after_backoff(
     provider, requests = configured_provider(store, responder)
     update_provider_policy(store, "generation", attempts=2)
     task = asyncio.create_task(
-        QuestionAnswerService(questions, provider).answer_question(running, retrieval)
+        QuestionAnswerService(questions, provider).answer_question(
+            running,
+            retrieval,
+            should_stop=lambda: stopped["value"],
+        )
     )
     await asyncio.wait_for(backoff_started.wait(), 5)
     if invalidation == "stop":
@@ -1986,20 +2055,36 @@ async def test_generation_retry_rechecks_admission_after_backoff(
             ).status
             == "stopped"
         )
-    else:
+    elif invalidation == "source_trash":
         store.trash_source(pdf.item.source_id, "2099-01-01T00:00:00.000000Z")
+    else:
+        stopped["value"] = True
     backoff_release.set()
-    with pytest.raises(QuestionNotRetrievable):
-        await asyncio.wait_for(task, 5)
+    if invalidation == "callback":
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+    else:
+        with pytest.raises(QuestionNotRetrievable):
+            await asyncio.wait_for(task, 5)
     assert [request["kind"] for request in requests] == ["generation"]
     assert generation_attempts["count"] == 1
     usage = provider.usage()
     assert len(usage) == 1
-    assert (usage[0].call_type, usage[0].outcome, usage[0].error_code) == (
-        "generation",
-        "failed",
-        "question_call_not_admitted",
-    )
+    if invalidation == "callback":
+        assert (usage[0].call_type, usage[0].outcome, usage[0].error_code) == (
+            "generation",
+            "cancelled",
+            "cancelled",
+        )
+    else:
+        assert (usage[0].call_type, usage[0].outcome, usage[0].error_code) == (
+            "generation",
+            "failed",
+            "question_call_not_admitted",
+        )
+    assert not questions.load_attempt_status(
+        running.notebook_id, running.attempt.conversation_id, attempt.id
+    ).checking_started
     assert failure_rows(store) == []
     assert answer_count(store) == 0
 

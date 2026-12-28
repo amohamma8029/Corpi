@@ -284,6 +284,7 @@ class ProviderService:
         admit: Callable[[sqlite3.Connection], bool] | None = None,
         recheck_admission: bool = False,
         retry_admit: Callable[[sqlite3.Connection], bool] | None = None,
+        should_stop: Callable[[], bool] | None = None,
     ) -> ProviderCallResult:
         if call_type not in CALL_TYPES:
             raise ValueError("unsupported model call type")
@@ -349,6 +350,8 @@ class ProviderService:
                 retry_guard = admit if retry_admit is None else retry_admit
 
                 async def check_retry_admission() -> None:
+                    if should_stop is not None and should_stop():
+                        raise ProviderCancelled(possibly_processed=False)
                     admitted = await _write_usage(partial(self._store.check_admission, retry_guard))
                     if not admitted:
                         raise ProviderFailure(

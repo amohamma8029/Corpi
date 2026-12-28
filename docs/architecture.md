@@ -825,9 +825,10 @@ repaired response is still invalid, the attempt fails without saving. Format rep
 requests use the shared request budget, checked model/output allowance, M2.1 usage recording, and M2.2
 lifecycle admission guards; over-budget, unknown-limit, token-count, malformed-checker, provider, and
 unknown-outcome failures fail closed without saving unchecked content or replaying an uncertain call.
-Retryable generation 503/connect responses recheck the M2.2 generation admission guard after backoff,
-while Stop or source invalidation blocks the retry; a read timeout or disconnect after sending records
-an unknown outcome and is not replayed.
+Packed generation budget checks recheck the running attempt and stop callback before counting tokens.
+Retryable generation 503/connect responses, and retries for repair or checking, recheck their M2.2
+admission guard and stop callback after backoff, while persisted Stop or source invalidation also blocks
+the retry; a read timeout or disconnect after sending records an unknown outcome and is not replayed.
 
 The deterministic reference check runs before paid support checks and accepts only citations resolving
 to saved passages in the exact selected source version and extracted passage, with ranges inside the
