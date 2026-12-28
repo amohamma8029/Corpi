@@ -6,6 +6,8 @@ import asyncio
 from dataclasses import dataclass
 from typing import Any
 
+from starlette.concurrency import run_in_threadpool
+
 from core.jobs.runner import PaidCallOutcomeUnknown
 from core.providers.errors import ProviderCancelled, ProviderFailure
 from core.providers.protocol import JSONSchema
@@ -103,6 +105,8 @@ class RequestBudget:
             raise ValueError("Safety margin must be a non-negative integer.")
         limits = self._providers.model_token_limits(selected_model)
         if limits is None or limits.input_token_limit is None:
+            # A provider that has not been configured may not have a model catalog yet.
+            await run_in_threadpool(self._providers.require_call_configuration)
             raise QuestionBudgetError(
                 "model_limit_unknown",
                 "The selected model's context limit is unavailable. Rediscover provider models.",
