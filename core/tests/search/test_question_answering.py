@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 from collections.abc import Callable
 from dataclasses import replace
 from functools import wraps
@@ -2085,6 +2086,126 @@ async def test_generation_retry_rechecks_admission_after_backoff(
     assert not questions.load_attempt_status(
         running.notebook_id, running.attempt.conversation_id, attempt.id
     ).checking_started
+    assert failure_rows(store) == []
+    assert answer_count(store) == 0
+
+
+@async_test
+async def test_generation_retry_blocks_cancellation_during_admission_check(
+    store, original, monkeypatch
+):
+    questions, _, _, attempt, running, pdf, passage = start_question(store, original)
+    retrieval = retrieval_result(pdf, passage)
+    stopped = {"value": False}
+    admission_started = threading.Event()
+    admission_release = threading.Event()
+    original_retry_admit = questions.admit_generation_retry
+    generation_attempts = {"count": 0}
+
+    def paused_retry_admit(*args, **kwargs):
+        admitted = original_retry_admit(*args, **kwargs)
+        admission_started.set()
+        assert admission_release.wait(10)
+        return admitted
+
+    monkeypatch.setattr(questions, "admit_generation_retry", paused_retry_admit)
+
+    def responder(kind, _body, _number):
+        if kind == "generation":
+            generation_attempts["count"] += 1
+            return httpx.Response(
+                503,
+                headers={"retry-after": "0"},
+                json={"error": {"message": "controlled unavailable"}},
+            )
+        raise AssertionError(kind)
+
+    provider, requests = configured_provider(store, responder)
+    update_provider_policy(store, "generation", attempts=2)
+    task = asyncio.create_task(
+        QuestionAnswerService(questions, provider).answer_question(
+            running,
+            retrieval,
+            should_stop=lambda: stopped["value"],
+        )
+    )
+    try:
+        await asyncio.wait_for(asyncio.to_thread(admission_started.wait, 5), 5)
+        stopped["value"] = True
+    finally:
+        admission_release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 5)
+    assert [request["kind"] for request in requests] == ["generation"]
+    assert generation_attempts["count"] == 1
+    usage = provider.usage()
+    assert len(usage) == 1
+    assert (usage[0].call_type, usage[0].outcome, usage[0].error_code) == (
+        "generation",
+        "cancelled",
+        "cancelled",
+    )
+    assert usage[0].parent_request_id == attempt.id
+    assert not questions.load_attempt_status(
+        running.notebook_id, running.attempt.conversation_id, attempt.id
+    ).checking_started
+    assert failure_rows(store) == []
+    assert answer_count(store) == 0
+
+
+@async_test
+async def test_initial_generation_blocks_cancellation_after_admission_check(
+    store, original, monkeypatch
+):
+    questions, _, _, attempt, running, pdf, passage = start_question(store, original)
+    retrieval = retrieval_result(pdf, passage)
+    stopped = {"value": False}
+    admission_started = threading.Event()
+    admission_release = threading.Event()
+    original_admit = questions.admit_generation
+
+    def paused_admit(*args, **kwargs):
+        admitted = original_admit(*args, **kwargs)
+        admission_started.set()
+        assert admission_release.wait(10)
+        return admitted
+
+    monkeypatch.setattr(questions, "admit_generation", paused_admit)
+
+    def responder(kind, _body, _number):
+        if kind == "generation":
+            return candidate_json("no_answer")
+        raise AssertionError(kind)
+
+    provider, requests = configured_provider(store, responder)
+    task = asyncio.create_task(
+        QuestionAnswerService(questions, provider).answer_question(
+            running,
+            retrieval,
+            should_stop=lambda: stopped["value"],
+        )
+    )
+    try:
+        await asyncio.wait_for(asyncio.to_thread(admission_started.wait, 5), 5)
+        stopped["value"] = True
+    finally:
+        admission_release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 5)
+    assert requests == []
+    usage = provider.usage()
+    assert len(usage) == 1
+    assert (usage[0].call_type, usage[0].outcome, usage[0].error_code) == (
+        "generation",
+        "cancelled",
+        "cancelled",
+    )
+    assert usage[0].parent_request_id == attempt.id
+    attempt_status = questions.load_attempt_status(
+        running.notebook_id, running.attempt.conversation_id, attempt.id
+    )
+    assert attempt_status.generation_started
+    assert not attempt_status.checking_started
     assert failure_rows(store) == []
     assert answer_count(store) == 0
 
