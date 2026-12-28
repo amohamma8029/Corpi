@@ -353,6 +353,8 @@ class ProviderService:
                     if should_stop is not None and should_stop():
                         raise ProviderCancelled(possibly_processed=False)
                     admitted = await _write_usage(partial(self._store.check_admission, retry_guard))
+                    if should_stop is not None and should_stop():
+                        raise ProviderCancelled(possibly_processed=False)
                     if not admitted:
                         raise ProviderFailure(
                             "question_call_not_admitted",
@@ -366,6 +368,8 @@ class ProviderService:
                 # their own durable recheck and a known-unprocessed prior outcome.
                 attempts = 1
         try:
+            if should_stop is not None and should_stop():
+                raise ProviderCancelled(possibly_processed=False)
             client = self._client_factory(api_key)
             result = await client.generate(
                 model=model,
