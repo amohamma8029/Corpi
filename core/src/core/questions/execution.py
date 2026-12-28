@@ -85,6 +85,7 @@ class RunningQuestion:
         schema: JSONSchema | None = None,
         model: str | None = None,
         max_output_tokens: int | None = None,
+        should_stop: Callable[[], bool] = lambda: False,
     ) -> ProviderCallResult:
         """Admit the exact packed inputs and the pending receipt together before sending."""
         admit = partial(
@@ -115,6 +116,7 @@ class RunningQuestion:
             admit=admit,
             recheck_admission=True,
             retry_admit=retry_admit,
+            should_stop=should_stop,
         )
 
     async def repair_format_with_provider(
@@ -126,6 +128,7 @@ class RunningQuestion:
         schema: JSONSchema,
         model: str,
         max_output_tokens: int,
+        should_stop: Callable[[], bool] = lambda: False,
     ) -> ProviderCallResult:
         admit = partial(
             self._store.admit_format_repair,
@@ -144,6 +147,7 @@ class RunningQuestion:
             parent_request_id=self.attempt.id,
             admit=admit,
             recheck_admission=True,
+            should_stop=should_stop,
         )
 
     async def check_support_with_provider(
@@ -155,6 +159,7 @@ class RunningQuestion:
         schema: JSONSchema,
         model: str,
         max_output_tokens: int,
+        should_stop: Callable[[], bool] = lambda: False,
     ) -> ProviderCallResult:
         admit = partial(
             self._store.admit_support_check,
@@ -173,6 +178,7 @@ class RunningQuestion:
             parent_request_id=self.attempt.id,
             admit=admit,
             recheck_admission=True,
+            should_stop=should_stop,
         )
 
     async def retry_citation_with_provider(
@@ -184,6 +190,7 @@ class RunningQuestion:
         schema: JSONSchema,
         model: str,
         max_output_tokens: int,
+        should_stop: Callable[[], bool] = lambda: False,
     ) -> ProviderCallResult:
         admit = partial(
             self._store.admit_citation_retry,
@@ -202,6 +209,7 @@ class RunningQuestion:
             parent_request_id=self.attempt.id,
             admit=admit,
             recheck_admission=True,
+            should_stop=should_stop,
         )
 
     async def load_history(self) -> QuestionHistory:
