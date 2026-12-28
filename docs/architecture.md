@@ -791,8 +791,8 @@ then use a separate model call to assess whether the text supports the claim.
 
 | Check | Required behavior |
 | --- | --- |
-| A: deterministic reference check | Use application rules to verify the passage ID and source version. Confirm that the passage exists and belongs to the locally stored source/version referenced by the answer. |
-| B: semantic support check | Send the factual claim and cited passage through the shared model interface in a separate structured verification call. Require one of the support labels below. The verifier model/provider remains **Needs Decision**. |
+| A: deterministic reference check | Use application rules to verify the passage ID and source version. Confirm that the passage exists and belongs to the locally stored source/version referenced by the answer, and that any cited range falls inside the passage mapping supplied in the packed evidence. |
+| B: semantic support check | Send the factual claim and cited passage through the shared model interface in a separate structured verification call using the configured checker model and `support_check` call type. Require one of the support labels below. |
 
 | Support label | Meaning |
 | --- | --- |
@@ -802,8 +802,9 @@ then use a separate model call to assess whether the text supports the claim.
 | Conflicting | Relevant sources give incompatible accounts. |
 
 Show source disagreements and allow one retry when a citation check fails. If that retry also
-fails, remove unsupported claims, narrow partial claims to what the evidence supports, or return
-an insufficient-evidence response.
+fails, remove claims with invalid references or unsupported support, keep fully supported,
+partially supported, and conflicting checked claims with their verified labels, recompute coverage,
+or return a checked no-answer response when no claims remain.
 
 Save failures as queryable local `citation_check_failures` records in Corpi-managed app data under
 the user's OS account. Each record contains the answer/claim IDs, cited passage/source-version IDs,
@@ -811,6 +812,46 @@ failure reason, attempt number, and timestamp. Keep source text and model replie
 
 Opening a citation must show the exact saved citation passage in context. Users can save a validated
 answer as a note.
+
+M2.5 implements this checking flow as an internal `QuestionAnswerService` that fits the M2.2
+`QuestionWorker` boundary. The model's raw candidate response (answer schema version 1) is a strict JSON
+object with only `schema_version`, `answer_coverage` (`full`, `partial`, or `no_answer`), and ordered
+`claims`. Each claim has a unique `claim_id`, text, and non-empty citations shaped as saved passage
+references (`source_id`, `source_version_id`, `passage_id`, and optional paired `text_range`). Responses
+with unchecked prose fields, extra fields, malformed shapes, or invalid coverage/claim combinations are
+malformed responses, not answers. One `format_repair` call may repair a malformed response; if the
+repaired response is still invalid, the attempt fails without saving. Format repair and the one allowed
+`citation_retry` are separate call types and allowances. All generation, repair, support-check, and retry
+requests use the shared request budget, checked model/output allowance, M2.1 usage recording, and M2.2
+lifecycle admission guards; over-budget, unknown-limit, token-count, malformed-checker, provider, and
+unknown-outcome failures fail closed without saving unchecked content or replaying an uncertain call.
+Packed generation budget checks recheck the running attempt and stop callback before counting tokens.
+Retryable generation 503/connect responses, and retries for repair or checking, recheck their M2.2
+admission guard and stop callback after backoff, then check the callback again after the admission
+database confirmation and immediately before sending. The initial request also checks the callback after
+its admission confirmation. Persisted Stop or source invalidation also blocks the send; a read timeout or
+disconnect after sending records an unknown outcome and is not replayed.
+
+The deterministic reference check runs before paid support checks and accepts only citations resolving
+to saved passages in the exact selected source version and extracted passage, with ranges inside the
+packed evidence mapping. Missing passages, wrong versions, outside-evidence passages, retrieval chunks,
+notes, summaries, facts, malformed identifiers, and invalid ranges are recorded in
+`qa_citation_check_failures` with candidate/claim IDs, check number (1 for the initial candidate, 2 for
+the citation retry), reason code, attempted citation identities, and timestamp. A separate
+`support_check` call per claim sees only the claim and its cited saved passage text. `conflicting` is a
+valid checked outcome; `partially_supported` and `unsupported` trigger the one citation retry. After a
+failed retry, invalid-reference and unsupported claims are removed, `fully_supported`,
+`partially_supported`, and `conflicting` claims keep their verified labels, coverage becomes `partial`
+when claims were removed or `no_answer` when none remain.
+
+The validated-result handoff is a `CheckedAnswer` returned to M2.2's guarded
+`complete_checked_answer`; M2.5 never writes `qa_answers` or notes directly. Its saved payload uses
+answer schema version 1 and rendering version 1 with `answer_coverage`, `answer` (derived only from the
+retained checked claim texts), checked `claims` carrying `support` labels and citations, `caveats`, and
+`source_conflicts` for conflicting claims. Its `retrieval_settings_json` carries the M2.4 settings and
+its ordered, deduplicated `citations` contain only citations supporting retained claims, while
+`qa_checked_passages` and `qa_used_versions` retain the full packed-input dependencies. M2.6 consumes
+this validated payload for display; M2.8 resolves its saved passage citations.
 
 ### Notes and artifacts
 

@@ -20,7 +20,12 @@ from core.questions.answers import (
     save_checked_answer,
 )
 from core.questions.check_failures import CitationCheckFailure, save_citation_check_failure
-from core.questions.citations import SavedPassageRef, SavedPdfPassage, lookup_saved_pdf_passage
+from core.questions.citations import (
+    SavedPassageRef,
+    SavedPassageUnavailable,
+    SavedPdfPassage,
+    lookup_saved_pdf_passage,
+)
 from core.questions.history import (
     FollowUpContext,
     HistoryMessage,
@@ -469,6 +474,104 @@ class ConversationStore:
             return None
         return row
 
+    def _admit_stage_question(
+        self,
+        connection: sqlite3.Connection,
+        notebook_id: str,
+        conversation_id: str,
+        attempt_id: str,
+        owner_instance_id: str,
+        *,
+        require_checking: bool,
+    ) -> bool:
+        row = self._admit_running_question(
+            connection, notebook_id, conversation_id, attempt_id, owner_instance_id
+        )
+        if row is None or not row["generation_started"]:
+            return False
+        if bool(row["checking_started"]) != require_checking:
+            return False
+        if has_unavailable_used_version(connection, attempt_id):
+            _set_attempt_status(connection, attempt_id, "interrupted", "source_changed")
+            return False
+        return True
+
+    def admit_generation_retry(
+        self,
+        connection: sqlite3.Connection,
+        notebook_id: str,
+        conversation_id: str,
+        attempt_id: str,
+        *,
+        owner_instance_id: str,
+    ) -> bool:
+        """Recheck a generation retry after backoff while generation remains current."""
+        return self._admit_stage_question(
+            connection,
+            notebook_id,
+            conversation_id,
+            attempt_id,
+            owner_instance_id,
+            require_checking=False,
+        )
+
+    def admit_format_repair(
+        self,
+        connection: sqlite3.Connection,
+        notebook_id: str,
+        conversation_id: str,
+        attempt_id: str,
+        *,
+        owner_instance_id: str,
+    ) -> bool:
+        """Admit repair only during generation, before checking starts."""
+        return self._admit_stage_question(
+            connection,
+            notebook_id,
+            conversation_id,
+            attempt_id,
+            owner_instance_id,
+            require_checking=False,
+        )
+
+    def admit_support_check(
+        self,
+        connection: sqlite3.Connection,
+        notebook_id: str,
+        conversation_id: str,
+        attempt_id: str,
+        *,
+        owner_instance_id: str,
+    ) -> bool:
+        """Admit one paid support check only while checking stays owned and current."""
+        return self._admit_stage_question(
+            connection,
+            notebook_id,
+            conversation_id,
+            attempt_id,
+            owner_instance_id,
+            require_checking=True,
+        )
+
+    def admit_citation_retry(
+        self,
+        connection: sqlite3.Connection,
+        notebook_id: str,
+        conversation_id: str,
+        attempt_id: str,
+        *,
+        owner_instance_id: str,
+    ) -> bool:
+        """Admit one paid citation retry while checking remains active and valid."""
+        return self._admit_stage_question(
+            connection,
+            notebook_id,
+            conversation_id,
+            attempt_id,
+            owner_instance_id,
+            require_checking=True,
+        )
+
     def begin_attempt(
         self,
         notebook_id: str,
@@ -785,6 +888,20 @@ class ConversationStore:
             if not 0 <= ordinal < len(citations):
                 raise ConversationUnavailable()
             return lookup_saved_pdf_passage(connection, notebook_id, citations[ordinal])
+
+    def load_saved_passages(
+        self, notebook_id: str, references: Sequence[SavedPassageRef]
+    ) -> tuple[SavedPdfPassage | None, ...]:
+        """Resolve saved passages in one read snapshot for answer reference checks."""
+        validate_id(notebook_id)
+        with self._persistence._transaction(write=False) as connection:
+            resolved: list[SavedPdfPassage | None] = []
+            for reference in references:
+                try:
+                    resolved.append(lookup_saved_pdf_passage(connection, notebook_id, reference))
+                except SavedPassageUnavailable:
+                    resolved.append(None)
+            return tuple(resolved)
 
     def interrupt_abandoned_attempts(self, current_owner_instance_id: str) -> int:
         """Interrupt prior work at startup, with exclusive ownership of the library."""
