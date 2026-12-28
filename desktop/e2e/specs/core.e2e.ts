@@ -322,7 +322,7 @@ async function checkChatViewport(width: number, height: number) {
   await expect(layout).toEqual({ width, height, noHorizontalOverflow: true, controlsReachable: true });
 }
 
-async function verifyQuestionUnavailable(notebookId: string, filename: string, draft: string) {
+async function verifyStaleQuestionSelection(notebookId: string, filename: string, draft: string) {
   await browser.execute((book, name) => {
     const realFetch = window.fetch;
     const probe = { replies: [] as number[], controlledReady: false, restore: () => { window.fetch = realFetch; } };
@@ -337,11 +337,10 @@ async function verifyQuestionUnavailable(notebookId: string, filename: string, d
       }
       if (url.pathname !== `${notebook}/questions/ready-pdfs` || !response.ok) return response;
       if ((await response.clone().json() as unknown[]).length) {
-        throw new Error("The no-model 503 check requires a disposable notebook with no search-ready PDFs");
+        throw new Error("The stale selection check requires a disposable notebook with no search-ready PDFs");
       }
-      // Only the UI readiness decision is controlled. The real core supplies the
-      // saved source/version and returns the POST status. Without readiness this
-      // offline profile correctly disables Send.
+      // Simulate a stale ready list. The real submission must reject the
+      // unindexed source before any retrieval or provider call.
       const sources = await realFetch(new URL(`${notebook}/sources`, url), { headers: init?.headers }).then(r => r.json());
       const source = (sources as Array<{ id: string; current_import_filename: string }>).find(s => s.current_import_filename === name);
       if (!source) throw new Error("Native Chat fixture was not saved by the core");
@@ -356,15 +355,15 @@ async function verifyQuestionUnavailable(notebookId: string, filename: string, d
     await $('.notebook-chat [aria-label="Refresh Chat"]').click();
     await $('.notebook-chat [aria-label="Send"]').waitForEnabled();
     await $('.notebook-chat [aria-label="Send"]').click();
-    await expect($(".chat-status--notice")).toHaveText(/Question processing isn’t available right now/);
+    await expect($(".chat-status--notice")).toHaveText(/No PDFs are ready for questions yet/);
     await expect($(draftInput)).toHaveValue(draft);
     const observation = await browser.execute(() => ({
       controlledReady: window.__corpiQuestionProbe!.controlledReady,
       replies: window.__corpiQuestionProbe!.replies,
     }));
-    await expect(observation).toEqual({ controlledReady: true, replies: [503] });
-    record("native-chat-question-unavailable", observation);
-    await browser.saveScreenshot(path.join(results, "chat-1024x768-503.png"));
+    await expect(observation).toEqual({ controlledReady: true, replies: [409] });
+    record("native-chat-stale-selection", observation);
+    await browser.saveScreenshot(path.join(results, "chat-1024x768-stale-selection.png"));
   } finally {
     await browser.execute(() => window.__corpiQuestionProbe?.restore());
   }
@@ -902,7 +901,7 @@ describe("Corpi native notebook and PDF workflow", () => {
       await expect($("#settings-page-title")).toBeDisplayed();
       await openWorkspaceView("Chat");
       await expect($(draftInput)).toHaveValue(draft);
-      if (process.env.CORPI_E2E_EXPECT_QUESTION_503 === "1") {
+      if (process.env.CORPI_E2E_NO_READY_PDFS === "1") {
         await expect($('.notebook-chat [aria-label="Send"]')).toBeDisabled();
       }
       await browser.waitUntil(() => browser.execute(() =>
@@ -917,8 +916,8 @@ describe("Corpi native notebook and PDF workflow", () => {
       await checkChatViewport(width, height);
       await browser.saveScreenshot(path.join(results, `chat-${width}x${height}.png`));
 
-      if (width === 1024 && process.env.CORPI_E2E_EXPECT_QUESTION_503 === "1") {
-        await verifyQuestionUnavailable(notebook, fixture.filename, draft);
+      if (width === 1024 && process.env.CORPI_E2E_NO_READY_PDFS === "1") {
+        await verifyStaleQuestionSelection(notebook, fixture.filename, draft);
       }
 
       await browser.refresh();

@@ -1,14 +1,13 @@
 # Corpi
 
 Corpi is an in-development, single-user desktop app for working with imported sources.
-The current `main` branch includes notebooks, saved PDF imports, a PDF viewer, text
-extraction and readability review. Local Words/Meaning search is being developed
-separately in [PR #16](https://github.com/amohamma8029/Corpi/pull/16); it is not yet
-part of `main`. Search and model setup documented below are on
-`feat/search-local-index`.
+You can import and review PDFs, search them locally by Words or Meaning, and read
+them in the notebook. This branch also connects Chat and Notes to checked answers.
 
-Notebooks and imported files stay on the user's device. Provider-generated answers
-and external model-provider configuration are planned, not implemented here.
+Corpi stores notebooks and PDFs on your device. Asking a question sends your question,
+selected passages and relevant conversation history to Google Gemini. Token counting
+also sends text to Gemini, and claim checks send each claim with its cited passages.
+Provider calls may incur charges. You can use Library and local search without a Gemini key.
 
 ## Development status and limits
 
@@ -201,8 +200,8 @@ a cumulative 1,000,000,000 received-byte ceiling, and a 30-second no-bytes deadl
 
 ### Generation provider setup
 
-M2.1 adds Google Gemini as the first generation provider. Open **Generation provider** in the
-notebook panel, accept the free-tier notice, and paste a Google AI Studio API key. The key is sent
+In Chat, open **Provider settings**, select Google Gemini, paste a Google AI Studio API key,
+review and accept the free-tier notice, then save. The key is sent
 once to the local core and stored in the operating-system keychain (Windows Credential Locker,
 macOS Keychain, or Linux Secret Service); it is never written to the Corpi database or shown again.
 On Linux, the desktop session needs a running Secret Service provider such as GNOME Keyring or
@@ -216,6 +215,21 @@ output allowance, and bounded timeouts. A 429 or 503 response, or a connection f
 request is sent, may be retried within the recorded attempt cap; a timeout or disconnect after
 sending is recorded as an unknown outcome and is not replayed automatically. Automated checks use a fake provider; a live Gemini test remains acceptance
 evidence for the milestone.
+
+### Ask about a PDF
+
+Create a conversation in Chat and use the paperclip to select or import PDFs.
+Wait for search preparation to finish before sending. Each conversation remembers
+its own selection. Opening a PDF or following a citation leaves that selection intact.
+
+You can switch views while Corpi works. Chat shows progress until the core saves a
+checked result. A result can cover all, part or none of the question. Check the support
+label beside each claim and open a numbered citation to inspect the original PDF.
+**Save to Notes** keeps a link to the saved reply. Reopen it from Notes and use
+**Show answer in Chat** to return to the original conversation.
+
+**Stop** prevents an unfinished answer from being saved. A provider request already
+sent may still incur a charge. **Ask again** starts a new attempt with the current PDF selection.
 
 ### Search runtime upgrades and recovery
 

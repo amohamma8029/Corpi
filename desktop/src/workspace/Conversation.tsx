@@ -15,7 +15,7 @@ export function Conversation({ title, conversations, conversationId, onConversat
   status, onSend, onStop, onCitation, notes, notesOpen, onNotesOpenChange, onNoteSavedChange, attachments, models, notice,
   active = true, positions, controls, emptyMessage, sendDisabled, composerTools,
   stopDisabled, messageActions, waitingText = "Waiting for a reply…", providerSettings, maxDraftLength,
-  loadingHistory = false, noteSelection, onNoteOrigin }: {
+  loadingHistory = false, noteAction, noteSelection, onNoteOrigin }: {
   title: string;
   conversations: readonly { id: string; title: string }[];
   conversationId: string;
@@ -46,6 +46,7 @@ export function Conversation({ title, conversations, conversationId, onConversat
   providerSettings?: ReactNode;
   maxDraftLength?: number;
   loadingHistory?: boolean;
+  noteAction?: (message: Message) => ReactNode;
   noteSelection?: {
     selected: Note | undefined;
     onSelect: (note: Note | undefined) => void;
@@ -194,6 +195,7 @@ export function Conversation({ title, conversations, conversationId, onConversat
                 }}>
                 <Icon name="bookmark" />
               </Button> : null}
+              {noteAction?.(message)}
               <CopyAnswer message={message} />
             </div> : null}
           </article>;

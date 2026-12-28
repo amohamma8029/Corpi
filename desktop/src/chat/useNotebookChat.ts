@@ -1,12 +1,13 @@
 import { useEffect, useReducer, useRef, type RefObject } from "react";
 import { CoreApiError, type CoreConnection, type NotebookSource } from "../api/client";
 import {
-  createConversation, getQuestionStatus, listConversations, listReadyQuestionPdfs, openConversation, savePicker, stopQuestion,
+  createConversation, getQuestionStatus, listConversations, listReadyQuestionPdfs, openAnswer, openConversation, savePicker, stopQuestion,
   type AttemptStatus, type ConversationAddress, type ConversationRecord, type ConversationView, type SelectedPdf,
 } from "../api/questions";
 import type { AttachmentSource } from "../workspace/Composer";
 import type { Message } from "../workspace/Conversation";
 import { isPendingQuestion, QuestionRun } from "./questionRun";
+import { savedReply, unavailableReply } from "./savedReply";
 
 export interface NotebookVisit { id: string }
 
@@ -15,6 +16,7 @@ interface Thread {
   draft: string;
   draftRevision: number;
   saved: ConversationView | null;
+  replies: ReadonlyMap<string, Message>;
   read: number;
   reading: boolean;
   pickerWriting: boolean;
@@ -49,7 +51,7 @@ function threadFor(session: ChatSession, address: ConversationAddress): Thread {
   let thread = session.threads.get(address.conversationId);
   if (!thread) {
     thread = {
-      address, draft: "", draftRevision: 0, saved: null, read: 0, reading: false,
+      address, draft: "", draftRevision: 0, saved: null, replies: new Map(), read: 0, reading: false,
       pickerWriting: false, pickerChoices: null, error: null,
     };
     session.threads.set(address.conversationId, thread);
@@ -65,15 +67,9 @@ function sameIds(a: string[], b: string[]) {
   return a.length === b.length && a.every((id, index) => id === b[index]);
 }
 
-export function unavailableReply(id: string): Message {
-  return {
-    id, role: "answer", paragraphs: [],
-    unavailable: "This saved reply uses a format this version of Corpi can’t display.",
-  };
-}
-
 export function displayedMessages(
-  saved: ConversationView["messages"] | undefined, attempt: AttemptStatus | undefined, submitted: Thread["submitted"],
+  saved: ConversationView["messages"] | undefined, replies: Thread["replies"] | undefined,
+  attempt: AttemptStatus | undefined, submitted: Thread["submitted"],
 ): Message[] {
   const messages = (saved ?? []).flatMap((message): Message[] => {
     if (message.role === "user" && message.user_text !== null) {
@@ -83,7 +79,8 @@ export function displayedMessages(
       }];
     }
     if (message.role === "assistant" && message.answer_id) {
-      return [unavailableReply(message.id)];
+      const reply = replies?.get(message.id);
+      return reply ? [reply] : [];
     }
     return [];
   });
@@ -189,10 +186,26 @@ export function useNotebookChat(
       if (saved.conversation.id !== owner.address.conversationId || saved.conversation.notebook_id !== owner.address.notebookId) {
         throw new Error("Core returned a different conversation.");
       }
+      const replies = new Map(await Promise.all(saved.messages.flatMap(message => {
+        const answerId = message.answer_id;
+        if (message.role !== "assistant" || !answerId) return [];
+        return [openAnswer(connection, owner.address, answerId, signal).then((answer): readonly [string, Message] => {
+          if (answer?.id !== answerId || answer.message_id !== message.id) {
+            return [message.id, unavailableReply(message.id, "This saved reply doesn’t match its message.")];
+          }
+          return [message.id, savedReply(answer, owner.address)];
+        }).catch((cause): readonly [string, Message] => [
+          message.id,
+          unavailableReply(message.id, cause instanceof CoreApiError && cause.status === 404
+            ? "This saved reply is no longer available." : "Couldn’t load this saved reply. Refresh Chat to try again."),
+        ])];
+      })));
+      if (!current()) return;
       // A read can finish after a picker write. Keep the newer saved revision and its exact IDs.
       if (owner.saved && saved.conversation.picker_revision < owner.saved.conversation.picker_revision) {
         owner.saved = { ...owner.saved, messages: saved.messages };
       } else owner.saved = saved;
+      owner.replies = replies;
       if (owner.terminal) rememberTerminal(owner, owner.terminal);
       if (owner.uncertain === "unchecked") owner.uncertain = "reviewed";
       owner.error = null;

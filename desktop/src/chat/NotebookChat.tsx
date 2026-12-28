@@ -30,15 +30,17 @@ export function NotebookChat({ chat, connection, notebookId, active, onImport, o
   const { book, thread, conversationId } = chat;
   const notes = useSavedNotes(connection, notebookId, active, book?.conversations ?? []);
   const saved = thread?.saved?.messages;
+  const replies = thread?.replies;
   const attempt = thread?.run?.attempt ?? thread?.terminal;
   const submitted = thread?.submitted;
-  const messages = useMemo(() => displayedMessages(saved, attempt, submitted), [saved, attempt, submitted]);
+  const messages = useMemo(() => displayedMessages(saved, replies, attempt, submitted), [saved, replies, attempt, submitted]);
   const history = useMemo(() => new Map(saved?.map(message => [message.id, message])), [saved]);
   if (!book) return null;
   const record = book.conversations?.find(conversation => conversation.id === conversationId);
   const notice = thread?.questionError ?? thread?.error ?? book.error ?? book.readyError
     ?? (thread?.run?.needsStatus ? "The reply’s status is uncertain. Check its status before sending again."
       : thread?.pickerWriting ? "Saving PDF choices…"
+        : thread?.terminal?.status === "completed" && thread.reading ? "Loading saved reply…"
         : thread?.saved && thread.draft.trim() && !chat.selected.length ? "Attach a ready PDF before sending." : undefined);
 
   return <Conversation active={active} positions={book.scrollPositions}
@@ -73,6 +75,28 @@ export function NotebookChat({ chat, connection, notebookId, active, onImport, o
       </div>;
     }}
     onCitation={onCitation} notes={notes.notes} notesOpen={notes.open}
+    noteAction={message => {
+      if (!thread || !message.checked) return null;
+      const { answerId } = message.checked;
+      const saved = notes.byAnswer.get(answerId);
+      const status = notes.saveStatus.get(answerId);
+      return <>
+        <Button className="chat-bookmark chat-note-save" variant="quiet" size="compact" data-saved={Boolean(saved)}
+          aria-disabled={status?.saving || undefined} onClick={() => {
+            if (status?.saving) return;
+            if (saved) {
+              notes.setOpen(true);
+              notes.selection.onSelect(saved);
+            } else void notes.save(thread.address, answerId);
+          }}>
+          <Icon name="bookmark" /> {saved ? "View saved note" : status?.saving ? "Saving…" : "Save to Notes"}
+        </Button>
+        <span className={saved && status?.success ? "chat-status chat-note-save__status" : "visually-hidden"} role="status">
+          {saved && status?.success ? "Saved to Notes." : ""}
+        </span>
+        {status?.error && !saved ? <p className="chat-status chat-status--notice chat-note-save__status" role="alert">{status.error}</p> : null}
+      </>;
+    }}
     onNotesOpenChange={notes.setOpen} noteSelection={notes.selection} onNoteOrigin={chat.openNoteOrigin} notice={notice}
     loadingHistory={Boolean(thread && (thread.reading || !thread.saved && !thread.error))}
     attachments={{
