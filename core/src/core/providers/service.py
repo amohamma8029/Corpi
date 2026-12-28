@@ -295,19 +295,7 @@ class ProviderService:
         if model is not None and (not isinstance(model, str) or not model.strip()):
             raise ValueError("model must not be empty")
         settings = self._load_or_default()
-        if not settings.free_tier_acknowledged:
-            raise ProviderFailure(
-                "free_tier_acknowledgement_required",
-                "Confirm the provider's free-tier data-use notice before using it.",
-                status=409,
-            )
-        api_key = self._credential()
-        if api_key is None:
-            raise ProviderFailure(
-                "credential_missing",
-                "Configure a provider API key first.",
-                status=409,
-            )
+        api_key = self._require_call_credential(settings)
         if parent_request_id is not None:
             parent_request_id = parent_request_id.strip()
             if not parent_request_id or len(parent_request_id) > 200:
@@ -519,19 +507,7 @@ class ProviderService:
         model: str | None = None,
     ) -> int:
         settings = self._load_or_default()
-        if not settings.free_tier_acknowledged:
-            raise ProviderFailure(
-                "free_tier_acknowledgement_required",
-                "Confirm the provider's free-tier data-use notice before using it.",
-                status=409,
-            )
-        api_key = self._credential()
-        if api_key is None:
-            raise ProviderFailure(
-                "credential_missing",
-                "Configure a provider API key first.",
-                status=409,
-            )
+        api_key = self._require_call_credential(settings)
         timeout_seconds, _, deadline_seconds = self._policy(settings, "settings_test")
         client = self._client_factory(api_key)
         try:
@@ -577,6 +553,26 @@ class ProviderService:
 
     def _credential(self) -> str | None:
         return self._credentials.get(PROVIDER_ID)
+
+    def require_call_configuration(self) -> None:
+        """Check authorization and credential availability without sending a request."""
+        self._require_call_credential(self._load_or_default())
+
+    def _require_call_credential(self, settings: ProviderSettings) -> str:
+        if not settings.free_tier_acknowledged:
+            raise ProviderFailure(
+                "free_tier_acknowledgement_required",
+                "Confirm the provider's free-tier data-use notice before using it.",
+                status=409,
+            )
+        api_key = self._credential()
+        if api_key is None:
+            raise ProviderFailure(
+                "credential_missing",
+                "Configure a provider API key first.",
+                status=409,
+            )
+        return api_key
 
     def _model_for(self, call_type: str) -> str:
         settings = self._load_or_default()

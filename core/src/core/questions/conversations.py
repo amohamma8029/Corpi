@@ -858,7 +858,7 @@ class ConversationStore:
         attempt_id: str,
         *,
         owner_instance_id: str,
-        busy: bool = False,
+        reason_code: str = "question_processing_failed",
     ) -> QuestionAttempt:
         _validate_conversation_ids(notebook_id, conversation_id)
         validate_id(attempt_id)
@@ -869,12 +869,7 @@ class ConversationStore:
                 "accepted",
                 "running",
             ):
-                row = _set_attempt_status(
-                    connection,
-                    attempt_id,
-                    "failed",
-                    "question_busy" if busy else "question_processing_failed",
-                )
+                row = _set_attempt_status(connection, attempt_id, "failed", reason_code)
             return _attempt(connection, row)
 
     def open_answer_citation(

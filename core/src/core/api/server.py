@@ -19,10 +19,15 @@ from core.persistence.models import new_id
 from core.persistence.store import PersistenceStore
 from core.providers.credentials import KeyringCredentialStore
 from core.providers.service import ProviderService
+from core.questions.answering import QuestionAnswerService
+from core.questions.answers import CheckedAnswer
 from core.questions.conversations import ConversationStore
+from core.questions.execution import QuestionExecution, RunningQuestion
+from core.questions.retrieval import QuestionRetrieval
 from core.search.handoff import SearchCoordinator
 from core.search.install import ModelSetupService
 from core.search.preparation import build_search_steps
+from core.search.query import QueryService
 from core.search.switching import NotebookModelService
 
 READY_MARKER = "CORPI_CORE_READY"
@@ -100,7 +105,6 @@ def main() -> None:
 
         store = PersistenceStore(database)
         owner_instance_id = f"core-{new_id()}"
-        questions = ConversationStore.open_and_recover(store, owner_instance_id)
         fingerprint_locks = FingerprintLockCoordinator()
         step_sets = register_pdf_extract_steps(store)
         models_directory = database_config.data_dir / "models"
@@ -116,6 +120,22 @@ def main() -> None:
         model_setup = ModelSetupService(store, notify=runner.notify)
         notebook_models = NotebookModelService(store, notify=runner.notify)
         provider_service = ProviderService(store, KeyringCredentialStore())
+        search_queries = QueryService(store, models_directory)
+        questions = ConversationStore(store)
+        retrieval = QuestionRetrieval(questions, search_queries)
+        answers = QuestionAnswerService(questions, provider_service)
+
+        async def answer_question(question: RunningQuestion) -> CheckedAnswer:
+            evidence = await retrieval.retrieve(
+                question.notebook_id,
+                question.attempt.conversation_id,
+                question.attempt.id,
+                owner_instance_id=question.attempt.owner_instance_id,
+                query=question.text,
+            )
+            return await answers.answer_question(question, evidence)
+
+        question_execution = QuestionExecution(questions, owner_instance_id, answer_question)
         pdf_ingest = PdfIngestService(
             store,
             owner_instance_id,
@@ -140,7 +160,8 @@ def main() -> None:
             model_setup=model_setup,
             notebook_models=notebook_models,
             provider_service=provider_service,
-            questions=questions,
+            search_queries=search_queries,
+            question_execution=question_execution,
         )
         config = uvicorn.Config(
             app,

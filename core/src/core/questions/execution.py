@@ -9,9 +9,12 @@ import anyio
 from anyio.lowlevel import RunVar
 from starlette.concurrency import run_in_threadpool
 
+from core.jobs.runner import PaidCallOutcomeUnknown
+from core.providers.errors import ProviderFailure
 from core.providers.protocol import JSONSchema, ProviderCallResult
 from core.providers.service import ProviderService
 from core.questions.answers import CheckedAnswer
+from core.questions.budget import QuestionBudgetError
 from core.questions.check_failures import CitationCheckFailure
 from core.questions.citations import SavedPassageRef
 from core.questions.conversations import (
@@ -22,9 +25,50 @@ from core.questions.conversations import (
 )
 from core.questions.history import FollowUpContext
 from core.questions.selection import ReadyQuestionPdf
+from core.search.query import SearchFailure
 
 logger = logging.getLogger(__name__)
 _control_limiter = RunVar[anyio.CapacityLimiter | None]("question_control_limiter", default=None)
+_PUBLIC_PROVIDER_FAILURES = frozenset(
+    {
+        "context_length_exceeded",
+        "credential_missing",
+        "credential_store_unavailable",
+        "free_tier_acknowledgement_required",
+        "invalid_credentials",
+        "provider_rejected",
+        "provider_timeout",
+        "provider_unavailable",
+        "quota_exhausted",
+        "rate_limited",
+    }
+)
+_PUBLIC_BUDGET_FAILURES = frozenset(
+    {"budget_exceeded", "model_limit_unknown", "token_count_failed"}
+)
+
+
+def _failure_reason(error: Exception) -> str:
+    # A task group wraps a single worker failure. Don't pick a cause from
+    # multiple failures or expose arbitrary codes, messages or report data.
+    while isinstance(error, ExceptionGroup) and len(error.exceptions) == 1:
+        error = error.exceptions[0]
+    provider_error = error.__cause__ if isinstance(error, QuestionBudgetError) else error
+    if (
+        isinstance(provider_error, ProviderFailure)
+        and provider_error.code in _PUBLIC_PROVIDER_FAILURES
+    ):
+        return provider_error.code
+    if isinstance(error, QuestionBudgetError) and error.code in _PUBLIC_BUDGET_FAILURES:
+        return error.code
+    if isinstance(error, PaidCallOutcomeUnknown):
+        return "paid_outcome_unknown"
+    if isinstance(error, SearchFailure):
+        if error.code == "model_not_installed":
+            return "model_not_installed"
+        if error.code == "search_busy":
+            return "question_busy"
+    return "question_processing_failed"
 
 
 async def run_question_control[Result, **Params](
@@ -310,7 +354,7 @@ class QuestionExecution:
         if not submission.created:
             return await self.status(notebook_id, attempt)
         if len(self._running) >= self._capacity:
-            return await self._failed(notebook_id, attempt, busy=True)
+            return await self._failed(notebook_id, attempt, "question_busy")
 
         with anyio.CancelScope() as scope:
             self._running[attempt.id] = scope
@@ -335,6 +379,7 @@ class QuestionExecution:
         saved, selection = await run_in_threadpool(self.store.load_attempt, *arguments, attempt.id)
         if saved.status != "running":
             return
+        reason_code = "question_processing_failed"
         try:
             answer: CheckedAnswer | None = None
             async with anyio.create_task_group() as group:
@@ -354,11 +399,12 @@ class QuestionExecution:
                     return
         except Exception as error:
             # Provider errors or model payloads are not safe to copy into logs.
-            logger.warning("Interactive question could not finish (%s)", type(error).__name__)
-        await self._failed(notebook_id, attempt)
+            reason_code = _failure_reason(error)
+            logger.warning("Interactive question could not finish (%s)", reason_code)
+        await self._failed(notebook_id, attempt, reason_code)
 
     async def _failed(
-        self, notebook_id: str, attempt: QuestionAttempt, *, busy: bool = False
+        self, notebook_id: str, attempt: QuestionAttempt, reason_code: str
     ) -> QuestionAttempt:
         return await run_in_threadpool(
             self.store.fail_attempt,
@@ -366,7 +412,7 @@ class QuestionExecution:
             attempt.conversation_id,
             attempt.id,
             owner_instance_id=self.owner_instance_id,
-            busy=busy,
+            reason_code=reason_code,
         )
 
     async def _watch_invalidation(
