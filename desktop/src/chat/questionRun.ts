@@ -13,9 +13,20 @@ export function isPendingQuestion(status: string | null) {
 export function questionProblem(code: string | null, status?: number): string {
   switch (code) {
     case "credential_missing": return "Add a provider API key in Settings, then try again.";
+    case "invalid_credentials": return "The provider rejected the API key. Replace it in Settings, then try again.";
+    case "credential_store_unavailable": return "Corpi couldn’t access the saved API key. Check your system’s credential store and Provider settings.";
     case "free_tier_acknowledgement_required": return "Review the provider’s data-use notice in Settings.";
     case "quota_exhausted": return "The provider’s quota is exhausted. Check your provider account or try again later.";
     case "rate_limited": return "The provider is limiting requests. Wait a moment before trying again.";
+    case "budget_exceeded":
+    case "context_length_exceeded": return "The request is too long for this model. Ask a shorter question, attach fewer PDFs, or change models in Settings.";
+    case "model_limit_unknown": return "Corpi couldn’t find this model’s limits. Refresh available models in Settings or choose another model.";
+    case "token_count_failed": return "The provider couldn’t check the request size. Test your connection in Settings before trying again.";
+    case "provider_rejected": return "The provider rejected the request. Check the selected models in Settings before trying again.";
+    case "provider_timeout": return "The provider took too long to respond. Wait a moment before trying again.";
+    case "provider_unavailable": return "The provider is temporarily unavailable. Try again later.";
+    case "paid_outcome_unknown": return "Corpi couldn’t confirm the provider’s result or charge. No checked reply was saved.";
+    case "model_not_installed": return "The notebook’s search model isn’t installed. Check the notebook’s model in Library before trying again.";
     case "no_sources_selected": return "Attach a ready PDF before sending.";
     case "no_ready_sources": return "No PDFs are ready for questions yet.";
     case "selected_source_unavailable": return "A selected PDF is no longer ready. Check the attached PDFs.";
@@ -29,7 +40,7 @@ export function questionProblem(code: string | null, status?: number): string {
       if (status === 409) return "The saved conversation or PDF choices changed. Check them before trying again.";
       if (status === 429) return "The provider is limiting requests. Wait a moment before trying again.";
       if (status === 503) return "Question processing isn’t available right now. Your draft is still here.";
-      return "Corpi couldn’t finish this question. No checked reply was saved.";
+      return "Corpi couldn’t finish this question. No checked reply was saved. Try again or check Provider settings.";
   }
 }
 

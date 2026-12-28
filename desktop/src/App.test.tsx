@@ -39,8 +39,9 @@ import { App } from "./App";
 import { PdfViewer } from "./components/PdfViewer";
 import {
   askAgain, createConversation, getQuestionStatus, listConversations, listNotes, listReadyQuestionPdfs,
-  openCitation, openConversation, openNote, readCitationPdf, savePicker, stopQuestion, submitQuestion,
-  type AttemptStatus, type ConversationRecord, type ConversationView, type OpenNote, type SavedPdfPassage,
+  openAnswer, openCitation, openConversation, openNote, readCitationPdf, saveNote, savePicker, stopQuestion, submitQuestion,
+  type AttemptStatus, type ConversationRecord, type ConversationView, type NoteRecord, type OpenNote,
+  type SavedAnswer, type SavedPdfPassage,
 } from "./api/questions";
 import { CoreApiError } from "./api/client";
 
@@ -52,10 +53,12 @@ vi.mock("./api/questions", () => ({
   listConversations: vi.fn(),
   listNotes: vi.fn(),
   listReadyQuestionPdfs: vi.fn(),
+  openAnswer: vi.fn(),
   openCitation: vi.fn(),
   openConversation: vi.fn(),
   openNote: vi.fn(),
   readCitationPdf: vi.fn(),
+  saveNote: vi.fn(),
   savePicker: vi.fn(),
   stopQuestion: vi.fn(),
   submitQuestion: vi.fn(),
@@ -221,6 +224,7 @@ beforeEach(() => {
   vi.mocked(listNotebookSources).mockResolvedValue([]);
   vi.mocked(listConversations).mockResolvedValue([]);
   vi.mocked(listNotes).mockResolvedValue([]);
+  vi.mocked(openAnswer).mockRejectedValue(new CoreApiError("/answers", 404, { detail: "Saved answer unavailable." }));
   vi.mocked(listReadyQuestionPdfs).mockResolvedValue([]);
   vi.mocked(listPdfAcquisitions).mockResolvedValue([]);
   vi.mocked(listPdfImports).mockResolvedValue([]);
@@ -428,6 +432,15 @@ function storedQuestion(attempt: AttemptStatus, text = "Frozen question?") {
   return view;
 }
 
+function withSavedAnswer(view: ConversationView, answer: SavedAnswer) {
+  return {
+    ...view, messages: [...view.messages, {
+      id: answer.message_id, role: "assistant", ordinal: 2, user_text: null, created_at: notebook.created_at,
+      attempt_id: null, attempt_status: null, attempt_reason_code: null, answer_id: answer.id,
+    }],
+  };
+}
+
 async function prepareQuestion(conversation = savedChat(firstThread, [source.id])) {
   vi.mocked(listNotebookSources).mockResolvedValue([source]);
   vi.mocked(listReadyQuestionPdfs).mockResolvedValue([readyPdf]);
@@ -508,6 +521,27 @@ it("keeps the draft after core rejects submission and after a transport error wi
   fireEvent.click(acknowledge);
   expect(send.disabled).toBe(false);
   expect(submitQuestion).toHaveBeenCalledTimes(2);
+});
+
+it.each([
+  ["credential_missing", "Add a provider API key in Settings, then try again."],
+  ["budget_exceeded", "The request is too long for this model. Ask a shorter question, attach fewer PDFs, or change models in Settings."],
+  ["question_processing_failed", "Corpi couldn’t finish this question. No checked reply was saved. Try again or check Provider settings."],
+])("shows recovery for worker failure %s without a checked answer", async (code, message) => {
+  const failed = { ...acceptedQuestion, status: "failed", reason_code: code };
+  const draft = await prepareQuestion();
+  vi.mocked(openConversation).mockResolvedValue(storedQuestion(failed));
+  vi.mocked(submitQuestion).mockImplementation(async (_, _address, _payload, receive) => {
+    receive(acceptedQuestion);
+    receive(failed);
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  await screen.findByText(message);
+  expect(draft.value).toBe("Frozen question?");
+  expect(screen.queryByText("No answer")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Save to Notes" })).toBeNull();
+  expect(askAgain).not.toHaveBeenCalled();
+  expect(openAnswer).not.toHaveBeenCalled();
 });
 
 it("reconciles a lost Stop response and requires confirmation before an Ask again that may repeat a charge", async () => {
@@ -682,6 +716,167 @@ const citedPassage: SavedPdfPassage = {
   reference: existingNote.answer.checked.citations[0], import_id: "import-original", extraction_version_id: "extraction-original",
   page_number: 4, quote: "Saved quote.", location_format_version: 1, location: { page: 4 },
 };
+
+const intervalReference = existingNote.answer.checked.citations[0];
+const wholeReference = { source_id: sourceB.id, source_version_id: "version-other", passage_id: "second-passage" };
+const checkedClaims = [
+  { claim_id: "rain", text: "It rained in May.", support: "fully_supported", citations: [intervalReference] },
+  { claim_id: "timing", text: "The storm may have lasted a week.", support: "partially_supported", citations: [intervalReference] },
+  { claim_id: "totals", text: "The totals disagree <a href=\"https://example.invalid\">here</a>.",
+    support: "conflicting", citations: [wholeReference, intervalReference] },
+];
+const checkedNote: OpenNote = {
+  ...existingNote,
+  answer: { ...existingNote.answer, checked: {
+    ...existingNote.answer.checked,
+    schema_version: 1,
+    rendering_version: 1,
+    payload_json: JSON.stringify({
+      schema_version: 1, rendering_version: 1, answer_coverage: "partial",
+      answer: checkedClaims.map(claim => claim.text).join(" "), claims: checkedClaims,
+      source_conflicts: [{ claim_id: "totals", text: checkedClaims[2].text, citations: checkedClaims[2].citations }],
+      caveats: ["The selected sources answer only part of the question.",
+        "One or more claims are only partially supported by the cited passages.",
+        "The selected sources disagree on one or more claims."],
+    }),
+    citations: [intervalReference, { ...wholeReference, text_range: null }],
+  } },
+};
+
+it("loads saved v1 after completion, saves to Notes in scope, and reopens the answer and exact citation", { timeout: 10_000 }, async () => {
+  const draft = await prepareQuestion();
+  const scope = { notebookId: notebook.id, conversationId: firstThread.id };
+  const completed = { ...acceptedQuestion, status: "completed" };
+  const answer = checkedNote.answer;
+  const history = withSavedAnswer(storedQuestion(completed), answer);
+  let receive!: (event: AttemptStatus) => void;
+  let closeStream!: () => void;
+  vi.mocked(submitQuestion).mockImplementation((_, _address, _payload, callback) => {
+    receive = callback;
+    callback(acceptedQuestion);
+    return new Promise(resolve => { closeStream = resolve; });
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  expect(screen.getByText("Waiting for a checked reply…")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Save to Notes" })).toBeNull();
+  vi.mocked(openConversation).mockResolvedValue(history);
+  let deliverReply!: (answer: SavedAnswer) => void;
+  vi.mocked(openAnswer).mockImplementationOnce(() => new Promise(resolve => { deliverReply = resolve; }));
+  await act(async () => { receive(completed); closeStream(); });
+  expect(screen.getByText("Loading saved reply…")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Save to Notes" })).toBeNull();
+  await act(async () => { deliverReply(answer); });
+  const reply = await screen.findByRole("article", { name: "Corpi reply" });
+  expect(openAnswer).toHaveBeenCalledWith(connection, scope, answer.id, undefined);
+  expect(within(reply).getByText("Partial answer")).toBeTruthy();
+  expect(within(reply).getByText("Fully supported")).toBeTruthy();
+  expect(within(reply).getByText("Partly supported")).toBeTruthy();
+  expect(within(reply).getByText("Sources disagree")).toBeTruthy();
+  expect(within(reply).getByRole("list", { name: "Caveats" }).textContent).toContain("answer only part");
+  const citations = within(reply).getAllByRole("button", { name: /^Open citation / });
+  expect(citations.map(button => button.textContent)).toEqual(["1", "1", "2", "1"]);
+  expect(reply.textContent).toContain(checkedClaims[2].text);
+  expect(within(reply).queryByRole("link")).toBeNull();
+  expect(draft.value).toBe("");
+
+  let finishSave!: (note: NoteRecord) => void;
+  vi.mocked(saveNote).mockRejectedValueOnce(new CoreApiError("/note", 503, { detail: "Question storage is busy. Try again." }))
+    .mockImplementationOnce(() => new Promise(resolve => { finishSave = resolve; }));
+  const bookmark = within(reply).getByRole("button", { name: "Save to Notes" });
+  bookmark.focus();
+  fireEvent.click(bookmark);
+  expect((await within(reply).findByRole("alert")).textContent).toBe("Couldn’t save to Notes. Try Save to Notes again.");
+  fireEvent.click(bookmark);
+  fireEvent.click(bookmark);
+  expect(bookmark.getAttribute("aria-disabled")).toBe("true");
+  vi.mocked(listNotes).mockResolvedValue([checkedNote.note]);
+  await act(async () => { finishSave(checkedNote.note); });
+  expect(within(reply).getByText("Saved to Notes.").getAttribute("role")).toBe("status");
+  expect(document.activeElement).toBe(bookmark);
+  expect(saveNote).toHaveBeenCalledTimes(2);
+  expect(saveNote).toHaveBeenLastCalledWith(connection, scope, answer.id);
+  expect(listNotes).toHaveBeenCalledTimes(2);
+  cleanup(); // New App instance must use the stored Note, not the previous render's save state.
+  vi.mocked(listConversations).mockResolvedValue([secondThread, firstThread]);
+  vi.mocked(openConversation).mockImplementation(async (_, address) =>
+    address.conversationId === firstThread.id ? history : savedChat(secondThread, [], "Second question"));
+  vi.mocked(openAnswer).mockResolvedValue(answer);
+  vi.mocked(openNote).mockResolvedValue(checkedNote);
+  render(<App />);
+  await showChat();
+  await screen.findByText("Second question");
+  fireEvent.change(screen.getByRole("textbox", { name: "Message Corpi" }), { target: { value: "Draft in Soils" } });
+  fireEvent.click(screen.getByRole("button", { name: "Notes" }));
+  const pane = await screen.findByRole("complementary", { name: /Notebook notes/ });
+  fireEvent.click(await within(pane).findByRole("button", { name: /Saved reply/ }));
+  expect(await within(pane).findByText("Partial answer")).toBeTruthy();
+  expect(openNote).toHaveBeenCalledWith(connection, notebook.id, checkedNote.note.id, expect.any(AbortSignal));
+  const opener = within(pane).getByRole("button", { name: "Open citation 2" });
+  const citationAddress = { ...scope, answerId: answer.id, ordinal: 1 };
+  vi.mocked(openCitation).mockResolvedValue({ ...citedPassage, reference: { ...wholeReference, text_range: null } });
+  const bytes = new Uint8Array([37, 80, 68, 70]);
+  vi.mocked(readCitationPdf).mockResolvedValue(bytes);
+  fireEvent.click(opener);
+  expect((await screen.findByRole("dialog")).textContent).toContain("import-original page 4");
+  expect(openCitation).toHaveBeenCalledExactlyOnceWith(connection, citationAddress);
+  const props = vi.mocked(PdfViewer).mock.lastCall![0];
+  expect(props.opener).toBe(opener);
+  const signal = new AbortController().signal;
+  expect(await props.loadBytes(signal)).toEqual(bytes);
+  expect(readCitationPdf).toHaveBeenCalledExactlyOnceWith(connection, citationAddress, signal);
+  act(() => props.onClose());
+  fireEvent.click(within(pane).getByRole("button", { name: "Show answer in Chat" }));
+  const original = await screen.findByRole("article", { name: "Corpi reply" });
+  expect(original.dataset.messageId).toBe(answer.message_id);
+  expect(document.activeElement).toBe(original);
+  expect(within(original).getByRole("button", { name: "View saved note" })).toBeTruthy();
+  fireEvent.change(screen.getByRole("combobox", { name: "Switch conversation" }), { target: { value: secondThread.id } });
+  expect(screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message Corpi" }).value).toBe("Draft in Soils");
+  expect(savePicker).not.toHaveBeenCalled();
+  expect(submitQuestion).toHaveBeenCalledTimes(1);
+});
+
+it("keeps malformed and mismatched saved answers inert, then recovers when Chat is refreshed", async () => {
+  vi.mocked(listConversations).mockResolvedValue([firstThread]);
+  vi.mocked(openConversation).mockResolvedValue(withSavedAnswer(savedChat(firstThread), checkedNote.answer));
+  const { checked } = checkedNote.answer;
+  vi.mocked(openAnswer)
+    .mockResolvedValueOnce({ ...checkedNote.answer, checked: { ...checked, citations: [...checked.citations].reverse() } })
+    .mockResolvedValueOnce({ ...checkedNote.answer, message_id: "other-message" })
+    .mockRejectedValueOnce(new CoreApiError("/answers", 503, { detail: "Question storage is busy. Try again." }))
+    .mockResolvedValue(checkedNote.answer);
+  render(<App />);
+  await showChat();
+  for (const error of [
+    "This saved reply is invalid and can’t be displayed.",
+    "This saved reply doesn’t match its message.",
+    "Couldn’t load this saved reply. Refresh Chat to try again.",
+  ]) {
+    await screen.findByText(error);
+    expect(screen.queryByText("Partial answer")).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Open citation / })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Save to Notes" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh Chat" }));
+  }
+  expect(await screen.findByText("Partial answer")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Save to Notes" })).toBeTruthy();
+});
+
+it("lets Notes recover from a malformed list without showing saved content", async () => {
+  vi.mocked(listConversations).mockResolvedValue([firstThread]);
+  vi.mocked(openConversation).mockResolvedValue(savedChat());
+  vi.mocked(listNotes).mockResolvedValueOnce([{ ...checkedNote.note, created_at: "unreadable" }])
+    .mockResolvedValue([checkedNote.note]);
+  render(<App />);
+  await showChat();
+  fireEvent.click(screen.getByRole("button", { name: "Notes" }));
+  const pane = screen.getByRole("complementary", { name: /Notebook notes/ });
+  expect((await within(pane).findByRole("alert")).textContent).toBe("Couldn’t load saved notes. Refresh Chat to try again.");
+  expect(within(pane).queryByRole("button", { name: /Saved reply/ })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Refresh Chat" }));
+  expect(await within(pane).findByRole("button", { name: /Saved reply/ })).toBeTruthy();
+  expect(within(pane).queryByRole("alert")).toBeNull();
+});
 
 async function reopenSavedNote() {
   vi.mocked(listConversations).mockResolvedValue([secondThread, firstThread]);
