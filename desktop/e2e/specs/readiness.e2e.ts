@@ -69,6 +69,9 @@ if (selected) {
       return Boolean(select?.dataset.notebookId && select.querySelector(".notebook-switcher__text > span")?.textContent === expected
         && document.querySelectorAll(".source-list li,.import-list li").length === 0);
     }, title), { timeout: 15000, timeoutMsg: "Fresh benchmark notebook was not selected" });
+    const library = $("#workspace-navigation").$("button=Library");
+    await library.click();
+    await expect(library).toHaveAttribute("aria-current", "page");
     const settings = $("[aria-label='Local search models']");
     if (!(await $("#search-model").isDisplayed())) await $("#search-settings-toggle").click();
     await $("#search-model").waitForDisplayed();
