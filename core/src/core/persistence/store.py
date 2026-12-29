@@ -1011,20 +1011,22 @@ class PersistenceStore:
                     raise PersistenceError("PDF original removal is still pending")
             from core.search.storage import purge_search
 
-            purge_search(
-                connection, source_id=item["source_id"], version_id=item["source_version_id"]
-            )
-            jobs = [
+            jobs = {
                 row[0]
                 for row in connection.execute(
                     "SELECT id FROM jobs WHERE source_version_id=?",
                     (item["source_version_id"],),
                 ).fetchall()
-            ]
+            }
+            _preserve_job_supersession(connection, item["source_id"], jobs)
+            purge_search(
+                connection, source_id=item["source_id"], version_id=item["source_version_id"]
+            )
             for job_id in jobs:
                 connection.execute("DELETE FROM job_steps WHERE job_id=?", (job_id,))
                 connection.execute("DELETE FROM job_step_attempts WHERE job_id=?", (job_id,))
                 connection.execute("DELETE FROM job_status WHERE job_id=?", (job_id,))
+            for job_id in jobs:
                 connection.execute("DELETE FROM jobs WHERE id=?", (job_id,))
             connection.execute(
                 "DELETE FROM chunk_passages WHERE source_version_id=?",
@@ -3882,6 +3884,46 @@ def _require_row(row: sqlite3.Row | None) -> sqlite3.Row:
     if row is None:
         raise PersistenceError("expected database record was not found")
     return row
+
+
+def _preserve_job_supersession(
+    connection: sqlite3.Connection, source_id: str, doomed_jobs: set[str]
+) -> None:
+    """Keep retained jobs fenced by their first surviving successor in the same source."""
+    if not doomed_jobs:
+        return
+    successors: dict[str, str | None] = {
+        row["id"]: row["superseded_by_job_id"]
+        for row in connection.execute(
+            """SELECT j.id,s.superseded_by_job_id FROM jobs j
+               JOIN job_status s ON s.job_id=j.id WHERE j.source_id=?""",
+            (source_id,),
+        )
+    }
+    surviving_successors: dict[str, str] = {}
+    for job_id, superseded_by in successors.items():
+        if job_id in doomed_jobs or superseded_by is None or superseded_by not in doomed_jobs:
+            continue
+        if superseded_by not in surviving_successors:
+            successor: str | None = superseded_by
+            first_survivor = None
+            visited: set[str] = set()
+            # Validate past the first survivor as well: it must not lead back
+            # through a doomed job to itself or to the job being updated.
+            while successor is not None:
+                if successor in visited or successor not in successors:
+                    raise ConflictingWriteError("Invalid supersession chain for retained PDF jobs")
+                visited.add(successor)
+                if first_survivor is None and successor not in doomed_jobs:
+                    first_survivor = successor
+                successor = successors[successor]
+            if first_survivor is None:
+                raise ConflictingWriteError("No surviving superseding job for retained PDF history")
+            surviving_successors[superseded_by] = first_survivor
+        connection.execute(
+            "UPDATE job_status SET superseded_by_job_id=? WHERE job_id=?",
+            (surviving_successors[superseded_by], job_id),
+        )
 
 
 def _required_text(value: str, label: str) -> str:
