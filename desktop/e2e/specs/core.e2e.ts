@@ -257,17 +257,33 @@ async function resizeNativeViewport(width: number, height: number) {
   // target, use native fullscreen and still require the exact webview dimensions.
   const fullscreen = process.platform === "darwin" && actual.displayWidth === width && actual.displayHeight === height;
   record("native-viewport-request", { width, height, fullscreen, before: actual });
+  let restoringDecorations = false;
   if (fullscreen) {
     await browser.fullscreenWindow();
   } else {
     const frame = await browser.getWindowRect();
+    restoringDecorations = process.platform === "darwin"
+      && actual.width === actual.displayWidth && actual.height === actual.displayHeight
+      && frame.width === actual.width && frame.height === actual.height;
     // Resize by the viewport delta so native decorations do not count toward the target.
     await browser.setWindowRect(null, null, frame.width + width - actual.width, frame.height + height - actual.height);
   }
   try {
     await browser.waitUntil(async () => {
       actual = await viewport();
-      return actual.width === width && actual.height === height;
+      if (actual.width === width && actual.height === height) return true;
+      if (restoringDecorations && actual.width === width && actual.height > 0 && actual.height < height) {
+        const frame = await browser.getWindowRect();
+        if (frame.width === width && frame.height === height) {
+          // The first Set Window Rect left fullscreen and applied the target as
+          // an outer size. Add the restored title bar once, within the same wait.
+          restoringDecorations = false;
+          const correctedHeight = frame.height + height - actual.height;
+          record("native-viewport-decoration-correction", { width, height, actual, correctedHeight });
+          await browser.setWindowRect(null, null, frame.width, correctedHeight);
+        }
+      }
+      return false;
     }, { timeout: 5000 });
   } catch (cause) {
     throw new Error(
