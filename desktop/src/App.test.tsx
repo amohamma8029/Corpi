@@ -266,28 +266,30 @@ async function showChat() {
   fireEvent.click(await navigation.findByRole("button", { name: "Chat" }));
 }
 
-it("starts in Library, creates a titled conversation, and reopens saved history after remount", { timeout: 10_000 }, async () => {
+it("starts in Chat, creates a titled conversation, and reopens its saved history and picker after remount", { timeout: 10_000 }, async () => {
   vi.mocked(createConversation).mockResolvedValue(firstThread);
   vi.mocked(openConversation).mockResolvedValue(savedChat(firstThread, [source.id], "A saved question?"));
   vi.mocked(listNotebookSources).mockResolvedValue([source]);
   vi.mocked(listReadyQuestionPdfs).mockResolvedValue([readyPdf]);
   const app = render(<App />);
-  expect(screen.getByRole("heading", { name: "Library" })).toBeTruthy();
-  await showChat();
+  const chatButton = await screen.findByRole("button", { name: "Chat" });
+  expect(chatButton.getAttribute("aria-current")).toBe("page");
+  expect(screen.queryByRole("heading", { name: "Library" })).toBeNull();
   await screen.findByText("Create a conversation to ask about your notebook.");
+  expect(screen.queryByRole("textbox", { name: "Message Corpi" })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "New conversation" }));
   fireEvent.change(screen.getByLabelText("Conversation title"), { target: { value: " Rainfall " } });
   fireEvent.click(screen.getByRole("button", { name: "Create conversation" }));
   expect(await screen.findByText("A saved question?")).toBeTruthy();
   expect(createConversation).toHaveBeenCalledWith(connection, notebook.id, "Rainfall");
-  expect(within(screen.getByRole("list", { name: "Attached PDFs" })).getByText("Field report")).toBeTruthy();
+  expect(await within(await screen.findByRole("list", { name: "Attached PDFs" })).findByText("Field report")).toBeTruthy();
 
   app.unmount();
   vi.mocked(listConversations).mockResolvedValue([firstThread]);
   render(<App />);
-  await showChat();
   expect(await screen.findByText("A saved question?")).toBeTruthy();
-  expect(within(screen.getByRole("list", { name: "Attached PDFs" })).getByText("Field report")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Chat" }).getAttribute("aria-current")).toBe("page");
+  expect(await within(await screen.findByRole("list", { name: "Attached PDFs" })).findByText("Field report")).toBeTruthy();
   expect(savePicker).not.toHaveBeenCalled();
 });
 
@@ -470,9 +472,14 @@ it("keeps one frozen submission alive through Settings, ignores mismatched and l
   const [, address, payload, , signal] = vi.mocked(submitQuestion).mock.calls[0];
   expect(address).toEqual({ notebookId: notebook.id, conversationId: firstThread.id });
   expect(payload).toEqual({ text: "Frozen question?", picker_revision: 0, selected: [readyPdf], submission_id: expect.any(String) });
+  const messages = screen.getByRole("region", { name: "Messages" });
+  Object.defineProperties(messages, { scrollHeight: { value: 800 }, clientHeight: { value: 200 } });
+  messages.scrollTop = 128;
+  fireEvent.scroll(messages);
   fireEvent.change(draft, { target: { value: "My next question" } });
   fireEvent.click(screen.getByRole("button", { name: "Provider settings" }));
   await screen.findByRole("heading", { name: "Settings" });
+  messages.scrollTop = 0;
   expect(signal.aborted).toBe(false);
 
   await act(async () => {
@@ -499,6 +506,7 @@ it("keeps one frozen submission alive through Settings, ignores mismatched and l
   expect(screen.queryByRole("button", { name: "Save to Notes" })).toBeNull();
   expect(screen.queryByText("The provider is limiting requests. Wait a moment before trying again.")).toBeNull();
   expect(draft.value).toBe("My next question");
+  expect(screen.getByRole("region", { name: "Messages" }).scrollTop).toBe(128);
   expect(document.activeElement).toBe(screen.getByRole("button", { name: "Provider settings" }));
   expect(submitQuestion).toHaveBeenCalledTimes(1);
 });
@@ -526,6 +534,8 @@ it("keeps the draft after core rejects submission and after a transport error wi
 it.each([
   ["credential_missing", "Add a provider API key in Settings, then try again."],
   ["budget_exceeded", "The request is too long for this model. Ask a shorter question, attach fewer PDFs, or change models in Settings."],
+  ["quota_exhausted", "The provider’s quota is exhausted. Check your provider account or try again later."],
+  ["provider_unavailable", "The provider is temporarily unavailable. Try again later."],
   ["question_processing_failed", "Corpi couldn’t finish this question. No checked reply was saved. Try again or check Provider settings."],
 ])("shows recovery for worker failure %s without a checked answer", async (code, message) => {
   const failed = { ...acceptedQuestion, status: "failed", reason_code: code };
@@ -610,8 +620,11 @@ it("reloads the saved outcome if Stop loses to completion, ignoring a late stopp
   expect(openConversation).toHaveBeenCalledTimes(2);
 });
 
-it("reconciles a known interrupted attempt while away without replaying it", async () => {
-  const draft = await prepareQuestion();
+it("reconciles a known interrupted attempt in its original notebook without replaying it", async () => {
+  const other = { ...notebook, id: "other-notebook", title: "Other notebook" };
+  const otherThread = { ...firstThread, notebook_id: other.id, title: "Other thread" };
+  vi.mocked(listNotebooks).mockResolvedValue([notebook, other]);
+  await prepareQuestion();
   let disconnect!: (cause: unknown) => void;
   const interrupted = { ...acceptedQuestion, status: "interrupted", reason_code: "client_disconnected" };
   vi.mocked(submitQuestion).mockImplementationOnce((_, _address, _payload, receive) => {
@@ -622,12 +635,25 @@ it("reconciles a known interrupted attempt while away without replaying it", asy
   fireEvent.click(screen.getByRole("button", { name: "Send" }));
   fireEvent.click(screen.getByRole("button", { name: "Library" }));
   expect(screen.getByRole("heading", { name: "Library" })).toBeTruthy();
-  vi.mocked(openConversation).mockResolvedValue(storedQuestion(interrupted));
+  vi.mocked(listConversations).mockImplementation(async (_, id) => id === other.id ? [otherThread] : [firstThread]);
+  vi.mocked(openConversation).mockImplementation(async (_, address) =>
+    address.notebookId === other.id ? savedChat(otherThread, [], "Other notebook question") : storedQuestion(interrupted));
+  chooseNotebook(other.title);
+  await screen.findByText("Other notebook question");
+  fireEvent.change(screen.getByRole("textbox", { name: "Message Corpi" }), { target: { value: "Other notebook draft" } });
   await act(async () => { disconnect(new Error("Connection closed")); });
-  expect(getQuestionStatus).toHaveBeenCalledWith(connection, expect.anything(), acceptedQuestion.id, expect.any(AbortSignal));
+  const notice = "The connection ended before a checked reply was saved.";
+  expect(getQuestionStatus).toHaveBeenCalledWith(connection, {
+    notebookId: notebook.id, conversationId: firstThread.id,
+  }, acceptedQuestion.id, expect.any(AbortSignal));
+  expect(screen.queryByText(notice)).toBeNull();
+  expect(screen.queryByText("Frozen question?")).toBeNull();
+  expect(screen.getByRole("textbox", { name: "Message Corpi" })).toHaveProperty("value", "Other notebook draft");
+  chooseNotebook(notebook.title);
+  expect(screen.getByRole("button", { name: "Library" }).getAttribute("aria-current")).toBe("page");
   await showChat();
-  await screen.findByText("The connection ended before a checked reply was saved.");
-  expect(draft.value).toBe("Frozen question?");
+  await screen.findByText(notice);
+  expect(screen.getByRole("textbox", { name: "Message Corpi" })).toHaveProperty("value", "Frozen question?");
   expect(submitQuestion).toHaveBeenCalledTimes(1);
   expect(askAgain).not.toHaveBeenCalled();
 });
@@ -679,6 +705,8 @@ it("attaches a composer import to the originating conversation and keeps both dr
   await showChat();
   await screen.findByText("Question A");
   fireEvent.change(screen.getByRole("textbox", { name: "Message Corpi" }), { target: { value: "Draft with a PDF" } });
+  expect(screen.getByRole("button", { name: "Send" })).toHaveProperty("disabled", true);
+  expect(screen.getByText("Attach a ready PDF before sending.")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Attach PDFs" }));
   fireEvent.click(await screen.findByRole("button", { name: "Import PDF…" }));
   const file = new File(["%PDF-1.4"], "distinctive.pdf", { type: "application/pdf" });
@@ -714,7 +742,7 @@ const existingNote: OpenNote = {
 };
 const citedPassage: SavedPdfPassage = {
   reference: existingNote.answer.checked.citations[0], import_id: "import-original", extraction_version_id: "extraction-original",
-  page_number: 4, quote: "Saved quote.", location_format_version: 1, location: { page: 4 },
+  filename: "rainfall.pdf", page_number: 4, quote: "Saved quote.", location_format_version: 1, location: { page: 4 },
 };
 
 const intervalReference = existingNote.answer.checked.citations[0];
@@ -821,6 +849,7 @@ it("loads saved v1 after completion, saves to Notes in scope, and reopens the an
   expect(openCitation).toHaveBeenCalledExactlyOnceWith(connection, citationAddress);
   const props = vi.mocked(PdfViewer).mock.lastCall![0];
   expect(props.opener).toBe(opener);
+  expect(props.filename).toBe("rainfall.pdf");
   const signal = new AbortController().signal;
   expect(await props.loadBytes(signal)).toEqual(bytes);
   expect(readCitationPdf).toHaveBeenCalledExactlyOnceWith(connection, citationAddress, signal);
@@ -834,6 +863,31 @@ it("loads saved v1 after completion, saves to Notes in scope, and reopens the an
   expect(screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message Corpi" }).value).toBe("Draft in Soils");
   expect(savePicker).not.toHaveBeenCalled();
   expect(submitQuestion).toHaveBeenCalledTimes(1);
+});
+
+it("renders a checked no-answer result with its caveat and no claim or citation controls", async () => {
+  const text = "I couldn't find enough evidence to give a checked answer.";
+  const caveat = "The selected sources do not provide enough evidence to answer the question.";
+  const answer: SavedAnswer = { ...checkedNote.answer, checked: {
+    ...checkedNote.answer.checked,
+    citations: [],
+    payload_json: JSON.stringify({
+      schema_version: 1, rendering_version: 1, answer_coverage: "no_answer", answer: text,
+      claims: [], source_conflicts: [], caveats: [caveat],
+    }),
+  } };
+  vi.mocked(listConversations).mockResolvedValue([firstThread]);
+  vi.mocked(openConversation).mockResolvedValue(withSavedAnswer(savedChat(firstThread), answer));
+  vi.mocked(openAnswer).mockResolvedValue(answer);
+  render(<App />);
+  const reply = within(await screen.findByRole("article", { name: "Corpi reply" }));
+  expect(reply.getByText("No answer")).toBeTruthy();
+  expect(reply.getByText(text)).toBeTruthy();
+  expect(reply.getByRole("list", { name: "Caveats" }).textContent).toBe(caveat);
+  expect(reply.queryByText("Fully supported")).toBeNull();
+  expect(reply.queryByRole("button", { name: /^Open citation / })).toBeNull();
+  expect(reply.getByRole("button", { name: "Save to Notes" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Ask again" })).toBeNull();
 });
 
 it("keeps malformed and mismatched saved answers inert, then recovers when Chat is refreshed", async () => {
@@ -937,15 +991,91 @@ it("reopens a saved note by ID, uses the answer-scoped route for an older PDF, a
   expect(document.activeElement).toBe(answer);
 });
 
-it("reports a missing exact citation and discards a delayed citation read after leaving Chat", async () => {
+it("opens two saved answers with the exact filename and bytes of each cited import of the same source", async () => {
+  const replacement = { ...readyPdf, source_version_id: "version-replacement" };
+  vi.mocked(listNotebookSources).mockResolvedValue([{
+    ...source, display_name: "rainfall.pdf", current_import_id: "import-replacement", current_import_filename: "replacement.pdf",
+  }]);
+  vi.mocked(listReadyQuestionPdfs).mockResolvedValue([replacement]);
+  vi.mocked(listConversations).mockResolvedValue([firstThread]);
+  const history = savedChat(firstThread, [source.id]);
+  const citations = [
+    { ...citedPassage, page_number: 2 },
+    {
+      ...citedPassage, filename: "replacement.pdf", import_id: "import-replacement", page_number: 2,
+      reference: { ...citedPassage.reference, source_version_id: replacement.source_version_id, passage_id: "replacement-passage" },
+    },
+  ].map((passage, ordinal) => {
+    const id = `answer-${ordinal}`;
+    const messageId = `reply-${ordinal}`;
+    const text = ordinal === 0 ? "May rainfall was measured." : "Seasonal changes were measured.";
+    const answer: SavedAnswer = {
+      id, message_id: messageId, checked: {
+        ...checkedNote.answer.checked, citations: [passage.reference],
+        payload_json: JSON.stringify({
+          schema_version: 1, rendering_version: 1, answer_coverage: "full",
+          answer: text, claims: [{ claim_id: "rain", text, support: "fully_supported", citations: [passage.reference] }],
+          source_conflicts: [], caveats: [],
+        }),
+      },
+    };
+    history.messages.push({
+      id: messageId, ordinal, role: "assistant", answer_id: id, created_at: notebook.created_at,
+      user_text: null, attempt_id: null, attempt_status: null, attempt_reason_code: null,
+    });
+    vi.mocked(openAnswer).mockResolvedValueOnce(answer);
+    return {
+      passage, text, bytes: new Uint8Array([37, 80, 68, 70, ordinal]),
+      address: { notebookId: notebook.id, conversationId: firstThread.id, answerId: id, ordinal: 0 },
+    };
+  });
+  vi.mocked(openConversation).mockResolvedValue(history);
+  await act(async () => { render(<App />); });
+  const picker = screen.getByRole("list", { name: "Attached PDFs" });
+  expect(within(picker).getByText("replacement.pdf")).toBeTruthy();
+  const replies = screen.getAllByRole("article", { name: "Corpi reply" });
+  expect(replies).toHaveLength(2);
+  for (const [index, { passage, text, bytes, address }] of citations.entries()) {
+    vi.mocked(openCitation).mockResolvedValueOnce(passage);
+    vi.mocked(readCitationPdf).mockResolvedValueOnce(bytes);
+    const reply = replies[index];
+    expect(reply.textContent).toContain(text);
+    expect(within(reply).getByText("Full answer")).toBeTruthy();
+    const opener = within(reply).getByRole<HTMLButtonElement>("button", { name: "Open citation 1" });
+    await act(async () => { fireEvent.click(opener); });
+    await screen.findByRole("dialog");
+    expect(openCitation).toHaveBeenLastCalledWith(connection, address);
+    const props = vi.mocked(PdfViewer).mock.lastCall![0];
+    expect(props.filename).toBe(passage.filename);
+    expect(props.sourceId).toBe(source.id);
+    expect(props.importId).toBe(passage.import_id);
+    expect(props.initialPage).toBe(2);
+    expect(props.opener).toBe(opener);
+    const signal = new AbortController().signal;
+    expect(await props.loadBytes(signal)).toEqual(bytes);
+    expect(readCitationPdf).toHaveBeenLastCalledWith(connection, address, signal);
+    act(() => props.onClose());
+    expect(screen.queryByRole("dialog")).toBeNull();
+  }
+  expect(screen.getByRole("list", { name: "Attached PDFs" })).toBe(picker);
+  expect(within(picker).getByText("replacement.pdf")).toBeTruthy();
+  expect(savePicker).not.toHaveBeenCalled();
+  expect(listPdfImports).not.toHaveBeenCalled();
+});
+
+it("reports an unavailable or unnamed citation and discards a delayed read after leaving Chat", async () => {
   const pane = await reopenSavedNote();
   const missing = new CoreApiError("/citations/0", 404, { detail: "The saved PDF passage is unavailable." });
   let deliver!: (passage: SavedPdfPassage) => void;
   vi.mocked(openCitation).mockRejectedValueOnce(missing)
+    .mockResolvedValueOnce({ ...citedPassage, filename: "" })
     .mockImplementationOnce(() => new Promise(resolve => { deliver = resolve; }));
   const opener = within(pane).getByRole("button", { name: "Open cited PDF 1" });
   fireEvent.click(opener);
   await screen.findByText("Couldn’t open the saved citation. The saved PDF passage is unavailable.");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  fireEvent.click(opener);
+  await screen.findByText("Couldn’t open the saved citation. Core didn’t return the saved PDF filename.");
   expect(screen.queryByRole("dialog")).toBeNull();
   fireEvent.click(opener);
   fireEvent.click(screen.getByRole("button", { name: "Library" }));
@@ -1006,11 +1136,18 @@ it("creates a notebook through the authenticated core client", async () => {
 
   render(<App />);
   const title = await screen.findByLabelText("Notebook title");
+  expect(screen.getByRole("heading", { name: "Start with a notebook" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Chat" })).toBeNull();
   fireEvent.change(title, { target: { value: "Field notes" } });
   fireEvent.click(screen.getByRole("button", { name: "Create notebook" }));
 
   await waitFor(() => expect(createNotebook).toHaveBeenCalledWith(connection, "Field notes"));
   await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("combobox", { name: "Open notebook" })));
+  expect(screen.getByRole("button", { name: "Chat" }).getAttribute("aria-current")).toBe("page");
+  await screen.findByText("Create a conversation to ask about your notebook.");
+  fireEvent.click(screen.getByRole("button", { name: "Library" }));
+  expect(await screen.findByRole("heading", { name: "Add your first PDF" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Add PDF" })).toBeTruthy();
 });
 
 it("offers creation inside the notebook chooser and returns focus on Escape", async () => {
@@ -1033,6 +1170,15 @@ async function expandFile(title = source.display_name) {
   fireEvent.click(await screen.findByRole("button", { name: `File actions for ${title}` }));
 }
 
+async function showLibrary() {
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Library" })); });
+}
+
+async function renderLibrary() {
+  await act(async () => { render(<App />); });
+  await showLibrary();
+}
+
 async function openNotifications() {
   fireEvent.click(await screen.findByRole("button", { name: /^Needs attention \(/ }));
 }
@@ -1052,7 +1198,7 @@ it("sorts known page totals first and resumes only the painted version in its ow
     { ...source, current_import_id: current },
     { ...sourceB, current_import_id: "second", page_count: 2 },
   ]);
-  await act(async () => { render(<App />); });
+  await renderLibrary();
   const order = screen.getByRole("combobox", { name: /Sort files/ });
   const files = () => within(screen.getByRole("list", { name: "Notebook PDFs" })).getAllByRole("listitem");
   for (const value of ["pages:false", "pages:true"]) {
@@ -1067,6 +1213,7 @@ it("sorts known page totals first and resumes only the painted version in its ow
   act(() => viewer.onClose());
   expect(files()[0].textContent).toContain(source.display_name);
   chooseNotebook(other.title);
+  await showLibrary();
   await screen.findByText("Add your first PDF");
   expect(screen.queryByRole("region", { name: "Continue reading" })).toBeNull();
   current = "replacement";
@@ -1089,7 +1236,7 @@ it("keeps separate reading positions for a source's earlier and current saved PD
   let rows: Awaited<ReturnType<typeof listNotebookSources>> = [firstRow, secondRow, thirdRow];
   vi.mocked(listNotebooks).mockResolvedValue([notebook, other]);
   vi.mocked(listNotebookSources).mockImplementation(async (_, id) => id === notebook.id ? rows : []);
-  await act(async () => { render(<App />); });
+  await renderLibrary();
 
   async function read(label: string, importId: string, page: number, pages: number) {
     fireEvent.click(screen.getByRole("button", { name: label }));
@@ -1104,6 +1251,7 @@ it("keeps separate reading positions for a source's earlier and current saved PD
   await read(firstRow.display_name, earlier.id, 4, 8);
   await read(secondRow.display_name, secondRow.current_import_id, 2, 5);
   chooseNotebook(other.title);
+  await showLibrary();
   await screen.findByText("Add your first PDF");
   expect(screen.queryByRole("region", { name: "Continue reading" })).toBeNull();
   rows = [{ ...firstRow, current_import_id: updated.id, current_import_filename: updated.filename }, secondRow, thirdRow];
@@ -1149,7 +1297,7 @@ it.each(["Library row", "inline preview"])("labels a published replacement by it
   const published = { ...pending, current_import_id: "updated", current_import_filename: "updated.pdf",
     pending_import_id: null, page_count: 8 };
   vi.mocked(listNotebookSources).mockResolvedValue([pending]);
-  await act(async () => { render(<App />); });
+  await renderLibrary();
   expect(screen.getByText("Replacement pending")).toBeTruthy();
 
   vi.mocked(listNotebookSources).mockResolvedValue([published]);
@@ -1186,7 +1334,7 @@ it("restores complete and partial attempts with the correct recovery controls", 
     { ...savedAttempt, id: "partial", filename: "partial.pdf", state: "failed", input_sha256: null,
       can_retry: false, requires_upload: true, failure_code: "upload_interrupted" },
   ]);
-  await act(async () => { render(<App />); });
+  await renderLibrary();
   await openNotifications();
   const complete = await screen.findByRole("region", { name: "PDF import status: saved.pdf" });
   expect(within(complete).getByRole("button", { name: "Retry from saved PDF" })).toBeTruthy();
@@ -1206,7 +1354,7 @@ it("restores complete and partial attempts with the correct recovery controls", 
 it("retries a restored attempt and removes its status after a committed result", async () => {
   vi.mocked(listPdfAcquisitions).mockResolvedValue([savedAttempt]);
   vi.mocked(retryPdfAcquisition).mockResolvedValue({ ...savedAttempt, state: "completed", can_retry: false, can_cancel: false });
-  await act(async () => { render(<App />); });
+  await renderLibrary();
   await openNotifications();
   const retry = await screen.findByRole("button", { name: "Retry from saved PDF" });
   vi.mocked(listPdfAcquisitions).mockResolvedValue([]);
@@ -1222,9 +1370,10 @@ it("ignores a previous notebook's discovery reply after switching notebooks", as
   vi.mocked(listPdfAcquisitions).mockImplementation((_connection, id) => id === notebook.id
     ? new Promise((resolve) => { resolveFirst = resolve; })
     : Promise.resolve([{ ...savedAttempt, id: "other-attempt", notebook_id: other.id, filename: "other.pdf" }]));
-  render(<App />);
+  await renderLibrary();
   await waitFor(() => expect(listPdfAcquisitions).toHaveBeenCalledWith(connection, notebook.id));
   chooseNotebook(other.title);
+  await showLibrary();
   await openNotifications();
   await screen.findByRole("region", { name: "PDF import status: other.pdf" });
   await act(async () => resolveFirst([savedAttempt]));
@@ -1245,7 +1394,7 @@ it.each([false, true])("isolates a late trash refresh when the next notebook loa
   vi.mocked(listPdfImports).mockImplementation(async (_connection, id) => [{
     ...failedImport, source_id: id, filename: id === otherSource.id ? "other.pdf" : "first.pdf",
   }]);
-  render(<App />);
+  await renderLibrary();
   await expandFile();
   fireEvent.click(await screen.findByRole("button", { name: "Move source to trash" }, { timeout: 4000 }));
   await waitFor(() => expect(releaseRefresh).toBeTypeOf("function"));
@@ -1253,6 +1402,7 @@ it.each([false, true])("isolates a late trash refresh when the next notebook loa
   fireEvent.change(screen.getByRole("searchbox"), { target: { value: "field notes" } });
   setSearchMode("words");
   chooseNotebook(other.title);
+  await showLibrary();
   if (failToLoad) {
     expect((await screen.findByRole("alert")).textContent).toContain("Could not load B");
     expect(screen.queryByRole("button", { name: "Move source to trash" })).toBeNull();
@@ -1293,11 +1443,12 @@ it("refreshes the revisited notebook when its earlier trash write finishes after
       resolve({ source_id: source.id, purge_deadline_at: notebook.updated_at });
     };
   }));
-  await act(async () => { render(<App />); });
+  await renderLibrary();
   await expandFile();
   fireEvent.click(screen.getByRole("button", { name: "Move source to trash" }));
   expect(trashSource).toHaveBeenCalledWith(connection, source.id);
   chooseNotebook(other.title);
+  await showLibrary();
   await screen.findByRole("heading", { name: "Add your first PDF" });
   expect(screen.queryByRole("button", { name: "Move source to trash" })).toBeNull();
   chooseNotebook(notebook.title);
@@ -1313,7 +1464,7 @@ it("uses fresh persisted state when reopening a notebook after another recovery 
   vi.mocked(listPdfAcquisitions).mockResolvedValue([savedAttempt]);
   vi.mocked(retryPdfAcquisition).mockRejectedValue(new Error("Still waiting for cleanup"));
   vi.mocked(getPdfAcquisition).mockResolvedValue(savedAttempt);
-  render(<App />);
+  await renderLibrary();
   await openNotifications();
   fireEvent.click(await screen.findByRole("button", { name: "Retry from saved PDF" }));
   await screen.findByRole("alert");
@@ -1333,7 +1484,7 @@ it("reselects partial input for the existing attempt instead of creating a secon
   vi.mocked(listPdfAcquisitions).mockResolvedValue([partial]);
   vi.mocked(getPdfAcquisition).mockResolvedValue(partial);
   vi.mocked(uploadPdf).mockResolvedValue({ ...partial, state: "completed", requires_upload: false, can_cancel: false });
-  render(<App />);
+  await renderLibrary();
   await openNotifications();
   fireEvent.click(await screen.findByRole("button", { name: "Select PDF again" }));
   const file = new File(["%PDF-1.4"], "partial.pdf", { type: "application/pdf" });
@@ -1355,7 +1506,7 @@ it("shows cancellation over an active query and ignores a late read after cancel
   let finishCancel!: (item: PdfAcquisition) => void;
   vi.mocked(getPdfAcquisition).mockImplementationOnce(() => new Promise((resolve) => { finishRead = resolve; }));
   vi.mocked(cancelPdfAcquisition).mockImplementationOnce(() => new Promise((resolve) => { finishCancel = resolve; }));
-  await act(async () => { render(<App />); });
+  await renderLibrary();
   const file = new File(["%PDF-1.4"], uploading.filename, { type: "application/pdf" });
   fireEvent.change(screen.getByRole("searchbox"), { target: { value: "rainfall" } });
   expect(screen.getByRole("button", { name: "Browse files" })).toBeTruthy();
@@ -1381,7 +1532,7 @@ it("shows saved files as loading and lets the user retry a failed read", async (
   let rejectRead!: (cause: Error) => void;
   vi.mocked(listPdfImports).mockImplementationOnce(() => new Promise((_, reject) => { rejectRead = reject; }))
     .mockResolvedValue([{ ...failedImport, filename: "saved-original.pdf", state: "ready" }]);
-  render(<App />);
+  await renderLibrary();
   await expandFile();
 
   await waitFor(() => expect(listPdfImports).toHaveBeenCalledWith(connection, source.id));
@@ -1401,7 +1552,7 @@ it("shows saved files as loading and lets the user retry a failed read", async (
 it("shows the page report with Confirm and Decline for a partial extraction", async () => {
   vi.mocked(listNotebookSources).mockResolvedValue([source]);
   vi.mocked(getExtraction).mockResolvedValue(partialExtraction);
-  render(<App />);
+  await renderLibrary();
   await expandFile();
   const report = await screen.findByRole("region", { name: "Text extraction" });
   expect(report.textContent).toContain("Outcome: partial");
@@ -1419,7 +1570,7 @@ it("confirms the reviewed extraction with its generation and offers Review Again
   vi.mocked(decideExtractionReview).mockResolvedValue({
     state: "confirmed", generation: 1, decided_at: "2026-10-03T00:00:00.000000Z",
   });
-  render(<App />);
+  await renderLibrary();
   await expandFile();
   fireEvent.click(await screen.findByRole("button", { name: "Confirm" }));
   await waitFor(() =>
@@ -1438,7 +1589,7 @@ it("reopens the decision through Review Again", async () => {
     review: { state: "declined", generation: 1, decided_at: "2026-10-03T00:00:00.000000Z" },
   });
   vi.mocked(reopenExtractionReview).mockResolvedValue({ state: "pending", generation: 2, decided_at: null });
-  render(<App />);
+  await renderLibrary();
   await expandFile();
   fireEvent.click(await screen.findByRole("button", { name: "Review Again" }));
   await waitFor(() => expect(reopenExtractionReview).toHaveBeenCalledWith(connection, "extraction-1"));
@@ -1454,7 +1605,7 @@ it("refreshes the reopened review after returning to a source before the write f
     sourceId === source.id ? saved : { ...emptyExtraction, source_id: sourceB.id, outcome: "complete" });
   let finishWrite!: (review: typeof reopened) => void;
   vi.mocked(reopenExtractionReview).mockImplementationOnce(() => new Promise((resolve) => { finishWrite = resolve; }));
-  render(<App />);
+  await renderLibrary();
   await expandFile();
   fireEvent.click(await screen.findByRole("button", { name: "Review Again" }));
   expect(reopenExtractionReview).toHaveBeenCalledWith(connection, partialExtraction.extraction_id);
@@ -1475,7 +1626,7 @@ it("surfaces extraction failure codes instead of a generic label", async () => {
     failure_code: "no_usable_text",
     failure_detail: "no_usable_text: the document has no usable text to extract",
   });
-  render(<App />);
+  await renderLibrary();
   await expandFile();
   expect(await screen.findByText(/no usable text could be read/)).toBeTruthy();
 });
@@ -1485,7 +1636,7 @@ it("refetches the extraction report after processing actions", async () => {
   vi.mocked(getExtraction).mockResolvedValue(emptyExtraction);
   vi.mocked(listPdfImports).mockResolvedValue([failedImport]);
   vi.mocked(retryPdfProcessing).mockResolvedValue({ job_id: "job-1", status: "queued" });
-  render(<App />);
+  await renderLibrary();
   await expandFile();
   const retry = await screen.findByRole("button", { name: "Retry processing" });
   await waitFor(() => expect(getExtraction).toHaveBeenCalled());
@@ -1501,7 +1652,7 @@ it("refreshes the import after returning to a source before its processing retry
   vi.mocked(listPdfImports).mockImplementation(async (_connection, sourceId) => sourceId === source.id ? [saved] : []);
   let finishWrite!: (reply: Awaited<ReturnType<typeof retryPdfProcessing>>) => void;
   vi.mocked(retryPdfProcessing).mockImplementationOnce(() => new Promise((resolve) => { finishWrite = resolve; }));
-  render(<App />);
+  await renderLibrary();
   await expandFile();
   fireEvent.click(await screen.findByRole("button", { name: "Retry processing" }));
   expect(retryPdfProcessing).toHaveBeenCalledWith(connection, source.id, failedImport.id);
@@ -1523,7 +1674,7 @@ it("refreshes the report when background processing completes", async () => {
     vi.mocked(getExtraction)
       .mockResolvedValueOnce(emptyExtraction)
       .mockResolvedValue(partialExtraction);
-    render(<App />);
+    await renderLibrary();
     await expandFile();
     await screen.findByRole("button", { name: "Cancel processing" });
     await act(async () => {
@@ -1543,7 +1694,7 @@ it.each(["confirmed", "declined"])("completes Review Again and Confirm after a d
   vi.mocked(getExtraction).mockResolvedValue(old);
   vi.mocked(reopenExtractionReview).mockResolvedValue({ state: "pending", generation: 2, decided_at: null });
   vi.mocked(decideExtractionReview).mockResolvedValue({ state: "confirmed", generation: 2, decided_at: notebook.updated_at });
-  render(<App />);
+  await renderLibrary();
   await expandFile();
   await screen.findByRole("button", { name: "Review Again" });
   let finish!: (report: ExtractionReport) => void;
@@ -1565,7 +1716,7 @@ it("cancels the review-waiting replacement and keeps the original file available
   vi.mocked(listPdfImports).mockResolvedValue([pending, original]);
   vi.mocked(getExtraction).mockResolvedValue(partialExtraction);
   vi.mocked(cancelPdfProcessing).mockResolvedValue({ job_id: null, status: "cancelled" });
-  render(<App />);
+  await renderLibrary();
   await expandFile();
   const replacement = await screen.findByTestId("pdf-import-replacement");
   vi.mocked(listPdfImports).mockResolvedValue([{ ...pending, state: "failed", failure_code: "processing_cancelled", is_pending: false }, original]);
@@ -1590,7 +1741,7 @@ it.each(["close details", "select another row"])("updates the collapsed replacem
   vi.mocked(listPdfImports).mockImplementation(async (_, id) => id === source.id ? [original, replacement] : [
     { ...original, id: sourceB.current_import_id, source_id: sourceB.id },
   ]);
-  await act(async () => { render(<App />); });
+  await renderLibrary();
   const actions = screen.getByRole("button", { name: `File actions for ${source.display_name}` });
   const otherActions = screen.getByRole("button", { name: `File actions for ${sourceB.display_name}` });
   const row = within(actions.closest("li")!);
@@ -1621,7 +1772,7 @@ it("fills the page count of a new current import after its details close", async
   vi.useFakeTimers();
   vi.mocked(listNotebookSources).mockResolvedValue([{ ...source, page_count: null }]);
   vi.mocked(listPdfImports).mockResolvedValue([{ ...failedImport, state: "pending" }]);
-  await act(async () => { render(<App />); });
+  await renderLibrary();
   const actions = screen.getByRole("button", { name: `File actions for ${source.display_name}` });
   const row = within(actions.closest("li")!);
   await act(async () => { fireEvent.click(actions); });
@@ -1643,7 +1794,7 @@ it("refreshes and sorts first-import page counts after reopening without opening
   const known = { ...source, id: "source-3", display_name: "Counted file", current_import_id: "import-3",
     page_count: 2, current_import_processing: false };
   vi.mocked(listNotebookSources).mockResolvedValue([processing, processingB, known]);
-  await act(async () => { render(<App />); });
+  await renderLibrary();
   const order = screen.getByRole("combobox", { name: /Sort files/ });
   fireEvent.change(order, { target: { value: "pages:true" } });
   const files = () => within(screen.getByRole("list", { name: "Notebook PDFs" })).getAllByRole("listitem");
@@ -1674,7 +1825,7 @@ it("stops refreshing a failed current import that never got a page count", async
   vi.useFakeTimers();
   vi.mocked(listNotebookSources).mockResolvedValue([{ ...source, page_count: null, current_import_processing: true }]);
   vi.mocked(listPdfImports).mockResolvedValue([{ ...failedImport, state: "pending" }]);
-  await act(async () => { render(<App />); });
+  await renderLibrary();
   const actions = screen.getByRole("button", { name: `File actions for ${source.display_name}` });
   await act(async () => { fireEvent.click(actions); });
   expect(screen.getByRole("button", { name: "Cancel processing" })).toBeTruthy();
@@ -1699,7 +1850,7 @@ it("does not overlap a held Library poll or replay it after a notebook round tri
   vi.mocked(listNotebookSources).mockImplementation(async (_, id) => id === notebook.id ? fieldRows : [
     { ...sourceB, notebook_id: other.id, page_count: 7 },
   ]);
-  await act(async () => { render(<App />); });
+  await renderLibrary();
   expect(screen.getByText("Replacement pending")).toBeTruthy();
   let finish!: (items: Awaited<ReturnType<typeof listNotebookSources>>) => void;
   vi.mocked(listNotebookSources).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
@@ -1708,7 +1859,7 @@ it("does not overlap a held Library poll or replay it after a notebook round tri
   expect(listNotebookSources).toHaveBeenCalledTimes(2);
 
   chooseNotebook(other.title);
-  await act(async () => {});
+  await showLibrary();
   expect(screen.getByRole("button", { name: sourceB.display_name })).toBeTruthy();
   fieldRows = [publishedRow];
   chooseNotebook(notebook.title);
@@ -1728,7 +1879,7 @@ it("does not let a held Library poll overwrite a newer refresh in the same noteb
   const publishedRow = { ...source, current_import_id: "replacement", page_count: 12 };
   vi.mocked(listNotebookSources).mockResolvedValue([pendingRow, sourceB]);
   vi.mocked(trashSource).mockResolvedValue({ source_id: sourceB.id, purge_deadline_at: notebook.updated_at });
-  await act(async () => { render(<App />); });
+  await renderLibrary();
   const otherActions = screen.getByRole("button", { name: `File actions for ${sourceB.display_name}` });
   fireEvent.click(otherActions);
   await act(async () => {});
@@ -1755,7 +1906,7 @@ it("does not let a pre-cancellation import poll restore the replacement or its p
   vi.mocked(listNotebookSources).mockResolvedValue([{ ...source, pending_import_id: pending.id }]);
   vi.mocked(listPdfImports).mockResolvedValue([pending, original]);
   vi.mocked(cancelPdfProcessing).mockResolvedValue({ job_id: null, status: "cancelled" });
-  render(<App />);
+  await renderLibrary();
   await expandFile();
   await screen.findByRole("button", { name: "Cancel processing" });
   let finish!: (items: typeof pending[]) => void;
@@ -1778,7 +1929,7 @@ it("does not let an older import poll restore a trashed history file", async () 
   vi.mocked(listNotebookSources).mockResolvedValue([source]);
   vi.mocked(listPdfImports).mockResolvedValue([pending, current, earlier]);
   vi.mocked(trashPdfImport).mockResolvedValue({ import_id: earlier.id, source_id: source.id, purge_deadline_at: notebook.updated_at });
-  render(<App />);
+  await renderLibrary();
   await expandFile();
   const history = await screen.findByTestId("pdf-import-earlier");
   let finish!: (items: typeof earlier[]) => void;
@@ -1804,28 +1955,27 @@ it.each([
     review: { state: "confirmed", generation: 1, decided_at: notebook.created_at } });
   vi.mocked(reopenExtractionReview).mockResolvedValue({ state: "pending", generation: 2, decided_at: null });
   vi.mocked(searchNotebook).mockResolvedValue({ notebook_id: notebook.id, mode, revision: "a".repeat(64), ready_sources: 1, results: [searchResult] });
-  // Settle notebook selection and its query-reset effect before entering a query.
-  // Merely finding the input can resolve before those startup effects finish.
-  await act(async () => { render(<App />); });
-  await expandFile();
-  await screen.findByRole("button", { name: "Review Again" });
-
-  const input = screen.getByRole("searchbox");
-  setSearchMode(mode);
-  fireEvent.change(input, { target: { value: "rainfall" } });
-  fireEvent.click(screen.getByRole("button", { name: "Search" }));
-  expect((await screen.findByRole("list", { name: "Search results" })).textContent).toContain(searchResult.text);
+  await renderLibrary();
+  const search = within(screen.getByRole("region", { name: "Notebook search" }));
+  const files = within(search.getByRole("list", { name: "Notebook PDFs" }));
+  const sourceActions = { name: `File actions for ${source.display_name}` };
+  await act(async () => { fireEvent.click(files.getByRole("button", sourceActions)); });
+  const details = within(search.getByRole("region", sourceActions));
+  expect(details.getByRole("button", { name: "Review Again" })).toBeTruthy();
+  const input = await searchForRainfall(mode, search);
+  const passages = within(document.getElementById("notebook-search-passages")!);
+  expect(passages.getByRole("list", { name: "Search results" }).textContent).toContain(searchResult.text);
   const request = vi.mocked(searchNotebook).mock.calls[0];
   expect(request.slice(0, 4)).toEqual([connection, notebook.id, "rainfall", mode]);
   expect(request[4]).toEqual(mode === "words" ? expect.any(AbortSignal) : undefined);
   if (action === "trash") vi.mocked(listNotebookSources).mockResolvedValue([]);
-  fireEvent.click(screen.getByRole("button", { name: "Browse files" }));
-  fireEvent.click(screen.getByRole("button", { name: action === "trash" ? "Move source to trash" : "Review Again" }));
-  if (action === "trash") await waitFor(() => expect(trashSource).toHaveBeenCalledWith(connection, source.id));
-  else await waitFor(() => expect(reopenExtractionReview).toHaveBeenCalledWith(connection, partialExtraction.extraction_id));
-  fireEvent.click(screen.getByRole("button", { name: "Show passages" }));
-  await waitFor(() => expect(screen.queryByRole("list", { name: "Search results" })).toBeNull());
-  expect(screen.getByRole("searchbox")).toHaveProperty("value", "rainfall");
+  fireEvent.click(search.getByRole("button", { name: "Browse files" }));
+  await act(async () => { fireEvent.click(details.getByRole("button", { name: action === "trash" ? "Move source to trash" : "Review Again" })); });
+  if (action === "trash") expect(trashSource).toHaveBeenCalledWith(connection, source.id);
+  else expect(reopenExtractionReview).toHaveBeenCalledWith(connection, partialExtraction.extraction_id);
+  await act(async () => { fireEvent.click(search.getByRole("button", { name: "Show passages" })); });
+  expect(passages.queryByRole("list", { name: "Search results" })).toBeNull();
+  expect(input).toHaveProperty("value", "rainfall");
   expect(searchNotebook).toHaveBeenCalledTimes(1);
 });
 
@@ -1889,7 +2039,7 @@ it.each(searchModes.flatMap(mode => searchMutations.map(mutation => ({ ...mutati
       return { source_id: source.id, purge_deadline_at: notebook.updated_at };
     });
 
-    await act(async () => { render(<App />); });
+    await renderLibrary();
     const search = within(screen.getByRole("region", { name: "Notebook search" }));
     const files = within(search.getByRole("list", { name: "Notebook PDFs" }));
     const sourceActions = { name: `File actions for ${source.display_name}` };
@@ -1946,7 +2096,7 @@ it.each(["failed", "successful"])("keeps notebook searches separate during a %s 
     return { source_id: source.id, purge_deadline_at: notebook.updated_at };
   });
 
-  await act(async () => { render(<App />); });
+  await renderLibrary();
   await expandFile();
   await searchForRainfall("words");
   expect(screen.getByRole("button", { name: "Open old.pdf, page 2" })).toBeTruthy();
@@ -1955,6 +2105,7 @@ it.each(["failed", "successful"])("keeps notebook searches separate during a %s 
   expect(trashSource).toHaveBeenCalledWith(connection, source.id);
 
   chooseNotebook(other.title);
+  await showLibrary();
   await screen.findByRole("heading", { name: "Add your first PDF" });
   await searchForRainfall("meaning");
   const otherPassage = screen.getByRole("button", { name: "Open other.pdf, page 2" });
@@ -1988,7 +2139,7 @@ it("does not restore a changed search revision after a failed trash write", asyn
     await write.pending;
     return { source_id: source.id, purge_deadline_at: notebook.updated_at };
   });
-  await act(async () => { render(<App />); });
+  await renderLibrary();
   await expandFile();
   const input = await searchForRainfall("words");
   const resultName = { name: "Open old.pdf, page 2" };
@@ -2014,7 +2165,7 @@ it("opens a search result's saved import and exact page, not the currently selec
   vi.mocked(listNotebookSources).mockResolvedValue([source]);
   vi.mocked(listPdfImports).mockResolvedValue([{ ...failedImport, id: "original-import", filename: "old.pdf", source_version_id: "old-version", state: "ready", is_current: false }]);
   vi.mocked(searchNotebook).mockResolvedValue({ notebook_id: notebook.id, mode: "meaning", revision: "a".repeat(64), ready_sources: 1, results: [searchResult] });
-  render(<App />);
+  await renderLibrary();
   await expandFile();
 
   const input = await screen.findByRole("searchbox", { name: "Find passages in PDFs" });
@@ -2030,7 +2181,7 @@ it("does not let an older PDF lookup replace a later result opening", async () =
   vi.mocked(listNotebookSources).mockResolvedValue([source, sourceB]);
   const second = { ...searchResult, source_id: sourceB.id, chunk_id: "second", import_id: "second-import", filename: "second.pdf" };
   vi.mocked(searchNotebook).mockResolvedValue({ notebook_id: notebook.id, mode: "meaning", revision: "a".repeat(64), ready_sources: 2, results: [searchResult, second] });
-  render(<App />);
+  await renderLibrary();
   await expandFile();
 
   const input = await screen.findByRole("searchbox", { name: "Find passages in PDFs" });
@@ -2055,7 +2206,7 @@ it("does not stack slow extraction polls or refetch for unchanged import lists",
     vi.mocked(listNotebookSources).mockResolvedValue([source]);
     vi.mocked(listPdfImports).mockResolvedValue([{ ...failedImport, state: "pending" }]);
     vi.mocked(getExtraction).mockResolvedValue(emptyExtraction);
-    render(<App />);
+    await renderLibrary();
     await expandFile();
     await screen.findByRole("button", { name: "Cancel processing" });
     await waitFor(() => expect(getExtraction).toHaveBeenCalledWith(connection, source.id));
@@ -2082,7 +2233,7 @@ it("refreshes the report after a replacement keeps the same source selected", as
   vi.mocked(getExtraction)
     .mockResolvedValueOnce(emptyExtraction)
     .mockResolvedValue(partialExtraction);
-  await act(async () => { render(<App />); });
+  await renderLibrary();
   await expandFile();
   await openNotifications();
   const retry = await screen.findByRole("button", { name: "Retry from saved PDF" });
@@ -2115,7 +2266,7 @@ it("ignores a report that arrives after switching sources", async () => {
           pages: [],
         }),
   );
-  await act(async () => { render(<App />); });
+  await renderLibrary();
   await expandFile();
   await waitFor(() => expect(getExtraction).toHaveBeenCalledWith(connection, source.id));
   fireEvent.click(screen.getByRole("button", { name: "File actions for Second source" }));
@@ -2137,7 +2288,7 @@ it("ignores a file list that arrives after switching sources", async () => {
         }),
     )
     .mockResolvedValue([{ ...failedImport, id: "import-2", source_id: sourceB.id, filename: "b.pdf" }]);
-  await act(async () => { render(<App />); });
+  await renderLibrary();
   await expandFile();
   fireEvent.click(await screen.findByRole("button", { name: "Retry processing" }));
   await waitFor(() => expect(retryPdfProcessing).toHaveBeenCalled());
@@ -2185,7 +2336,7 @@ it("drops polling responses that outlive their effect across a source round-trip
       return Promise.resolve(partialExtraction);
     });
 
-    render(<App />);
+    await renderLibrary();
     await expandFile();
     await screen.findByText(/stale\.pdf/);
     await act(async () => {

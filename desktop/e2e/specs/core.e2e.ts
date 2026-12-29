@@ -461,12 +461,15 @@ describe("Corpi native notebook and PDF workflow", () => {
       timeout: 10000, timeoutMsg: "The newly created viewer notebook was not selected",
     });
     await expect($("#notebook-select")).toHaveAttribute("data-notebook-id", /.+/);
+    await expect($("#workspace-navigation").$("button=Chat")).toHaveAttribute("aria-current", "page");
+    await expect($(".notebook-chat__messages")).toHaveText("Create a conversation to ask about your notebook.");
     record("created-notebook-selection", {
       previousMatched, matchedRequested: await selectedNotebookMatches(notebookTitle),
     });
   });
 
   it("paints distinct PDF pages, navigates, zooms, and releases the native worker", async () => {
+    await openWorkspaceView("Library");
     await importPdf(textPdf);
     await openPdf(textPdf.filename);
     const first = await waitForPage(firstPageColor);
@@ -702,6 +705,7 @@ describe("Corpi native notebook and PDF workflow", () => {
       await browser.waitUntil(async () => (await $("#notebook-select").getAttribute("data-notebook-id")) !== previousNotebook, {
         timeout: 10000, timeoutMsg: "The new search notebook was not selected",
       });
+      await openWorkspaceView("Library");
       await browser.waitUntil(() => browser.execute(() => document.querySelectorAll(".source-list li").length === 0), {
         timeout: 10000, timeoutMsg: "Previous notebook sources did not clear",
       });
@@ -841,6 +845,7 @@ describe("Corpi native notebook and PDF workflow", () => {
         await browser.saveScreenshot(path.join(results, `workspace-${width}x${height}.png`));
       }
 
+      await openWorkspaceView("Library");
       await checkLayout(680, 600);
       const embedded = process.env.CORPI_E2E_PROVIDER === "embedded";
       const waitForFocus = (selector: string, label: string | null = null) => browser.waitUntil(
@@ -885,7 +890,6 @@ describe("Corpi native notebook and PDF workflow", () => {
       const fixture = { filename: `chat-${width}x${height}.pdf`, kind: "search-text", variant: width } as const;
       const notebook = String(await $("#notebook-select").getAttribute("data-notebook-id"));
       const notebookTitle = await $("#notebook-select").getAttribute("title");
-      await expect($("#workspace-navigation").$("button=Library")).toHaveAttribute("aria-current", "page");
       await openWorkspaceView("Chat");
       await $(".notebook-chat__subject").waitForDisplayed();
       await $('.notebook-chat [aria-label="New conversation"]').click();
@@ -922,9 +926,9 @@ describe("Corpi native notebook and PDF workflow", () => {
 
       await browser.refresh();
       await expect($("#core-status")).toHaveText(/Core ready/);
-      await expect($("#workspace-navigation").$("button=Library")).toHaveAttribute("aria-current", "page");
       // The core handshake completes before the UI has read the notebook list.
       await expect($("#notebook-select")).toHaveAttribute("data-notebook-id", /.+/);
+      await expect($("#workspace-navigation").$("button=Chat")).toHaveAttribute("aria-current", "page");
       if (await $("#notebook-select").getAttribute("data-notebook-id") !== notebook) {
         await $("#notebook-select").click();
         await $("[role='option']").waitForDisplayed();
@@ -936,7 +940,7 @@ describe("Corpi native notebook and PDF workflow", () => {
         }, notebookTitle);
         await expect($("#notebook-select")).toHaveAttribute("data-notebook-id", notebook);
       }
-      await openWorkspaceView("Chat");
+      await expect($("#workspace-navigation").$("button=Chat")).toHaveAttribute("aria-current", "page");
       await browser.waitUntil(() => browser.execute((name) => {
         const subject = document.querySelector(".notebook-chat__subject > span");
         const select = document.querySelector<HTMLSelectElement>('[aria-label="Switch conversation"]');

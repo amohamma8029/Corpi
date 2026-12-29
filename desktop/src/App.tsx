@@ -182,7 +182,7 @@ export function App() {
     ++viewerRequest.current;
     ++searchOpenerRequest.current;
     setSelectedNotebookId(id);
-    setView(notebookViews.current.get(id) ?? "sources");
+    setView(id ? notebookViews.current.get(id) ?? "chat" : "sources");
     setNotebookLoading(Boolean(id));
     setNotebookLoadFailed(false);
     setError(null);
@@ -789,11 +789,14 @@ export function App() {
         || !Number.isSafeInteger(passage.page_number) || passage.page_number < 1) {
         throw new Error("Core returned a different saved PDF reference.");
       }
+      if (typeof passage.filename !== "string" || !passage.filename) {
+        throw new Error("Core didn’t return the saved PDF filename.");
+      }
       // Passage highlighting is separate. For this handoff, start on the saved
       // page and use the answer-scoped PDF route, even after a replacement.
       setViewerImport({
         source_id: actual.source_id, id: passage.import_id, citation: saved.address,
-        filename: sources.find(source => source.id === actual.source_id)?.display_name ?? "Cited PDF",
+        filename: passage.filename,
       });
       setViewerPage(passage.page_number);
       setViewerOpener(opener);

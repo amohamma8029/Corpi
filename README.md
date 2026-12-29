@@ -218,13 +218,17 @@ evidence for the milestone.
 
 ### Ask about a PDF
 
-Create a conversation in Chat and use the paperclip to select or import PDFs.
+Corpi starts in **Chat** when a notebook is available. Create a conversation and use
+the paperclip to select or import PDFs. Open **Library** to browse files or search
+the notebook.
 Wait for search preparation to finish before sending. Each conversation remembers
 its own selection. Opening a PDF or following a citation leaves that selection intact.
 
 You can switch views while Corpi works. Chat shows progress until the core saves a
 checked result. A result can cover all, part or none of the question. Check the support
-label beside each claim and open a numbered citation to inspect the original PDF.
+label beside each claim and open a numbered citation to inspect the exact saved
+PDF it refers to. The reader shows that import’s filename, even after you replace
+the PDF in Library.
 **Save to Notes** keeps a link to the saved reply. Reopen it from Notes and use
 **Show answer in Chat** to return to the original conversation.
 
