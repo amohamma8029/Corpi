@@ -283,6 +283,19 @@ async function openWorkspaceView(name: "Chat" | "Library" | "Settings") {
   await expect(button).toHaveAttribute("aria-current", "page");
 }
 
+async function expectVisibleChatTitle(title: string) {
+  // WebKitGTK can return empty Get Element Text for this visibly rendered,
+  // ellipsis-styled heading. Check its exact text and geometry separately.
+  await browser.waitUntil(() => browser.execute((expected) => {
+    const subject = document.querySelector<HTMLElement>(".notebook-chat:not([hidden]) .notebook-chat__subject > span");
+    if (!subject || subject.innerText !== expected) return false;
+    const { left, top, right, bottom, width, height } = subject.getBoundingClientRect();
+    const { visibility, opacity } = getComputedStyle(subject);
+    return visibility === "visible" && Number(opacity) > 0 && width > 0 && height > 0
+      && left >= 0 && top >= 0 && right <= innerWidth && bottom <= innerHeight;
+  }, title), { timeout: 15000, timeoutMsg: `Chat did not display the exact title "${title}" in the viewport` });
+}
+
 async function importFromChat(fixture: PdfFixture) {
   await $('.notebook-chat [aria-label="Attach PDFs"]').click();
   // Exercise the composer import action and provide the selected file to its
@@ -895,7 +908,7 @@ describe("Corpi native notebook and PDF workflow", () => {
       await $('.notebook-chat [aria-label="New conversation"]').click();
       await $(".chat-create input").setValue(title);
       await $(".chat-create").$("button=Create conversation").click();
-      await expect($(".notebook-chat__subject > span")).toHaveText(title);
+      await expectVisibleChatTitle(title);
       await expect($(".chat-composer__files")).not.toExist();
       await $(draftInput).setValue(draft);
       await importFromChat(fixture);
@@ -956,7 +969,7 @@ describe("Corpi native notebook and PDF workflow", () => {
           select.dispatchEvent(new Event("change", { bubbles: true }));
         }, title);
       }
-      await expect($(".notebook-chat__subject > span")).toHaveText(title);
+      await expectVisibleChatTitle(title);
       await expect($(".chat-composer__files")).toHaveText(expect.stringContaining(fixture.filename));
       await expect($$(".chat-composer__files li")).toBeElementsArrayOfSize(1);
       record("native-chat-picker-after-reload", { width, height, title, filename: fixture.filename });
