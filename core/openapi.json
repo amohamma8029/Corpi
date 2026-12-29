@@ -4283,6 +4283,10 @@
             "type": "string",
             "title": "Import Id"
           },
+          "filename": {
+            "type": "string",
+            "title": "Filename"
+          },
           "extraction_version_id": {
             "type": "string",
             "title": "Extraction Version Id"
@@ -4311,6 +4315,7 @@
         "required": [
           "reference",
           "import_id",
+          "filename",
           "extraction_version_id",
           "page_number",
           "quote",

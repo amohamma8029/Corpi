@@ -24,6 +24,7 @@ class SavedPassageRef:
 class SavedPdfPassage:
     reference: SavedPassageRef
     import_id: str
+    filename: str
     extraction_version_id: str
     page_number: int
     quote: str
@@ -45,7 +46,7 @@ def lookup_saved_pdf_passage(
     """
     row = connection.execute(
         """SELECT p.extraction_version_id, p.text, p.location_format_version,
-                  p.location_json, pdf.id AS import_id
+                  p.location_json, pdf.id AS import_id, pdf.display_filename
            FROM passages p
            JOIN sources s ON s.id=p.source_id
            JOIN source_versions v ON v.id=p.source_version_id AND v.source_id=s.id
@@ -74,6 +75,7 @@ def lookup_saved_pdf_passage(
     return SavedPdfPassage(
         reference=reference,
         import_id=row["import_id"],
+        filename=row["display_filename"],
         extraction_version_id=row["extraction_version_id"],
         page_number=page,
         quote=quote,
