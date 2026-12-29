@@ -1455,6 +1455,8 @@ export interface components {
             reference: components["schemas"]["SavedPassageRef"];
             /** Import Id */
             import_id: string;
+            /** Filename */
+            filename: string;
             /** Extraction Version Id */
             extraction_version_id: string;
             /** Page Number */

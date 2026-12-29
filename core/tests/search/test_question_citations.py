@@ -32,22 +32,26 @@ def original_reference(store, item):
     return SavedPassageRef(item.item.source_id, item.item.source_version_id, passage.id)
 
 
-def replace_pdf(store, client, notebook, source_id):
+def replace_pdf(store, client, notebook, source_id, *, filename="replacement.pdf"):
     content = native_text_pdf("Replacement rainfall evidence must not be used for older citations.")
-    return publish_import(store, upload(client, notebook, content, source_id), content)
+    return publish_import(
+        store, upload(client, notebook, content, source_id, filename=filename), content
+    )
 
 
-def test_old_citation_keeps_saved_page_and_exact_pdf_after_replacement_and_rebuild(store, original):
+def test_citations_keep_exact_filenames_and_pdfs_after_replacement_and_rebuild(store, original):
     notebook, client, old = original
     original_ref = original_reference(store, old)
     saved = lookup(store, notebook, original_ref)
     assert saved.page_number == 1
     assert saved.import_id == old.item.id
+    assert saved.filename == old.item.display_filename
     assert saved.extraction_version_id == old.extraction
     assert saved.location_format_version == 1
     assert saved.location["bbox"]
 
-    newer = replace_pdf(store, client, notebook, old.item.source_id)
+    replacement_filename = "Rainfall revised.pdf"
+    newer = replace_pdf(store, client, notebook, old.item.source_id, filename=replacement_filename)
     mark_installed(store)
     models = NotebookModelService(store)
     models.choose(notebook, "multilingual-e5", 0, "cite-previous-after-rebuild")
@@ -60,10 +64,17 @@ def test_old_citation_keeps_saved_page_and_exact_pdf_after_replacement_and_rebui
     reopened = reopen(store)
     resolved = lookup(reopened, notebook, original_ref)
     assert resolved == saved
-    content, _ = PdfIngestService(reopened, "saved-citation-test").read_verified_import(
-        resolved.import_id
+    replacement = lookup(reopened, notebook, original_reference(reopened, newer))
+    assert replacement.import_id == newer.item.id
+    assert replacement.filename == replacement_filename
+    assert replacement.filename != resolved.filename
+
+    ingest = PdfIngestService(reopened, "saved-citation-test")
+    assert ingest.read_verified_import(resolved.import_id) == (old.content, resolved.filename)
+    assert ingest.read_verified_import(replacement.import_id) == (
+        newer.content,
+        replacement.filename,
     )
-    assert content == old.content
     with pytest.raises(SavedPassageUnavailable):
         lookup(
             reopened,
