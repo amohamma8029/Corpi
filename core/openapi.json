@@ -4309,6 +4309,10 @@
             },
             "type": "object",
             "title": "Location"
+          },
+          "covers_whole_passage": {
+            "type": "boolean",
+            "title": "Covers Whole Passage"
           }
         },
         "type": "object",
@@ -4320,7 +4324,8 @@
           "page_number",
           "quote",
           "location_format_version",
-          "location"
+          "location",
+          "covers_whole_passage"
         ],
         "title": "SavedPdfPassage"
       },
@@ -4366,6 +4371,16 @@
               }
             ],
             "title": "Page Number"
+          },
+          "saved_passage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SavedPdfPassage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",

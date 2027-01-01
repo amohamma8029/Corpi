@@ -30,6 +30,7 @@ class SavedPdfPassage:
     quote: str
     location_format_version: int
     location: dict[str, JSONValue]
+    covers_whole_passage: bool
 
 
 def lookup_saved_pdf_passage(
@@ -67,10 +68,12 @@ def lookup_saved_pdf_passage(
         raise SavedPassageUnavailable()
 
     quote = row["text"]
+    covers_whole_passage = True
     if reference.text_range is not None:
         start, end = reference.text_range
         if not (0 <= start < end <= len(quote)):
             raise SavedPassageUnavailable()
+        covers_whole_passage = (start, end) == (0, len(quote))
         quote = quote[start:end]
     return SavedPdfPassage(
         reference=reference,
@@ -81,4 +84,5 @@ def lookup_saved_pdf_passage(
         quote=quote,
         location_format_version=row["location_format_version"],
         location=location,
+        covers_whole_passage=covers_whole_passage,
     )

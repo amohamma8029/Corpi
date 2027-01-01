@@ -2,10 +2,11 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { PdfViewer } from "./PdfViewer";
+import type { SavedPdfPassage } from "../api/questions";
 
 const control = vi.hoisted(() => ({
   active: 0, maximum: 0, workers: 0, maximumWorkers: 0, started: 0, failPage: 0,
-  holdNext: false, holdThumbnail: false, viewportWidth: 600, viewportHeight: 400, pdfWidth: 1700, pdfHeight: 1700,
+  holdNext: false, holdThumbnail: false, viewportWidth: 600, viewportHeight: 400, pdfWidth: 1700, pdfHeight: 1700, userUnit: 1,
   calls: [] as { page: number; canvas: HTMLCanvasElement; transform?: number[]; viewport: { width: number; height: number } }[],
   pending: [] as { finish: () => void; cancel: ReturnType<typeof vi.fn> }[],
   events: [] as string[], observers: [] as (() => void)[],
@@ -21,6 +22,8 @@ vi.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
   getDocument: () => ({
     destroy: async () => { control.events.push("destroy"); },
     promise: Promise.resolve({ numPages: 3, getPage: async (page: number) => ({
+      pageNumber: page,
+      userUnit: control.userUnit,
       getViewport: ({ scale }: { scale: number }) => ({ width: control.pdfWidth * scale, height: control.pdfHeight * scale }),
       render: (options: (typeof control.calls)[number]) => {
         control.active++;
@@ -42,6 +45,12 @@ vi.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
 const loadBytes = vi.fn<(signal: AbortSignal) => Promise<Uint8Array>>();
 const props = { loadBytes, sourceId: "saved-source", importId: "original-import", filename: "original.pdf",
   renderedPagePixelLimit: 20_000_000, onClose() {} };
+const savedPassage: SavedPdfPassage = {
+  reference: { source_id: props.sourceId, source_version_id: "old-version", passage_id: "saved-passage" },
+  import_id: props.importId, filename: props.filename, extraction_version_id: "saved-extraction",
+  page_number: 2, quote: "Original saved passage.",
+  location_format_version: 1, location: { page: 2, bbox: [195.03, 273.97, 219.03, 350] }, covers_whole_passage: true,
+};
 const modalDescriptors = ["showModal", "close"].map((name) => Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, name));
 const surface = () => screen.getByTestId("pdf-tile-surface");
 const scroller = () => surface().parentElement!;
@@ -53,7 +62,7 @@ async function ready() {
 
 beforeEach(() => {
   Object.assign(control, { active: 0, maximum: 0, workers: 0, maximumWorkers: 0, started: 0, failPage: 0,
-    holdNext: false, holdThumbnail: false, viewportWidth: 600, viewportHeight: 400, pdfWidth: 1700, pdfHeight: 1700,
+    holdNext: false, holdThumbnail: false, viewportWidth: 600, viewportHeight: 400, pdfWidth: 1700, pdfHeight: 1700, userUnit: 1,
     calls: [], pending: [], events: [], observers: [] });
   loadBytes.mockReset().mockResolvedValue(new Uint8Array([37, 80, 68, 70]));
   Object.defineProperties(HTMLDialogElement.prototype, {
@@ -180,6 +189,85 @@ it("opens the exact saved citation page and rejects an out-of-range citation", a
   view.rerender(<PdfViewer {...props} initialPage={4} />);
   expect((await screen.findByRole("alert")).textContent).toContain("outside this PDF");
   expect(surface().querySelector("canvas")).toBeNull();
+});
+
+it("paints multiple rotated CropBox passages in page coordinates across zoom, navigation and ordinary opens", async () => {
+  control.pdfWidth = 600;
+  control.pdfHeight = 400;
+  const nextPassage = { ...savedPassage, location: { page: 2, bbox: [280, 220, 340, 270] } };
+  const target = { page: 2, passages: [savedPassage, nextPassage] };
+  const view = render(<PdfViewer {...props} initialPage={2} pageTarget={target} />);
+  await ready();
+  const marks = () => Array.from(surface().querySelectorAll<HTMLElement>(".pdf-reader__highlight"));
+  expect(marks()).toHaveLength(2);
+  expect(parseFloat(marks()[0].style.left)).toBeCloseTo(195.03 / 6);
+  expect(parseFloat(marks()[0].style.top)).toBeCloseTo(12.5);
+  expect(parseFloat(marks()[0].style.width)).toBeCloseTo(4);
+  expect(parseFloat(marks()[0].style.height)).toBeCloseTo((350 - 273.97) / 4);
+  expect(marks()[0].getAttribute("aria-hidden")).toBe("true");
+  expect(screen.queryByRole("region", { name: /Saved quote/ })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Zoom in" }));
+  await ready();
+  expect(surface().style.width).toBe("660px");
+  expect(parseFloat(marks()[0].style.top)).toBeCloseTo(12.5);
+  fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+  expect(marks()).toHaveLength(0);
+  await ready();
+  fireEvent.click(screen.getByRole("button", { name: "Previous page" }));
+  await ready();
+  expect(marks()).toHaveLength(2);
+  view.rerender(<PdfViewer {...props} initialPage={2} />);
+  expect(marks()).toHaveLength(0);
+  await ready();
+  expect(marks()).toHaveLength(0);
+  view.rerender(<PdfViewer {...props} initialPage={2} pageTarget={target} />);
+  await ready();
+  expect(marks()).toHaveLength(2);
+  view.rerender(<PdfViewer {...props} importId="replacement-import" initialPage={2} pageTarget={target} />);
+  expect(marks()).toHaveLength(0);
+  await ready();
+  expect(marks()).toHaveLength(0);
+});
+
+it("keeps a reliable highlight alongside a separate uncertain quote on the same page", async () => {
+  const uncertain = { ...savedPassage, quote: "The next saved passage.", location: { page: 2 } };
+  render(<PdfViewer {...props} initialPage={2} pageTarget={{ page: 2, passages: [savedPassage, uncertain] }} />);
+  await ready();
+  expect(surface().querySelectorAll(".pdf-reader__highlight")).toHaveLength(1);
+  const quotes = screen.getByRole("region", { name: "Saved quote" });
+  expect([...quotes.querySelectorAll("blockquote")].map(quote => quote.textContent)).toEqual([uncertain.quote]);
+});
+
+it.each<[string, Partial<SavedPdfPassage>]>([
+  ["unknown format", { location_format_version: 2 }],
+  ["wrong location page", { location: { ...savedPassage.location, page: 1 } }],
+  ["missing box", { location: { page: 2 } }],
+  ["non-finite box", { location: { page: 2, bbox: [10, 30, Number.POSITIVE_INFINITY, 48] } }],
+  ["inverted box", { location: { page: 2, bbox: [100, 30, 10, 48] } }],
+  ["off-page box", { location: { page: 2, bbox: [-1, 30, 100, 48] } }],
+  ["partial passage", { covers_whole_passage: false, reference: { ...savedPassage.reference, text_range: [3, 12] } }],
+])("shows exact plain text for a %s", async (_, uncertain) => {
+  const quote = "🌧️ café\nالمطر <b> falls.";
+  render(<PdfViewer {...props} initialPage={2} pageTarget={{ page: 2, passages: [{ ...savedPassage, ...uncertain, quote }] }} />);
+  await ready();
+  const region = screen.getByRole("region", { name: "Saved quote" });
+  expect(region.querySelector("blockquote")?.textContent).toBe(quote);
+  expect(region.querySelector("b")).toBeNull();
+  expect(surface().querySelector(".pdf-reader__highlight")).toBeNull();
+  const zoom = screen.getByRole("button", { name: "Zoom in" });
+  zoom.focus();
+  fireEvent.keyDown(zoom, { key: "Tab" });
+  expect(document.activeElement).toBe(region);
+  fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+  expect(screen.queryByRole("region", { name: "Saved quote" })).toBeNull();
+});
+
+it("falls back to the saved quote when PDF.js reports nonstandard page units", async () => {
+  control.userUnit = 2;
+  render(<PdfViewer {...props} initialPage={2} pageTarget={{ page: 2, passages: [savedPassage] }} />);
+  await ready();
+  expect(screen.getByRole("region", { name: "Saved quote" })).toBeTruthy();
+  expect(surface().querySelector(".pdf-reader__highlight")).toBeNull();
 });
 
 it("shows a genuine tile failure and recovers on another page without hiding toolbar/focus controls", async () => {

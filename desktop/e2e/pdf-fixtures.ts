@@ -1,6 +1,6 @@
 export interface PdfFixture {
   filename: string;
-  kind: "text" | "search-text" | "raster" | "invalid";
+  kind: "text" | "search-text" | "saved-passages" | "raster" | "invalid";
   variant?: number;
 }
 
@@ -23,6 +23,24 @@ export function pdfFixtureBytes(fixture: PdfFixture): Uint8Array {
       "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 6 0 R /Resources << /Font << /F1 7 0 R >> >> >>",
       `<< /Length ${first.length} >>\nstream\n${first}\nendstream`,
       `<< /Length ${second.length} >>\nstream\n${second}\nendstream`,
+      "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ];
+  } else if (fixture.kind === "saved-passages") {
+    const cover = "BT /F1 18 Tf 52 450 Td 26 TL (Coastal observatory field report) Tj T* (Baseline measurements began last spring.) Tj ET";
+    const rotated = [
+      "BT /F1 15 Tf 0 1 -1 0 150 161 Tm 21 TL (The tidewater beacon flashed at dusk.) Tj",
+      "T* (Observers logged the signal for three evenings.) Tj ET",
+      "BT /F1 15 Tf 0 1 -1 0 320 161 Tm 21 TL (The eastern station reported a second signal.) Tj",
+      "T* (The team verified it against the shore log.) Tj ET",
+    ].join("\n");
+    const uncertain = "BT /F1 9 Tf 20 138 Td 13 TL (The periscope record is kept) Tj T* (at the northern station.) Tj ET";
+    objects = [
+      "<< /Type /Catalog /Pages 2 0 R >>",
+      "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>",
+      "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 550 520] /Contents 6 0 R /Resources << /Font << /F1 9 0 R >> >> >>",
+      "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /CropBox [40 100 540 700] /Rotate 90 /Contents 7 0 R /Resources << /Font << /F1 9 0 R >> >> >>",
+      "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 235 190] /UserUnit 2 /Contents 8 0 R /Resources << /Font << /F1 9 0 R >> >> >>",
+      ...[cover, rotated, uncertain].map(text => `<< /Length ${text.length} >>\nstream\n${text}\nendstream`),
       "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
     ];
   } else {

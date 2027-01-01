@@ -15,6 +15,11 @@ from typing import Any, Literal
 
 from core.persistence.errors import ConflictingWriteError
 from core.persistence.store import PersistenceStore
+from core.questions.citations import (
+    SavedPassageRef,
+    SavedPassageUnavailable,
+    lookup_saved_pdf_passage,
+)
 from core.search.profiles import profiles
 from core.search.representation import EncodedQuery, encode_query, selected
 from core.search.storage import SearchHit, SearchStorage
@@ -332,20 +337,41 @@ class QueryService:
                 ).fetchone()
                 citations = []
                 for mapping in hit.mappings:
-                    passage = connection.execute(
-                        "SELECT location_json FROM passages WHERE id=? AND source_version_id=?",
-                        (mapping.passage_id, hit.source_version_id),
-                    ).fetchone()
-                    if passage is None:
-                        raise ConflictingWriteError("search citation changed")
-                    page = json.loads(passage[0]).get("page")
+                    start, end = mapping.start_offset, mapping.end_offset
+                    saved = None
+                    if pdf and (start is None) == (end is None):
+                        reference = SavedPassageRef(
+                            hit.source_id,
+                            hit.source_version_id,
+                            mapping.passage_id,
+                            (start, end) if start is not None and end is not None else None,
+                        )
+                        try:
+                            candidate = lookup_saved_pdf_passage(connection, notebook_id, reference)
+                            if candidate.import_id == pdf[0]:
+                                saved = candidate
+                        except SavedPassageUnavailable:
+                            # Keep the search result even if its original can't be resolved.
+                            pass
+                    if saved is None:
+                        passage = connection.execute(
+                            "SELECT location_json FROM passages WHERE id=? AND source_version_id=?",
+                            (mapping.passage_id, hit.source_version_id),
+                        ).fetchone()
+                        if passage is None:
+                            raise ConflictingWriteError("search citation changed")
+                        location = json.loads(passage[0])
+                        page = location.get("page") if isinstance(location, dict) else None
+                    else:
+                        page = saved.page_number
                     citations.append(
                         {
                             "passage_id": mapping.passage_id,
                             "ordinal": mapping.ordinal,
-                            "start_offset": mapping.start_offset,
-                            "end_offset": mapping.end_offset,
-                            "page_number": page if isinstance(page, int) and page >= 1 else None,
+                            "start_offset": start,
+                            "end_offset": end,
+                            "page_number": page if type(page) is int and page >= 1 else None,
+                            "saved_passage": saved,
                         }
                     )
                 result.append(

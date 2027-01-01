@@ -853,6 +853,26 @@ its ordered, deduplicated `citations` contain only citations supporting retained
 `qa_checked_passages` and `qa_used_versions` retain the full packed-input dependencies. M2.6 consumes
 this validated payload for display; M2.8 resolves its saved passage citations.
 
+### Opening saved PDF passages
+
+Words and Meaning results carry a `saved_passage` for each mapping the core can
+resolve in the notebook. Chat and Notes resolve a saved answer's citation by ordinal
+and use the answer-scoped PDF route. Both paths identify the exact import and page.
+The core slices the saved text using half-open Unicode character offsets and reports
+whether the quote covers the whole passage.
+
+The PDF route shared by Library and Search checks the source and import against
+trash before and after reading the verified bytes. This protects a search result
+that is still on screen when deletion finishes. Retaining a file for cleanup
+does not make it available to the reader. Older versions remain readable until
+they or their source enter trash.
+
+The shared reader uses the displayed, rotated CropBox for location format v1. It
+converts a whole passage's bounds from bottom-left PDF coordinates to fractions
+of the rendered page, so the highlight scales with zoom. A partial quote, invalid
+box, unsupported format or nonstandard page unit gets a text quote on the cited
+page. An unavailable file or passage cannot be replaced with the current version.
+
 ### Notes and artifacts
 
 Notes, including saved answers, remain workspace content rather than Q&A evidence in initial v1.

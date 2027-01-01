@@ -65,7 +65,20 @@ def assert_saved_result(store, notebook, old):
         assert hit["filename"] == old.item.display_filename
         assert hit["pdf_role"] == "current"
         assert hit["profile_id"] == "minilm-en"
-        assert [citation["page_number"] for citation in hit["citations"]] == [1]
+        [citation] = hit["citations"]
+        assert citation["page_number"] == 1
+        assert citation["start_offset"] is None and citation["end_offset"] is None
+        passage = citation["saved_passage"]
+        assert passage["reference"] == {
+            "source_id": old.item.source_id,
+            "source_version_id": old.item.source_version_id,
+            "passage_id": citation["passage_id"],
+            "text_range": None,
+        }
+        assert passage["import_id"] == old.item.id
+        assert passage["page_number"] == 1
+        assert passage["quote"] == hit["text"]
+        assert passage["covers_whole_passage"] is True
         saved = client.get(
             f"/sources/{hit['source_id']}/imports/{hit['import_id']}/pdf",
             headers=HEADERS,

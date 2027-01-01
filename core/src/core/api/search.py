@@ -6,6 +6,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from core.persistence.errors import ConflictingWriteError, PersistenceError
+from core.questions.citations import SavedPdfPassage
 from core.search.query import QueryService, SearchFailure, SearchMode
 
 router = APIRouter()
@@ -23,6 +24,7 @@ class SearchCitation(BaseModel):
     start_offset: int | None
     end_offset: int | None
     page_number: int | None
+    saved_passage: SavedPdfPassage | None = None
 
 
 class SearchResult(BaseModel):

@@ -176,12 +176,19 @@ const failedImport = {
   trashed: false, is_current: true, is_pending: false,
 };
 
+const searchPassage: SavedPdfPassage = {
+  reference: { source_id: source.id, source_version_id: "old-version", passage_id: "passage" },
+  import_id: "original-import", filename: "old.pdf", extraction_version_id: "extraction-original", page_number: 2,
+  quote: "Canonical rainfall evidence", location_format_version: 1, covers_whole_passage: true,
+  location: { page: 2, bbox: [10, 30, 100, 48] },
+};
+
 const searchResult: NotebookSearchResult = {
   source_id: source.id, source_version_id: "old-version", index_version_id: "index",
   chunk_id: "chunk", manifest_id: "model", source_name: source.display_name,
-  text: "Canonical rainfall evidence", score: 0.1, import_id: "original-import", filename: "old.pdf",
+  text: "Canonical rainfall evidence", score: 0.1, import_id: searchPassage.import_id, filename: searchPassage.filename,
   profile_id: "minilm-en", pdf_role: "previous",
-  citations: [{ passage_id: "passage", ordinal: 0, start_offset: null, end_offset: null, page_number: 2 }],
+  citations: [{ passage_id: "passage", ordinal: 0, start_offset: null, end_offset: null, page_number: 2, saved_passage: searchPassage }],
 };
 
 function chooseNotebook(title: string) {
@@ -742,7 +749,8 @@ const existingNote: OpenNote = {
 };
 const citedPassage: SavedPdfPassage = {
   reference: existingNote.answer.checked.citations[0], import_id: "import-original", extraction_version_id: "extraction-original",
-  filename: "rainfall.pdf", page_number: 4, quote: "Saved quote.", location_format_version: 1, location: { page: 4 },
+  filename: "rainfall.pdf", page_number: 4, quote: "Saved quote.", location_format_version: 1,
+  location: { page: 4 }, covers_whole_passage: false,
 };
 
 const intervalReference = existingNote.answer.checked.citations[0];
@@ -965,6 +973,8 @@ it("reopens a saved note by ID, uses the answer-scoped route for an older PDF, a
   expect(openCitation).toHaveBeenCalledWith(connection, address);
   const props = vi.mocked(PdfViewer).mock.lastCall![0];
   expect(props.opener).toBe(opener);
+  expect(props.filename).toBe(citedPassage.filename);
+  expect(props.pageTarget).toEqual({ page: 4, passages: [citedPassage] });
   const signal = new AbortController().signal;
   expect(await props.loadBytes(signal)).toEqual(bytes);
   expect(readCitationPdf).toHaveBeenCalledExactlyOnceWith(connection, address, signal);
@@ -1050,6 +1060,7 @@ it("opens two saved answers with the exact filename and bytes of each cited impo
     expect(props.sourceId).toBe(source.id);
     expect(props.importId).toBe(passage.import_id);
     expect(props.initialPage).toBe(2);
+    expect(props.pageTarget).toEqual({ page: 2, passages: [passage] });
     expect(props.opener).toBe(opener);
     const signal = new AbortController().signal;
     expect(await props.loadBytes(signal)).toEqual(bytes);
@@ -2161,10 +2172,18 @@ it("does not restore a changed search revision after a failed trash write", asyn
   expect(input).toHaveProperty("value", "rainfall");
 });
 
-it("opens a search result's saved import and exact page, not the currently selected PDF", async () => {
+it("opens only the clicked page's saved passages in ordinal order, using the exact saved import", async () => {
   vi.mocked(listNotebookSources).mockResolvedValue([source]);
   vi.mocked(listPdfImports).mockResolvedValue([{ ...failedImport, id: "original-import", filename: "old.pdf", source_version_id: "old-version", state: "ready", is_current: false }]);
-  vi.mocked(searchNotebook).mockResolvedValue({ notebook_id: notebook.id, mode: "meaning", revision: "a".repeat(64), ready_sources: 1, results: [searchResult] });
+  const first = searchResult.citations[0];
+  const laterPassage = { ...searchPassage, reference: { ...searchPassage.reference, passage_id: "later-passage" } };
+  const otherPage = { ...searchPassage, page_number: 3, reference: { ...searchPassage.reference, passage_id: "other-page" } };
+  const result = { ...searchResult, citations: [
+    { ...first, ordinal: 1, passage_id: "later-passage", saved_passage: laterPassage },
+    first,
+    { ...first, ordinal: 2, passage_id: "other-page", page_number: 3, saved_passage: otherPage },
+  ] };
+  vi.mocked(searchNotebook).mockResolvedValue({ notebook_id: notebook.id, mode: "meaning", revision: "a".repeat(64), ready_sources: 1, results: [result] });
   await renderLibrary();
   await expandFile();
 
@@ -2174,12 +2193,35 @@ it("opens a search result's saved import and exact page, not the currently selec
   fireEvent.submit(input.closest("form")!);
   fireEvent.click(await screen.findByRole("button", { name: "Open old.pdf, page 2" }));
   expect((await screen.findByRole("dialog")).textContent).toBe("original-import page 2");
-  expect(vi.mocked(PdfViewer).mock.calls.at(-1)?.[0]).toMatchObject({ sourceId: source.id, importId: "original-import", initialPage: 2 });
+  const opened = vi.mocked(PdfViewer).mock.lastCall![0];
+  expect(opened).toMatchObject({ sourceId: source.id, importId: "original-import", initialPage: 2,
+    pageTarget: { page: 2, passages: [searchPassage, laterPassage] } });
+  act(() => opened.onClose());
+  fireEvent.click(screen.getByRole("button", { name: "Open old.pdf, page 3" }));
+  await screen.findByRole("dialog");
+  expect(vi.mocked(PdfViewer).mock.lastCall![0].pageTarget).toEqual({ page: 3, passages: [otherPage] });
+});
+
+it("reports an unavailable search passage when its saved import identity disagrees", async () => {
+  vi.mocked(listNotebookSources).mockResolvedValue([source]);
+  vi.mocked(listPdfImports).mockResolvedValue([{ ...failedImport, id: "original-import", source_version_id: "old-version", state: "ready" }]);
+  const wrongImport = { ...searchPassage, import_id: "replacement-import" };
+  const result = { ...searchResult, citations: [{ ...searchResult.citations[0], saved_passage: wrongImport }] };
+  vi.mocked(searchNotebook).mockResolvedValue({ notebook_id: notebook.id, mode: "meaning", revision: "a".repeat(64), ready_sources: 1, results: [result] });
+  await renderLibrary();
+  await expandFile();
+  await searchForRainfall("meaning");
+  fireEvent.click(await screen.findByRole("button", { name: "Open old.pdf, page 2" }));
+  expect(await screen.findByText("This saved PDF passage is unavailable. Search again.")).toBeTruthy();
+  expect(screen.queryByRole("dialog")).toBeNull();
 });
 
 it("does not let an older PDF lookup replace a later result opening", async () => {
   vi.mocked(listNotebookSources).mockResolvedValue([source, sourceB]);
-  const second = { ...searchResult, source_id: sourceB.id, chunk_id: "second", import_id: "second-import", filename: "second.pdf" };
+  const secondPassage = { ...searchPassage, import_id: "second-import", filename: "second.pdf",
+    reference: { ...searchPassage.reference, source_id: sourceB.id } };
+  const second = { ...searchResult, source_id: sourceB.id, chunk_id: "second", import_id: secondPassage.import_id, filename: secondPassage.filename,
+    citations: [{ ...searchResult.citations[0], saved_passage: secondPassage }] };
   vi.mocked(searchNotebook).mockResolvedValue({ notebook_id: notebook.id, mode: "meaning", revision: "a".repeat(64), ready_sources: 2, results: [searchResult, second] });
   await renderLibrary();
   await expandFile();
@@ -2191,7 +2233,8 @@ it("does not let an older PDF lookup replace a later result opening", async () =
   const firstButton = await screen.findByRole("button", { name: "Open old.pdf, page 2" });
   let finish!: (value: Awaited<ReturnType<typeof listPdfImports>>) => void;
   vi.mocked(listPdfImports).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
-    .mockResolvedValueOnce([{ ...failedImport, id: "second-import", source_id: sourceB.id, source_version_id: "old-version", state: "ready" }]);
+    .mockResolvedValueOnce([{ ...failedImport, id: secondPassage.import_id, filename: secondPassage.filename,
+      source_id: sourceB.id, source_version_id: "old-version", state: "ready" }]);
   fireEvent.click(firstButton);
   fireEvent.click(screen.getByRole("button", { name: "Open second.pdf, page 2" }));
   expect((await screen.findByRole("dialog")).textContent).toBe("second-import page 2");

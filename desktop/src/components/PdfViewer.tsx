@@ -7,6 +7,7 @@ import {
 } from "pdfjs-dist/legacy/build/pdf.mjs";
 import PdfJsWorker from "pdfjs-dist/legacy/build/pdf.worker.mjs?worker";
 
+import { passageBox, type PdfPageTarget, type PdfPassageBox } from "./pdfPassages";
 import { pageLayout, visibleTiles, type Tile } from "./pdfTiles";
 import { Button, Icon } from "../workspace/ui";
 import "./PdfViewer.css";
@@ -18,6 +19,7 @@ interface PdfViewerProps {
   filename: string;
   renderedPagePixelLimit: number;
   initialPage?: number;
+  pageTarget?: PdfPageTarget;
   opener?: HTMLElement | null;
   fallbackFocus?: () => HTMLElement | null;
   onClose: () => void;
@@ -31,6 +33,15 @@ interface PdfViewerProps {
 
 interface PreviewSize { width: number; height: number }
 
+function revealPassage(scroller: HTMLDivElement, surface: HTMLDivElement, box: PdfPassageBox) {
+  const clip = scroller.getBoundingClientRect();
+  const page = surface.getBoundingClientRect();
+  const left = page.left + box.left * page.width - clip.left - scroller.clientLeft;
+  const top = page.top + box.top * page.height - clip.top - scroller.clientTop;
+  if (left < 0 || left + box.width * page.width > scroller.clientWidth) scroller.scrollLeft += left - 14;
+  if (top < 0 || top + box.height * page.height > scroller.clientHeight) scroller.scrollTop += top - 14;
+}
+
 export function PdfViewer({
   sourceId,
   importId,
@@ -38,6 +49,7 @@ export function PdfViewer({
   filename,
   renderedPagePixelLimit,
   initialPage = 1,
+  pageTarget,
   opener,
   fallbackFocus,
   onClose,
@@ -46,12 +58,28 @@ export function PdfViewer({
   onPageChange,
   onThumbnail,
 }: PdfViewerProps) {
-  const [document, setDocument] = useState<PDFDocumentProxy | null>(null);
+  const [loadedPdf, setLoadedPdf] = useState<{
+    document: PDFDocumentProxy;
+    loadBytes: PdfViewerProps["loadBytes"];
+    sourceId: string;
+    importId: string;
+    filename: string;
+    initialPage: number;
+  } | null>(null);
+  const document = loadedPdf?.loadBytes === loadBytes && loadedPdf.sourceId === sourceId
+    && loadedPdf.importId === importId && loadedPdf.filename === filename && loadedPdf.initialPage === initialPage
+    ? loadedPdf.document : null;
   const [renderedPage, setRenderedPage] = useState<{
     document: PDFDocumentProxy;
     pageNumber: number;
     zoom: number;
     previewSize: PreviewSize | null;
+  } | null>(null);
+  const [paintedPassages, setPaintedPassages] = useState<{
+    document: PDFDocumentProxy;
+    target: PdfPageTarget;
+    marks: PdfPassageBox[];
+    quotes: string[];
   } | null>(null);
   const [previewSize, setPreviewSize] = useState<PreviewSize | null>(null);
   const [pageNumber, setPageNumber] = useState(1);
@@ -67,6 +95,7 @@ export function PdfViewer({
   const renderQueue = useRef<Promise<void>>(Promise.resolve());
   const workerRelease = useRef<Promise<void>>(Promise.resolve());
   const documentOwner = useRef<PDFDocumentProxy | null>(null);
+  const revealedTarget = useRef<PdfPageTarget | null>(null);
   const reportedPage = useRef<{ document: PDFDocumentProxy; pageNumber: number } | null>(null);
   const thumbnailPage = useRef<number | null>(null);
   const thumbnailCallback = useRef(onThumbnail);
@@ -125,10 +154,12 @@ export function PdfViewer({
     }
 
     documentOwner.current = null;
+    revealedTarget.current = null;
     reportedPage.current = null;
     thumbnailPage.current = null;
-    setDocument(null);
+    setLoadedPdf(null);
     setRenderedPage(null);
+    setPaintedPassages(null);
     setPageNumber(1);
     setPageDraft(undefined);
     setLoading(true);
@@ -163,7 +194,7 @@ export function PdfViewer({
           }
           setPageNumber(initialPage);
           documentOwner.current = loaded;
-          setDocument(loaded);
+          setLoadedPdf({ document: loaded, loadBytes, sourceId, importId, filename, initialPage });
         }
       } catch (cause) {
         await releaseDocument();
@@ -218,9 +249,9 @@ export function PdfViewer({
       try {
         const page = await activeDocument.getPage(pageNumber);
         if (!current()) return;
+        const original = page.getViewport({ scale: 1 });
         let scale = zoom;
         if (inline && previewSize) {
-          const original = page.getViewport({ scale: 1 });
           scale = Math.min(previewSize.width / original.width, previewSize.height / original.height);
         }
         const cssViewport = page.getViewport({ scale });
@@ -231,6 +262,17 @@ export function PdfViewer({
         surface.style.height = `${layout.cssHeight}px`;
         Object.assign(surface.dataset, { pageWidth: String(layout.width), pageHeight: String(layout.height),
           pageNumber: String(pageNumber), zoom: String(scale), outputScale: String(layout.outputScale) });
+
+        const passages = !inline && pageTarget?.page === pageNumber
+          ? { document: activeDocument, target: pageTarget, marks: [] as PdfPassageBox[], quotes: [] as string[] } : null;
+        if (passages) {
+          for (const passage of passages.target.passages) {
+            if (passage.import_id !== importId || passage.reference.source_id !== sourceId || passage.page_number !== pageNumber) continue;
+            const box = passageBox(passage, { number: page.pageNumber, width: original.width, height: original.height, userUnit: page.userUnit });
+            if (box) passages.marks.push(box);
+            else passages.quotes.push(passage.quote);
+          }
+        }
 
         function pump() {
           if (queued || !current() || failed) return;
@@ -280,6 +322,7 @@ export function PdfViewer({
             }
             if (current() && !failed && desired.length > 0) {
               setRenderedPage({ document: activeDocument, pageNumber, zoom, previewSize });
+              setPaintedPassages(passages);
             }
           }).catch((cause: unknown) => {
             if (current()) {
@@ -340,11 +383,19 @@ export function PdfViewer({
       for (const id of entries.keys()) releaseTile(id);
       for (const key of ["pageWidth", "pageHeight", "pageNumber", "zoom", "outputScale"]) delete surface.dataset[key];
     };
-  }, [document, filename, inline, pageNumber, previewSize, renderedPagePixelLimit, zoom]);
+  }, [document, filename, importId, inline, pageNumber, pageTarget, previewSize, renderedPagePixelLimit, sourceId, zoom]);
 
   const pageCount = document?.numPages ?? 0;
   const pageReady = renderedPage !== null && renderedPage.document === document
     && renderedPage.pageNumber === pageNumber && renderedPage.zoom === zoom && renderedPage.previewSize === previewSize;
+  const visiblePassages = !renderError && paintedPassages?.document === document
+    && paintedPassages.target === pageTarget && pageTarget?.page === pageNumber ? paintedPassages : null;
+
+  useLayoutEffect(() => {
+    if (!visiblePassages?.marks[0] || revealedTarget.current === visiblePassages.target) return;
+    revealedTarget.current = visiblePassages.target;
+    revealPassage(scrollRef.current!, surfaceRef.current!, visiblePassages.marks[0]);
+  }, [visiblePassages]);
 
   useEffect(() => {
     if (!onPageChange || !document || !pageReady || documentOwner.current !== document) return;
@@ -443,6 +494,13 @@ export function PdfViewer({
       ) : null}
       {loading ? <p className="pdf-viewer__message" role="status">Verifying and opening the saved copy…</p> : null}
       {renderError ? <p className="pdf-viewer__message" role="alert">{renderError}</p> : null}
+      {visiblePassages && visiblePassages.quotes.length > 0 ? (
+        <section className="pdf-reader__quotes" aria-labelledby="pdf-reader-quote-label" tabIndex={0}>
+          <h3 id="pdf-reader-quote-label">{visiblePassages.quotes.length === 1 ? "Saved quote" : "Saved quotes"}</h3>
+          <p>Exact placement on this page is unavailable.</p>
+          {visiblePassages.quotes.map((quote, index) => <blockquote key={index} dir="auto">{quote}</blockquote>)}
+        </section>
+      ) : null}
       <div
         ref={scrollRef}
         className="pdf-viewer__page"
@@ -450,7 +508,13 @@ export function PdfViewer({
         aria-label={`Page ${pageNumber}`}
         aria-busy={document !== null && !pageReady}
       >
-        <div ref={surfaceRef} className="pdf-chrome__surface" data-testid="pdf-tile-surface" />
+        <div ref={surfaceRef} className="pdf-chrome__surface" data-testid="pdf-tile-surface">
+          {visiblePassages?.marks.map(({ left, top, width, height }, index) => (
+            <span key={index} className="pdf-reader__highlight" aria-hidden="true" style={{
+              left: `${left * 100}%`, top: `${top * 100}%`, width: `${width * 100}%`, height: `${height * 100}%`,
+            }} />
+          ))}
+        </div>
       </div>
     </div>
   );
@@ -488,10 +552,10 @@ export function PdfViewer({
       onCancel={(event) => { event.preventDefault(); onClose(); }}
       onKeyDown={(event) => {
         if (event.key !== "Tab" || event.altKey || event.ctrlKey || event.metaKey) return;
-        // Keep the toolbar cycle consistent when a native webview would focus
+        // Keep the focus cycle consistent when a native webview would focus
         // the dialog/container between the last and first enabled controls.
         const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(
-          ":is(button, input):not(:disabled)",
+          ":is(button, input):not(:disabled), .pdf-reader__quotes",
         ));
         if (!controls.length) return;
         const index = controls.findIndex((control) => control === window.document.activeElement);

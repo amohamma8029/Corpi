@@ -138,6 +138,10 @@ exact saved PDF version and citation page, including when a replacement is still
 Results show the actual saved filename, current/previous saved version, and indexing model.
 The replacement's filename never substitutes for the original result's file.
 
+The reader highlights the matching passages on the page. If the saved location is
+uncertain or the match covers only part of a passage, look for **Saved quote** above
+the page. Close the reader to return to your search.
+
 Review, trash and processing-cancel actions clear displayed/in-flight results. A lightweight
 background check also clears them when searchable data changes elsewhere, including expiry.
 Your query text stays in place; submit it again for current results. These checks do not run
@@ -227,8 +231,9 @@ its own selection. Opening a PDF or following a citation leaves that selection i
 You can switch views while Corpi works. Chat shows progress until the core saves a
 checked result. A result can cover all, part or none of the question. Check the support
 label beside each claim and open a numbered citation to inspect the exact saved
-PDF it refers to. The reader shows that import’s filename, even after you replace
-the PDF in Library.
+PDF it refers to. The reader shows the cited file’s name and opens the cited page,
+even after you replace the PDF in Library. As in search, it highlights the passage
+when it can locate it reliably and shows the saved quote otherwise.
 **Save to Notes** keeps a link to the saved reply. Reopen it from Notes and use
 **Show answer in Chat** to return to the original conversation.
 
@@ -728,6 +733,20 @@ for setup plus the existing viewer checks. Ordinary runs retain their three-minu
 and five-minute suite limits. The application enforces its own setup/preparation budgets.
 Embedded-provider model selection uses a synthetic DOM change event; external providers use
 their select control. Passing the embedded flow does not establish trusted physical input.
+
+Two additional reader checks in `desktop/e2e/specs/core.e2e.ts` use a disposable
+test library. On Windows they require the embedded provider. CI leaves both off.
+
+- `CORPI_RUN_PASSAGE_READER_E2E=1` needs the default model and multilingual E5
+  installed in that library. It imports a synthetic PDF, checks rotated and cropped
+  passages in Words and Meaning, then checks the saved quote on another page.
+- `CORPI_E2E_HISTORICAL_CITATION` points to a JSON file describing a pre-seeded
+  Note in the same test library. The fixture needs `notebookId`, `notebookTitle`,
+  `noteId`, `messageId`, `answerId`, the original file's `sha256` and the partial
+  `quote`. The Note uses the older saved-reference format with two references to
+  page 1 of `archived-original.pdf`: a full passage and a text range. Replace the
+  file with `replacement.pdf`, finish the search rebuild and leave that PDF
+  selected and ready in the conversation before running this check.
 
 The original large-PDF search-readiness measurements in `desktop/e2e/specs/readiness.e2e.ts`
 do not run in CI. They require an explicit `CORPI_READINESS_CASE`, `CORPI_READINESS_PDFS`
