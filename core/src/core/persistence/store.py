@@ -790,6 +790,20 @@ class PersistenceStore:
                 raise PersistenceError("PDF import does not exist")
             return _pdf_import(row)
 
+    def require_untrashed_pdf_import(self, source_id: str, import_id: str) -> None:
+        """Require the exact import to be outside both source and import trash."""
+        validate_id(source_id)
+        validate_id(import_id)
+        with self.database.connect() as connection:
+            row = connection.execute(
+                """SELECT 1 FROM pdf_imports p WHERE p.source_id=? AND p.id=?
+                     AND NOT EXISTS(SELECT 1 FROM source_trash t WHERE t.source_id=p.source_id)
+                     AND NOT EXISTS(SELECT 1 FROM pdf_import_trash t WHERE t.import_id=p.id)""",
+                (source_id, import_id),
+            ).fetchone()
+        if row is None:
+            raise PersistenceError("PDF import does not exist")
+
     def trash_pdf_import(self, import_id: str, purge_deadline_at: str) -> PdfImportTrash:
         validate_id(import_id)
         validate_utc_timestamp(purge_deadline_at)
