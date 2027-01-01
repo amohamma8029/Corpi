@@ -362,11 +362,12 @@ def trash_source(source_id: str, request: Request) -> TrashPayload:
     },
 )
 def open_import(source_id: str, import_id: str, request: Request) -> Response:
+    store = _store(request)
     try:
-        item = _store(request).load_pdf_import(import_id)
-        if item.source_id != source_id:
-            raise HTTPException(status_code=404, detail="PDF import does not exist")
+        store.require_untrashed_pdf_import(source_id, import_id)
         content, filename = _service(request).read_verified_import(import_id)
+        # Trash can be committed while the original is being read.
+        store.require_untrashed_pdf_import(source_id, import_id)
     except PdfImportError as error:
         _raise_pdf_error(error)
     except (PersistenceError, ValueError) as error:

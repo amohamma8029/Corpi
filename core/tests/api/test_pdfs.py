@@ -399,6 +399,82 @@ def test_saved_pdf_remains_openable_after_the_users_file_is_moved_and_processing
     assert store.load_pdf_import(saved["import_id"]).state == "failed"
 
 
+@pytest.mark.parametrize("trash_scope", ["source", "history"])
+@pytest.mark.parametrize("during_read", [False, True], ids=["before-read", "during-read"])
+def test_pdf_route_rejects_trash_before_or_during_verified_read(
+    app_client, monkeypatch, trash_scope, during_read
+) -> None:
+    client, store, _ = app_client
+    notebook = store.create_notebook(new_id(), "Reader trash")
+    headers = auth_headers()
+    original_bytes = minimal_pdf("Earlier evidence")
+    original = acquire(client, notebook.id, "earlier", original_bytes)
+    source_id, import_id = original["source_id"], original["import_id"]
+    imports_path = f"/sources/{source_id}/imports"
+    import_path = f"{imports_path}/{import_id}"
+    client.post(f"{import_path}/cancel", headers=headers).raise_for_status()
+
+    replacement_bytes = minimal_pdf("Current evidence")
+    action = client.post(
+        f"/notebooks/{notebook.id}/pdf-acquisitions",
+        headers=headers,
+        json={
+            "retry_key": "replacement",
+            "filename": "replacement.pdf",
+            "intent": "replace",
+            "target_source_id": source_id,
+        },
+    )
+    assert action.status_code == 201, action.text
+    uploaded = client.put(
+        f"/pdf-acquisitions/{action.json()['id']}/content",
+        headers={**headers, "Content-Type": "application/pdf"},
+        content=replacement_bytes,
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    replacement_id = uploaded.json()["import_id"]
+    publish_pdf_import(store, source_id, replacement_id)
+
+    assert client.get(f"{import_path}/pdf", headers=headers).raise_for_status().content == (
+        original_bytes
+    )
+    trash_path = import_path if trash_scope == "history" else f"/sources/{source_id}"
+    files = client.app.state.pdf_ingest.files
+    read_verified = files.read_verified
+    reads = 0
+
+    def trash() -> None:
+        response = client.delete(trash_path, headers=headers)
+        assert response.status_code == 200, response.text
+
+    def read_original(relative_path: str, checksum: str, size_bytes: int) -> bytes:
+        nonlocal reads
+        reads += 1
+        content = read_verified(relative_path, checksum, size_bytes)
+        assert content == original_bytes
+        if during_read:
+            trash()
+        return content
+
+    if not during_read:
+        trash()
+    with monkeypatch.context() as patch:
+        patch.setattr(files, "read_verified", read_original)
+        blocked = client.get(f"{import_path}/pdf", headers=headers)
+    assert blocked.status_code == 404
+    assert reads == int(during_read)
+
+    history = client.get(imports_path, headers=headers).raise_for_status().json()
+    assert {item["id"] for item in history} == {import_id, replacement_id}
+    current = client.get(f"{imports_path}/{replacement_id}/pdf", headers=headers)
+    if trash_scope == "history":
+        [earlier] = [item for item in history if item["id"] == import_id]
+        assert earlier["trashed"] is True
+        assert current.raise_for_status().content == replacement_bytes
+    else:
+        assert current.status_code == 404
+
+
 def test_two_notebooks_share_one_physical_original_without_sharing_sources(app_client) -> None:
     client, store, database = app_client
     first_notebook = client.post(
