@@ -1,7 +1,7 @@
 import { $, browser, expect } from "@wdio/globals";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import { pdfFixtureBytes, type PdfFixture } from "../pdf-fixtures";
@@ -43,6 +43,7 @@ declare global {
       searchScrollAtClick?: number;
     };
     __corpiQuestionProbe?: { replies: number[]; controlledReady: boolean; restore: () => void };
+    __historicalCitation?: { copies: { path: string; bytes: number[] }[]; restore: () => void };
   }
 }
 
@@ -291,6 +292,63 @@ async function resizeNativeViewport(width: number, height: number) {
       { cause },
     );
   }
+}
+
+async function passagePage(page: number, zoom: number) {
+  const viewer = $("[data-testid='pdf-viewer']");
+  await viewer.waitForDisplayed();
+  await browser.waitUntil(() => browser.execute((expectedPage, expectedZoom) => {
+    const surface = document.querySelector<HTMLElement>(".pdf-reader [data-testid='pdf-tile-surface']");
+    return Number(surface?.dataset.pageNumber) === expectedPage && Number(surface?.dataset.zoom) === expectedZoom
+      && surface?.parentElement?.getAttribute("aria-busy") === "false"
+      && Boolean(surface.querySelector("canvas[data-ready='true']"));
+  }, page, zoom), { timeout: 15000, timeoutMsg: `The native reader did not finish painting page ${page} at ${zoom}` });
+  return browser.execute(() => {
+    const surface = document.querySelector<HTMLElement>(".pdf-reader [data-testid='pdf-tile-surface']")!;
+    const page = surface.getBoundingClientRect();
+    const clip = surface.parentElement!.getBoundingClientRect();
+    const marks = [...surface.querySelectorAll<HTMLElement>(".pdf-reader__highlight")].map(mark => {
+      const box = mark.getBoundingClientRect();
+      const style = getComputedStyle(mark);
+      let darkPixels = 0;
+      for (const canvas of surface.querySelectorAll<HTMLCanvasElement>("canvas[data-ready='true']")) {
+        const tile = canvas.getBoundingClientRect();
+        const left = Math.max(box.left, tile.left);
+        const top = Math.max(box.top, tile.top);
+        const right = Math.min(box.right, tile.right);
+        const bottom = Math.min(box.bottom, tile.bottom);
+        if (left >= right || top >= bottom) continue;
+        const x = Math.floor((left - tile.left) * canvas.width / tile.width);
+        const y = Math.floor((top - tile.top) * canvas.height / tile.height);
+        const xEnd = Math.floor((right - tile.left) * canvas.width / tile.width);
+        const yEnd = Math.floor((bottom - tile.top) * canvas.height / tile.height);
+        if (xEnd <= x || yEnd <= y) continue;
+        const pixels = canvas.getContext("2d")!.getImageData(x, y, xEnd - x, yEnd - y).data;
+        for (let index = 0; index < pixels.length; index += 4) {
+          if (pixels[index] < 96 && pixels[index + 1] < 96 && pixels[index + 2] < 96) darkPixels++;
+        }
+      }
+      return {
+        x: (box.left - page.left) / page.width, y: (box.top - page.top) / page.height,
+        width: box.width / page.width, height: box.height / page.height, darkPixels,
+        visible: box.left >= clip.left && box.right <= clip.right && box.top >= clip.top && box.bottom <= clip.bottom,
+        pointerEvents: style.pointerEvents, background: style.backgroundColor,
+      };
+    });
+    const quote = document.querySelector<HTMLElement>(".pdf-reader__quotes");
+    const controls = [...document.querySelectorAll<HTMLElement>(".pdf-reader .pdf-chrome__header input, .pdf-reader .pdf-chrome__header button")];
+    return {
+      filename: surface.closest("[data-testid='pdf-viewer']")?.querySelector("h2")?.textContent ?? "",
+      viewport: [innerWidth, innerHeight],
+      pageWidth: page.width, pageHeight: page.height, marks,
+      quote: quote?.querySelector("blockquote")?.textContent ?? null,
+      quoteHeight: quote?.getBoundingClientRect().height ?? 0,
+      controlsReachable: controls.every(control => {
+        const bounds = control.getBoundingClientRect();
+        return control.contains(document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2));
+      }),
+    };
+  });
 }
 
 async function openWorkspaceView(name: "Chat" | "Library" | "Settings") {
@@ -848,6 +906,200 @@ describe("Corpi native notebook and PDF workflow", () => {
       await openPdf(fixture.filename);
       await waitForPage(firstPageColor);
       await closePdf();
+    },
+  );
+
+  if (process.env.CORPI_RUN_PASSAGE_READER_E2E === "1" && nativeViewportChecks) it(
+    "reads exact Words and Meaning passages and an uncertain saved quote in both native viewports",
+    async function (this: { timeout: (milliseconds: number) => void }) {
+      this.timeout(8 * 60_000);
+      const title = `Native saved passages ${randomUUID()}`;
+      await createNotebook(title);
+      await browser.waitUntil(() => selectedNotebookMatches(title));
+      await openWorkspaceView("Library");
+      await $("#search-settings-toggle").click();
+      await $("#search-model").waitForDisplayed();
+      await browser.execute(() => {
+        const model = document.querySelector<HTMLSelectElement>("#search-model")!;
+        model.value = "multilingual-e5";
+        model.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      await expect($("[aria-label='Local search models']")).toHaveAttribute("data-active-profile", "multilingual-e5");
+      await $("#search-settings-toggle").click();
+      const fixture: PdfFixture = { filename: "native-saved-passages.pdf", kind: "saved-passages" };
+      await importPdf(fixture);
+      await openPdf(fixture.filename);
+      await passagePage(1, 1);
+      await closePdf();
+      await $(".import-list li[data-processing-state='ready'][data-current='true']").waitForDisplayed({
+        timeout: 240000, timeoutMsg: "The offline PDF did not finish search preparation",
+      });
+      const searchInput = $("#notebook-search-query");
+      const anchor = `[aria-label="Open ${fixture.filename}, page 2"]`;
+      const uncertain = `[aria-label="Open ${fixture.filename}, page 3"]`;
+      for (const [width, height] of [[680, 600], [1024, 768]]) {
+        await resizeNativeViewport(width, height);
+        for (const mode of ["words", "meaning"]) {
+          await $("#search-settings-toggle").click();
+          await $(`#notebook-search-mode-${mode}`).click();
+          await $("#search-settings-toggle").click();
+          const query = "tidewater beacon periscope";
+          await searchInput.setValue(query);
+          await $(anchor).waitForDisplayed({ timeout: 90000 });
+          await browser.execute((selector) => {
+            const list = document.querySelector("#notebook-search-passages")!;
+            list.querySelector(selector)!.addEventListener("click", () => {
+              window.__corpiE2E.searchScrollAtClick = list.scrollTop;
+            }, { capture: true, once: true });
+          }, anchor);
+          await $(anchor).click();
+          const original = await passagePage(2, 1);
+          record("native-saved-passage", { mode, ...original });
+          await expect(original.filename).toBe(fixture.filename);
+          await expect(original.viewport).toEqual([width, height]);
+          await expect([original.pageWidth, original.pageHeight]).toEqual([600, 500]);
+          await expect(original.controlsReachable).toBe(true);
+          await expect(original.quote).toBeNull();
+          await expect(original.marks).toHaveLength(2);
+          for (const [index, mark] of original.marks.entries()) {
+            await expect(Math.abs(mark.x * 600 - 61)).toBeLessThan(2);
+            await expect(Math.abs(mark.y * 500 - [98, 268][index])).toBeLessThan(5);
+            await expect(Math.abs(mark.width * 600 - [315, 301][index])).toBeLessThan(2);
+            await expect(Math.abs(mark.height * 500 - 36)).toBeLessThan(2);
+            await expect(mark.darkPixels).toBeGreaterThan(250);
+            await expect(mark.visible).toBe(true);
+            await expect(mark.pointerEvents).toBe("none");
+            await expect(mark.background).toBe("rgba(232, 174, 65, 0.32)");
+          }
+          await browser.saveScreenshot(path.join(results, `saved-passage-${mode}-${width}x${height}.png`));
+          await $(".pdf-reader [aria-label='Zoom in']").click();
+          const zoomed = await passagePage(2, 1.1);
+          record("native-saved-passage-zoom", { mode, ...zoomed });
+          await expect(zoomed.pageWidth).toBe(660);
+          await expect(zoomed.marks).toHaveLength(2);
+          for (const [index, mark] of zoomed.marks.entries()) {
+            await expect(Math.abs(mark.x - original.marks[index].x)).toBeLessThan(0.001);
+            await expect(Math.abs(mark.y - original.marks[index].y)).toBeLessThan(0.001);
+          }
+          await $(".pdf-reader [aria-label='Previous page']").click();
+          await expect((await passagePage(1, 1.1)).marks).toEqual([]);
+          await closePdf(true, anchor);
+          await expect(searchInput).toHaveValue(query);
+          await expect($(".notebook-search")).toHaveAttribute("data-mode", mode);
+          const scroll = await browser.execute(() => ({
+            atClick: window.__corpiE2E.searchScrollAtClick ?? null,
+            afterClose: document.querySelector("#notebook-search-passages")!.scrollTop,
+          }));
+          record("native-saved-passage-return", { width, height, mode, scroll });
+          await expect(scroll.atClick).not.toBeNull();
+          await expect(scroll.afterClose).toBe(scroll.atClick);
+        }
+        await $(uncertain).waitForDisplayed();
+        await $(uncertain).click();
+        const fallback = await passagePage(3, 1);
+        record("native-saved-passage-fallback", fallback);
+        await expect(fallback.filename).toBe(fixture.filename);
+        await expect(fallback.viewport).toEqual([width, height]);
+        await expect(fallback.marks).toEqual([]);
+        await expect(fallback.quote?.replace(/\s+/g, " ")).toBe("The periscope record is kept at the northern station.");
+        await expect(fallback.controlsReachable).toBe(true);
+        await expect(fallback.quoteHeight).toBeLessThan(height / 4);
+        await browser.saveScreenshot(path.join(results, `saved-quote-${width}x${height}.png`));
+        await closePdf(true, uncertain);
+      }
+    },
+  );
+
+  if (process.env.CORPI_E2E_HISTORICAL_CITATION && nativeViewportChecks) it(
+    "opens a seeded saved Note's exact original after replacement and rebuild at both native sizes",
+    async () => {
+      const fixture = JSON.parse(readFileSync(process.env.CORPI_E2E_HISTORICAL_CITATION!, "utf8")) as {
+        notebookId: string; notebookTitle: string; noteId: string; messageId: string; answerId: string; sha256: string; quote: string;
+      };
+      const switcher = $("#notebook-select");
+      await switcher.click();
+      await $(`.notebook-option=${fixture.notebookTitle}`).click();
+      await expect(switcher).toHaveAttribute("data-notebook-id", fixture.notebookId);
+      await openWorkspaceView("Chat");
+      const notesToggle = $(".notebook-chat__notes-toggle");
+      const draft = "Keep this draft after reading a saved note.";
+      await $(draftInput).waitForDisplayed();
+      await $(draftInput).setValue(draft);
+      const picker = $(".chat-composer__files");
+      await picker.waitForDisplayed();
+      // A notebook switch can show a temporary "Preparing" label until ready PDFs load.
+      const selected = picker.$("li[data-status='ready']");
+      await expect(selected).toHaveText("replacement.pdf");
+      await expect(picker).toHaveText("replacement.pdf");
+      await browser.execute((answerId) => {
+        const fetch = window.fetch;
+        const copies: { path: string; bytes: number[] }[] = [];
+        window.__historicalCitation = { copies, restore: () => { window.fetch = fetch; } };
+        window.fetch = async (input, init) => {
+          const response = await fetch.call(window, input, init);
+          const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, location.href);
+          if (url.hostname === "127.0.0.1" && url.pathname.includes(`/answers/${answerId}/citations/`) && url.pathname.endsWith("/pdf") && response.ok) {
+            const buffer = await response.clone().arrayBuffer();
+            copies.push({ path: url.pathname, bytes: [...new Uint8Array(buffer)] });
+          }
+          return response;
+        };
+      }, fixture.answerId);
+      try {
+        for (const [width, height] of [[680, 600], [1024, 768]]) {
+          await resizeNativeViewport(width, height);
+          await notesToggle.click();
+          await $(`.chat-notes [data-note-id="${fixture.noteId}"]`).click();
+          for (const ordinal of [1, 2]) {
+            const label = `Open cited PDF ${ordinal}`;
+            const selector = `.chat-note .chat-files li:nth-of-type(${ordinal}) button`;
+            await $(selector).waitForDisplayed();
+            await expect($(selector)).toHaveText(label);
+            await browser.execute((opener) => {
+              const button = document.querySelector(opener)!;
+              button.addEventListener("click", () => {
+                window.__corpiE2E.searchScrollAtClick = document.querySelector(".chat-notes__scroll")!.scrollTop;
+              }, { capture: true, once: true });
+            }, selector);
+            await $(selector).click();
+            const shown = await passagePage(1, 1);
+            record("native-historical-citation", { ordinal, ...shown });
+            await expect(shown.filename).toBe("archived-original.pdf");
+            await expect(shown.viewport).toEqual([width, height]);
+            await expect(shown.controlsReachable).toBe(true);
+            if (ordinal === 1) {
+              await expect(shown.marks).toHaveLength(1);
+              await expect(shown.marks[0].darkPixels).toBeGreaterThan(250);
+              await expect(shown.quote).toBeNull();
+            } else {
+              await expect(shown.marks).toEqual([]);
+              await expect(shown.quote).toBe(fixture.quote);
+            }
+            await browser.saveScreenshot(path.join(results, `note-citation-${ordinal}-${width}x${height}.png`));
+            await closePdf(true, selector);
+            const after = await browser.execute(() => ({
+              scroll: document.querySelector(".chat-notes__scroll")!.scrollTop,
+              atClick: window.__corpiE2E.searchScrollAtClick ?? null,
+            }));
+            record("native-historical-citation-return", { width, height, ordinal, scroll: after });
+            await expect(after.atClick).not.toBeNull();
+            await expect(after.scroll).toBe(after.atClick);
+          }
+          await $(".chat-note__return").click();
+          await browser.waitUntil(() => browser.execute(id =>
+            document.activeElement?.getAttribute("data-message-id") === id, fixture.messageId));
+          await expect($(draftInput)).toHaveValue(draft);
+          await expect(selected).toHaveText("replacement.pdf");
+          await expect(picker).toHaveText("replacement.pdf");
+        }
+        const reads = await browser.execute(() => window.__historicalCitation!.copies);
+        const copies = reads.map(({ bytes, path }) => ({ path, sha256: createHash("sha256").update(Buffer.from(bytes)).digest("hex") }));
+        await expect(copies.map(({ path }) => path.split("/").at(-2))).toEqual(["0", "1", "0", "1"]);
+        await expect(copies.every(copy => copy.sha256 === fixture.sha256)).toBe(true);
+        record("native-historical-citation-exact-bytes", copies);
+      } finally {
+        await browser.execute(() => window.__historicalCitation?.restore());
+      }
     },
   );
 

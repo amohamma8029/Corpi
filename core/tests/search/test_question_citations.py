@@ -3,22 +3,29 @@
 from dataclasses import replace
 
 import pytest
+import test_import_expiry
+from fastapi.testclient import TestClient
 from pdf_fixtures import native_text_pdf
 from test_import_cancellation import partial_pdf
-from test_import_expiry import publish_import
+from test_import_expiry import HEADERS, TOKEN, publish_import
 from test_model_switch import complete, mark_installed, pending_jobs
 from test_replacement_safety import finish_extraction, upload
 from test_replacement_safety import original as original
 from test_search_expiry import reopen
 from test_search_safety import prepare
 
+from core.api.app import create_app
+from core.extract.supervisor import run_extraction
 from core.ingest.service import PdfIngestService
+from core.jobs.steps import build_pdf_extract_steps
 from core.persistence.models import new_id
 from core.questions.citations import (
     SavedPassageRef,
     SavedPassageUnavailable,
     lookup_saved_pdf_passage,
 )
+from core.search.query import QueryService
+from core.search.storage import SearchStorage
 from core.search.switching import NotebookModelService
 
 
@@ -96,7 +103,75 @@ def test_lookup_checks_notebook_and_passage_offsets_without_guessing(store, orig
         lookup(store, notebook, replace(reference, text_range=(0, len(saved.quote) + 1)))
     with pytest.raises(SavedPassageUnavailable):
         lookup(store, notebook, replace(reference, passage_id=new_id()))
-    assert lookup(store, notebook, replace(reference, text_range=(0, 8))).quote == saved.quote[:8]
+    partial = lookup(store, notebook, replace(reference, text_range=(0, 8)))
+    assert partial.quote == saved.quote[:8]
+    assert not partial.covers_whole_passage
+    assert saved.covers_whole_passage
+
+
+def test_search_citation_uses_saved_unicode_range_and_notebook_scope(store, original, monkeypatch):
+    notebook, import_client, _ = original
+    text = "🌧 été المطر rainfall on the floodplain."
+
+    def unicode_extraction(*args, **kwargs):
+        extracted = run_extraction(*args, **kwargs)
+        [page] = extracted.pages
+        [block] = page.blocks
+        return replace(extracted, pages=(replace(page, blocks=(replace(block, text=text),)),))
+
+    # Substitute Unicode at the parser boundary while using the real store,
+    # original PDF and index. Extraction fonts are covered separately.
+    monkeypatch.setattr(
+        test_import_expiry,
+        "build_pdf_extract_steps",
+        lambda store: build_pdf_extract_steps(store, extract=unicode_extraction),
+    )
+    content = native_text_pdf("Controlled extraction fixture with a saved original.")
+    item = publish_import(store, upload(import_client, notebook, content), content)
+    reference = original_reference(store, item)
+    report = store.load_extraction_report(item.extraction)
+
+    search = SearchStorage.search
+
+    def partial(*args, **kwargs):
+        return tuple(
+            replace(hit, mappings=(replace(hit.mappings[0], start_offset=2, end_offset=11),))
+            for hit in search(*args, **kwargs)
+        )
+
+    monkeypatch.setattr(SearchStorage, "search", partial)
+    other = store.create_notebook(new_id(), "Another notebook")
+    app = create_app(
+        TOKEN, store=store, search_queries=QueryService(store, store.database.config.data_dir)
+    )
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+
+        def find(notebook_id):
+            response = client.post(
+                f"/notebooks/{notebook_id}/search",
+                headers=HEADERS,
+                json={"query": "floodplain", "mode": "words"},
+            )
+            assert response.status_code == 200, response.text
+            return response.json()["results"]
+
+        [result] = find(notebook)
+        [citation] = result["citations"]
+        saved = citation["saved_passage"]
+        assert saved["reference"] == {
+            "source_id": reference.source_id,
+            "source_version_id": reference.source_version_id,
+            "passage_id": reference.passage_id,
+            "text_range": [2, 11],
+        }
+        assert saved["import_id"] == item.item.id
+        assert saved["page_number"] == 1
+        assert saved["location"] == report.passages[0].location
+        assert saved["quote"] == "été المطر"
+        assert saved["covers_whole_passage"] is False
+        assert find(other.id) == []
+        store.trash_source(item.item.source_id, "2099-01-01T00:00:00.000000Z")
+        assert find(notebook) == []
 
 
 def test_failed_reindex_after_review_does_not_break_saved_citation(store, original):

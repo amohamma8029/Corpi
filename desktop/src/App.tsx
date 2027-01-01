@@ -5,6 +5,7 @@ import { SettingsPage } from "./components/SettingsPage";
 import { ImportProblem, Library, Notifications, type Reading, type FileOrder } from "./workspace/Library";
 import { SearchProgress } from "./components/SearchProgress";
 import { NotebookSearch, type NotebookSearchSession } from "./components/NotebookSearch";
+import type { PdfPageTarget } from "./components/pdfPassages";
 import { NotebookForm, Workspace, type WorkspaceView } from "./workspace/Workspace";
 import { IndexGroup, PdfGlyph, SourceState } from "./workspace/SourceIndex";
 import { Button, Icon } from "./workspace/ui";
@@ -55,7 +56,10 @@ type CoreStatus = "connecting" | "ok" | "error";
 type ImportIntent = "add" | "replace";
 type SavedFiles = { items: PdfImport[] | null; error: string | null };
 type LibrarySource = NotebookSource & { needsPageCountCheck?: boolean };
-type ViewerImport = Pick<PdfImport, "source_id" | "id" | "filename"> & { citation?: CitationAddress };
+type ViewerImport = Pick<PdfImport, "source_id" | "id" | "filename"> & {
+  citation?: CitationAddress;
+  pageTarget?: PdfPageTarget;
+};
 
 const PROCESSING_REFRESH_MS = 2000;
 
@@ -762,11 +766,25 @@ export function App() {
     try {
       const files = await listPdfImports(connection, result.source_id);
       if (!isCurrent()) return;
-      const file = files.find((item) => item.id === result.import_id && item.source_version_id === result.source_version_id && !item.trashed);
+      const file = files.find((item) => item.id === result.import_id && item.source_id === result.source_id
+        && item.source_version_id === result.source_version_id && !item.trashed);
       if (!file) throw new Error("This saved PDF is no longer available. Search again.");
-      setViewerPage(page);
+      const mappings = result.citations.filter(citation => citation.page_number === page)
+        .sort((a, b) => a.ordinal - b.ordinal);
+      const passages = mappings.map(mapping => {
+        const passage = mapping.saved_passage;
+        const reference = passage?.reference;
+        if (!passage || !reference || reference.source_id !== file.source_id
+          || reference.source_version_id !== file.source_version_id || reference.passage_id !== mapping.passage_id
+          || (reference.text_range?.[0] ?? null) !== mapping.start_offset
+          || (reference.text_range?.[1] ?? null) !== mapping.end_offset
+          || passage.import_id !== file.id || passage.page_number !== page) {
+          throw new Error("This saved PDF passage is unavailable. Search again.");
+        }
+        return passage;
+      });
       setViewerOpener(opener);
-      setViewerImport(file);
+      setViewerImport({ ...file, pageTarget: { page, passages } });
       setError(null);
     } catch (cause) { if (isCurrent()) setError(messageFor(cause)); }
   }
@@ -792,13 +810,11 @@ export function App() {
       if (typeof passage.filename !== "string" || !passage.filename) {
         throw new Error("Core didn’t return the saved PDF filename.");
       }
-      // Passage highlighting is separate. For this handoff, start on the saved
-      // page and use the answer-scoped PDF route, even after a replacement.
       setViewerImport({
         source_id: actual.source_id, id: passage.import_id, citation: saved.address,
         filename: passage.filename,
+        pageTarget: { page: passage.page_number, passages: [passage] },
       });
-      setViewerPage(passage.page_number);
       setViewerOpener(opener);
       setError(null);
     } catch (cause) {
@@ -1029,7 +1045,8 @@ export function App() {
             sourceId={viewerImport.source_id}
             importId={viewerImport.id}
             filename={viewerImport.filename}
-            initialPage={viewerPage}
+            initialPage={viewerImport.pageTarget?.page ?? viewerPage}
+            pageTarget={viewerImport.pageTarget}
             onPageChange={rememberPage}
             onThumbnail={rememberThumbnail}
             renderedPagePixelLimit={storage.rendered_page_pixel_limit}

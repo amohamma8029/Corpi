@@ -186,6 +186,36 @@
   background: #e8ede9;
 }
 
+.pdf-reader__quotes {
+  flex: none;
+  max-height: min(23vh, 136px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-sheet);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.pdf-reader__quotes:focus-visible { outline-offset: -3px; }
+.pdf-reader__quotes h3 { margin: 0; font-size: inherit; }
+.pdf-reader__quotes p { margin: 0; color: var(--color-muted); }
+.pdf-reader__quotes blockquote {
+  max-width: 75ch;
+  margin: 4px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.pdf-reader__highlight {
+  position: absolute;
+  z-index: 1;
+  pointer-events: none;
+  background: rgb(232 174 65 / 32%);
+  mix-blend-mode: multiply;
+}
+
 :is(.pdf-inline, .pdf-reader) .pdf-viewer__message {
   max-width: 65ch;
   margin: 0;

@@ -1469,6 +1469,8 @@ export interface components {
             location: {
                 [key: string]: components["schemas"]["JSONValue"];
             };
+            /** Covers Whole Passage */
+            covers_whole_passage: boolean;
         };
         /** SearchCitation */
         SearchCitation: {
@@ -1482,6 +1484,7 @@ export interface components {
             end_offset: number | null;
             /** Page Number */
             page_number: number | null;
+            saved_passage?: components["schemas"]["SavedPdfPassage"] | null;
         };
         /** SearchRequest */
         SearchRequest: {
